@@ -38,23 +38,37 @@ service cloud.firestore {
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'member') in ['moderator', 'admin'];
     }
 
+    function isNotRevokedByJaystarbliss() {
+      return !exists(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)) ||
+        (
+          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') == 'active_private_hub' &&
+          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('privateHubAccess', false) == true &&
+          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('explicitPrivateHubGrant', true) != false
+        );
+    }
+
     function isApprovedStudent() {
       return isAuthenticated() &&
         (
           isAdmin() ||
-          (exists(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)).data.status == 'approved') ||
-          (exists(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)).data.status == 'approved' &&
-            isNotRevokedMembership()) ||
-          (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-            isNotRevokedMembership() &&
+          isGlobalModeratorUser() ||
+          (
+            isNotRevokedByJaystarbliss() &&
             (
-              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'member') in ['moderator', 'admin'] ||
-              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isApprovedStudent', false) == true ||
-              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('studentAccessStatus', 'none') == 'approved' ||
-              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('accountType', 'public') == 'student'
-            ))
+              (exists(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)) &&
+                get(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)).data.status == 'approved') ||
+              (exists(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)) &&
+                get(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)).data.status == 'approved' &&
+                isNotRevokedMembership()) ||
+              (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+                isNotRevokedMembership() &&
+                (
+                  get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isApprovedStudent', false) == true ||
+                  get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('studentAccessStatus', 'none') == 'approved' ||
+                  get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('accountType', 'public') == 'student'
+                ))
+            )
+          )
         );
     }
 
@@ -725,6 +739,30 @@ service cloud.firestore {
     // Strictly server-only.
     // ===============================================================
     match /ssoChallenges/{nonceId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem V1.1: Persistent Cross-Instance Replay Nonces
+    // Strictly server-only.
+    // ===============================================================
+    match /integrationReplayNonces/{nonceId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem V1.1: Processed Webhook Event Deduplication Ledger
+    // Strictly server-only.
+    // ===============================================================
+    match /integrationProcessedEvents/{eventId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem V1.1: Cloudinary Asset Ownership Registry
+    // Strictly server-only.
+    // ===============================================================
+    match /cloudinaryAssetRegistry/{assetId} {
       allow read, write: if false;
     }
   }

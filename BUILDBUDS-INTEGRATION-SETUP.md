@@ -1,127 +1,119 @@
-# Build Buds — Integration & Deployment Setup Guide
+# Build Buds — Netlify Deployment & Jaystarbliss Ecosystem Integration Guide (v1.1)
 
-This guide walks you through configuring **Cloudinary** (signed image uploads for the Public Community), **Resend** (student verification and approval emails), **Firebase Admin / Security Rules**, and **Vercel Environment Variables** for `https://buildbuds.vercel.app`.
-
----
-
-## 1. Architecture Overview
-
-Build Buds operates two distinct, independently controlled community environments:
-
-1. **Public Community (`/community`, `/community/creations`, `/community/updates`, `/community/posts/:id`)**
-   - Publicly accessible without signing in for browsing published posts, games, websites, tutorials, announcements, comments, and categories.
-   - Google sign-in creates a basic public profile (`users/{uid}`) allowing any visitor to react, comment, reply, bookmark, and publish creations **without** forcing student registration fields or granting access to the private Student Hub.
-2. **Private Student Hub (`/hub`)**
-   - Preserves the Discord-inspired real-time `CommunityHub` interface.
-   - Strictly gated at both the UI routing layer and Firestore Security Rules (`isApprovedStudent()`) to students verified under Jaystarbliss Studios (`communityMemberships/{uid}.status == 'approved'`) and authorised administrators.
-3. **Student Verification & Admin Control Panel (`/student-access`, `/student-access/status`, `/admin/student-access`)**
-   - Students submit verification requests at `/student-access`.
-   - Authorised administrators verify applicants against official Jaystarbliss Studios student records at `/admin/student-access` and approve, request more info, reject, or suspend access, plus migrate pre-existing registered builders.
+**Production Domain:** `https://buildbuds.jaystarblissstudios.com`  
+**Central Ecosystem Authority:** `https://jaystarblissstudios.com`  
+**Canonical Protocol Contract:** `docs/BUILD-BUDS-ECOSYSTEM-INTEGRATION.md`  
+**Hosting Platform:** Netlify (migrated from legacy Vercel hosting; all production traffic, SPA rewrites, and serverless API routes run on Netlify).
 
 ---
 
-## 2. Cloudinary Setup (Signed Image Uploads)
+## 1. Architecture Summary
 
-Public community posts use **signed Cloudinary uploads** (`/api/cloudinary/signature` and `/api/cloudinary/delete`) so your `CLOUDINARY_API_SECRET` is never exposed in the browser.
-
-### Step-by-Step Cloudinary Configuration
-
-1. Sign in to your [Cloudinary Console](https://console.cloudinary.com/).
-2. Copy your **Cloud Name**, **API Key**, and **API Secret** from the **Dashboard / Programmable Media** overview.
-3. Go to **Settings (Gear Icon) → Upload → Upload Presets** and click **Add upload preset**:
-   - **Upload preset name:** `buildbuds-public-posts`
-   - **Signing Mode:** Select **Signed** (recommended for authenticated server-signed uploads)
-   - **Folder:** `buildbuds/public-posts`
-   - **Allowed formats:** `jpg, jpeg, png, webp, avif`
-   - **Overwrite:** `Off` (or unique filename enabled)
-   - Click **Save**.
-4. Add the following environment variables in Vercel (and locally if testing uploads):
-   ```env
-   VITE_CLOUDINARY_CLOUD_NAME="your_cloud_name"
-   CLOUDINARY_CLOUD_NAME="your_cloud_name"
-   CLOUDINARY_API_KEY="your_api_key"
-   CLOUDINARY_API_SECRET="your_api_secret"
-   CLOUDINARY_UPLOAD_PRESET="buildbuds-public-posts"
-   CLOUDINARY_UPLOAD_FOLDER="buildbuds/public-posts"
-   ```
-
-### Upload Limits Enforced Automatically
-- Maximum **5 images** per post.
-- Maximum **5 MB** per image.
-- Allowed MIME types & extensions: `JPEG`, `JPG`, `PNG`, `WebP`, `AVIF`.
-- Responsive delivery URLs automatically apply `f_auto,q_auto` transformations.
+- **Independent Firebase Project:** Build Buds runs on its own Firebase project and Firestore database (`firebase-applet-config.json` / `FIREBASE_*`). Never share Jaystarbliss Studios' Firebase project or service account with Build Buds.
+- **Versioned HMAC-SHA256 API (`v1.1`):** All server-to-server communication between Build Buds (`X-JBS-Service-Id: build-buds`) and Jaystarbliss Studios (`X-JBS-Service-Id: jaystarbliss-studios`) is authenticated with canonical 8-field newline-delimited HMAC-SHA256 signatures, `±300s` timestamp windows, secret rotation support, and persistent Firestore cross-instance replay protection (`integrationReplayNonces`).
+- **Netlify Serverless Function Bridge:** `netlify.toml` routes `/api/*` with `status = 200` to `/.netlify/functions/api` (`netlify/functions/api.ts`), preserving the exact raw request body string for webhook HMAC signature verification before any JSON parsing.
+- **Shared Cloudinary Governance:** Media is uploaded directly from the browser to Cloudinary using server-signed parameters from `POST /api/cloudinary/signature` (never stored on Netlify).
 
 ---
 
-## 3. Resend Setup (Approval & Verification Emails)
+## 2. Netlify Site & Custom Domain Configuration (Manual External Step)
 
-When a student submits a verification request or an administrator approves/updates their status, Build Buds creates an **in-app notification** in Firestore (`userNotifications/{uid}/items/{notificationId}`) AND calls Resend via `/api/student-access/*` to send a branded HTML email.
-
-### Step-by-Step Resend Configuration
-
-1. Sign in to [Resend](https://resend.com/).
-2. Go to **Domains** and add/verify your sending domain (for example, `jaystarbliss.com` or `notifications.jaystarbliss.com`) by adding the DNS records Resend provides.
-   - *Testing Note:* Before your custom domain is verified, you can test using `onboarding@resend.dev` to send emails to your own Resend-registered email address.
-3. Go to **API Keys → Create API Key** and copy your key (`re_...`).
-4. Configure these environment variables in Vercel:
-   ```env
-   RESEND_API_KEY="re_xxxxxxxxxxxxxxxxxxxxxxxxx"
-   BUILDBUDS_FROM_EMAIL="Build Buds <notifications@jaystarbliss.com>"
-   BUILDBUDS_APP_URL="https://buildbuds.vercel.app"
-   ```
-
-### Resilience & Retry Support
-- If Resend is temporarily unavailable or unconfigured, the student's Firestore approval (`communityMemberships/{uid}`) and in-app notification still succeed without failing the admin action.
-- Admins can view the email delivery status (`sent`, `failed`, `skipped`) for every applicant in `/admin/student-access` and click **"Send / Retry Notification Email"** (`POST /api/student-access/notify`) at any time.
+1. Connect the Build Buds repository (`https://github.com/Jaystarbliss-studios/Buildbuds`) in the existing Jaystarbliss Studios Netlify account.
+2. Confirm build settings match `netlify.toml`:
+   - **Build command:** `npm run build`
+   - **Publish directory:** `dist`
+   - **Functions directory:** `netlify/functions` (`node_bundler = "esbuild"`)
+3. Attach custom domain `buildbuds.jaystarblissstudios.com` and provision HTTPS via Netlify DNS / Let's Encrypt.
+4. Confirm security headers in `netlify.toml` (`Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`) and PWA assets (`manifest.webmanifest`, `sw.js` with `no-cache`).
+5. **Firebase Authorized Domains:** In the Build Buds Firebase Console → Authentication → Settings → Authorized domains, add:
+   - `buildbuds.jaystarblissstudios.com`
+   - Your Netlify preview domain(s) if testing deploy previews.
 
 ---
 
-## 4. Firebase Admin & Security Rules Setup
+## 3. Required Netlify Environment Variables (Server-Only vs Client)
 
-### Critical Naming Rule for Firebase Admin Service Account
-Because `vite.config.ts` uses `envPrefix: ['VITE_', 'FIREBASE_']` to support your Vercel client Firebase variables without `VITE_`, **never** name a server secret starting with `FIREBASE_` or `VITE_`.
+> **CRITICAL:** Never prefix private secrets with `VITE_` or `FIREBASE_`. `vite.config.ts` exposes `envPrefix: ['VITE_', 'FIREBASE_']` to the browser bundle.
 
-Always name the service account variable:
-```env
-FB_ADMIN_SERVICE_ACCOUNT_JSON='{"type":"service_account","project_id":"..."}'
+### App & CORS Origins (Server-Only)
+| Variable | Value |
+|---|---|
+| `BUILDBUDS_APP_URL` | `https://buildbuds.jaystarblissstudios.com` |
+| `BUILDBUDS_ALLOWED_ORIGINS` | `https://buildbuds.jaystarblissstudios.com` |
+| `APP_URL` | `https://buildbuds.jaystarblissstudios.com` |
+
+### Build Buds Firebase Project (Independent)
+| Variable | Scope | Notes |
+|---|---|---|
+| `FIREBASE_API_KEY`, `FIREBASE_AUTH_DOMAIN`, `FIREBASE_PROJECT_ID`, `FIREBASE_STORAGE_BUCKET`, `FIREBASE_MESSAGING_SENDER_ID`, `FIREBASE_APP_ID`, `FIREBASE_DATABASE_ID` | Public Client | Must belong strictly to the Build Buds Firebase project |
+| `FB_ADMIN_SERVICE_ACCOUNT_JSON` | **Server-Only** | Build Buds Firebase Admin SDK JSON (required for SSO custom token minting, Private Hub publishing gate, webhook persistence, and replay nonces) |
+
+### Jaystarbliss Studios Ecosystem API v1.1 (Server-Only)
+| Variable | Example / Value | Notes |
+|---|---|---|
+| `JBS_INTEGRATION_API_BASE_URL` | `https://jaystarblissstudios.com` | Must be HTTPS in production |
+| `JBS_INTEGRATION_SERVICE_ID` | `build-buds` | Sent in `X-JBS-Service-Id` |
+| `JBS_INTEGRATION_KEY_ID` | `bb-v1` | Sent in `X-JBS-Key-Id` |
+| `JBS_INTEGRATION_HMAC_SECRET` | *(32+ byte random hex)* | Shared with Jaystarbliss Studios |
+| `JBS_INTEGRATION_HMAC_SECRET_PREVIOUS` | *(optional)* | Zero-downtime rotation secret |
+| `JBS_SSO_AUTHORIZE_URL` | `https://jaystarblissstudios.com/sso/build-buds` | Jaystarbliss SSO portal handoff page |
+| `JBS_SSO_STATE_SECRET` | *(32+ byte random hex)* | Dedicated Build Buds SSO state HMAC secret |
+
+### Shared Cloudinary Signed Media (Server-Only Secrets)
+| Variable | Scope | Value |
+|---|---|---|
+| `VITE_CLOUDINARY_CLOUD_NAME` | Public Client | Shared Jaystarbliss Cloudinary cloud name |
+| `CLOUDINARY_CLOUD_NAME` | Server-Only | Same cloud name |
+| `CLOUDINARY_API_KEY` | Server-Only | Cloudinary API key |
+| `CLOUDINARY_API_SECRET` | **Server-Only** | Never expose in client bundle |
+| `CLOUDINARY_PROJECT_FOLDER` | Server-Only | `build-buds/student-projects` |
+| `CLOUDINARY_PROFILE_FOLDER` | Server-Only | `build-buds/profile-media` |
+| `CLOUDINARY_PROJECT_UPLOAD_PRESET` | Server-Only | `bb-student-projects-signed` (Signed preset in Cloudinary Console) |
+| `CLOUDINARY_PROFILE_UPLOAD_PRESET` | Server-Only | `bb-profile-media-signed` (Signed preset in Cloudinary Console) |
+
+### Transactional Email (Server-Only)
+- `RESEND_API_KEY`
+- `BUILDBUDS_FROM_EMAIL` (`Build Buds <notifications@jaystarbliss.com>`)
+
+---
+
+## 4. Endpoints Exposed by Build Buds on Netlify
+
+| Endpoint | Method | Auth | Purpose |
+|---|---|---|---|
+| `/api/v1/integrations/jaystarbliss/health` | `GET` | Public metadata | Honest integration readiness (`connected`, `configured_unverified`, or `awaiting_external_configuration`) |
+| `/api/v1/integrations/jaystarbliss/webhooks` | `POST` | Canonical V1.1 HMAC (`X-JBS-Service-Id: jaystarbliss-studios`) | School sync, student entitlement/logout, and showcase review status webhooks |
+| `/api/v1/integrations/jaystarbliss/community-statistics` | `GET` | Canonical V1.1 HMAC (`X-JBS-Service-Id: jaystarbliss-studios`) | Aggregate, zero-PII community engagement metrics |
+| `/api/sso/jaystarbliss/start` | `POST` | Public (rate-limited) | Creates signed full-length `state` + `nonce` and returns Jaystarbliss SSO URL |
+| `/api/sso/jaystarbliss/exchange` | `POST` | Signed `state` + `nonce` | Exchanges single-use 60s code with Jaystarbliss and mints Build Buds Custom Token |
+| `/api/entitlement/status` | `GET` | Firebase ID Token | Live Jaystarbliss Private Hub eligibility check |
+| `/api/posts/publish` | `POST` | Firebase ID Token + Live Private Hub Gate | Server-authoritative student project publishing |
+| `/api/showcase/submit` | `POST` | Firebase ID Token + Live Private Hub Gate | Private Hub showcase submission |
+| `/api/cloudinary/signature` | `POST` | Firebase ID Token (+ Live Private Hub Gate for project media) | Signed Cloudinary parameters (`image` 5 MB / `video` 25 MB for `student_project`, `image` 2 MB for `profile_media`) |
+| `/api/schools/sync` | `POST` | Build Buds Admin Token | Cursor-paginated official school sync from Jaystarbliss |
+| `/api/admin/forward-showcase` | `POST` | Build Buds Admin Token | Idempotent, consent-verified Showcase forwarding (`autoPublish: false`) |
+| `/api/admin/sync-forward-status` | `POST` | Build Buds Admin Token | Pulls authoritative editorial statuses from Jaystarbliss |
+| `/api/admin/ecosystem-status` | `GET` | Build Buds Admin Token | Admin Center integration health, schools, forwards, and diagnostics |
+
+---
+
+## 5. Local Verification Commands
+
+```bash
+npm run lint
+npm run test:ecosystem
+npm run test:rules
+npm test
+npm run build
 ```
 
-### How to Generate `FB_ADMIN_SERVICE_ACCOUNT_JSON` (Optional Server Admin Key)
-1. Open the [Firebase Console](https://console.firebase.google.com/) and select your project.
-2. Go to **Project Settings → Service accounts**.
-3. Click **Generate new private key** to download the JSON file.
-4. Minify the JSON into a single line and paste it as the value of `FB_ADMIN_SERVICE_ACCOUNT_JSON` in Vercel Environment Variables (mark as **Sensitive / Secret**).
-
-### Admin Access & Existing Builder Migration
-- Primary bootstrap administrator email: `johnrufai242@gmail.com`.
-- After deploying, sign in with `johnrufai242@gmail.com` and visit:
-  `https://buildbuds.vercel.app/admin/student-access`
-- Open the **"Existing Builder Migration"** tab to approve any pre-existing registered student builders in `users/{uid}` into `communityMemberships/{uid}` with one click so they keep seamless access to `/hub` and their chat history.
-
 ---
 
-## 5. Vercel Environment Variables Checklist
+## 6. Post-Deployment Smoke Checks (After External Env Vars Are Configured)
 
-In your Vercel Project (**Settings → Environment Variables**), ensure the following variables are added for **Production, Preview, and Development**:
-
-| Variable Name | Scope | Purpose |
-| :--- | :--- | :--- |
-| `FIREBASE_API_KEY` | Client & Server | Firebase Web API Key |
-| `FIREBASE_AUTH_DOMAIN` | Client | Firebase Auth domain |
-| `FIREBASE_PROJECT_ID` | Client & Server | Firebase GCP project ID |
-| `FIREBASE_STORAGE_BUCKET` | Client | Firebase Storage bucket |
-| `FIREBASE_MESSAGING_SENDER_ID` | Client | Firebase Messaging sender ID |
-| `FIREBASE_APP_ID` | Client | Firebase Web App ID |
-| `FIREBASE_DATABASE_ID` | Client & Server | Firestore Database ID (`ai-studio-buildbuds-a4725ca5-9593-48cb-bfe5-18796b5f77ee`) |
-| `FB_ADMIN_SERVICE_ACCOUNT_JSON` | **Server Secret** | Optional Firebase Admin service account JSON (no `FIREBASE_` prefix) |
-| `VITE_CLOUDINARY_CLOUD_NAME` | Client | Cloudinary Cloud Name |
-| `CLOUDINARY_CLOUD_NAME` | **Server** | Cloudinary Cloud Name |
-| `CLOUDINARY_API_KEY` | **Server Secret** | Cloudinary API Key |
-| `CLOUDINARY_API_SECRET` | **Server Secret** | Cloudinary API Secret for signed uploads |
-| `CLOUDINARY_UPLOAD_PRESET` | **Server** | `buildbuds-public-posts` |
-| `CLOUDINARY_UPLOAD_FOLDER` | **Server** | `buildbuds/public-posts` |
-| `RESEND_API_KEY` | **Server Secret** | Resend API key for approval/status emails |
-| `BUILDBUDS_FROM_EMAIL` | **Server** | Verified sender address (e.g. `Build Buds <notifications@jaystarbliss.com>`) |
-| `BUILDBUDS_APP_URL` | **Server** | `https://buildbuds.vercel.app` |
-
-After adding or updating environment variables in Vercel, trigger a **Redeploy** so the serverless `/api/*` functions and Vite build pick up the latest values.
+1. `GET https://buildbuds.jaystarblissstudios.com/api/v1/integrations/jaystarbliss/health` → confirm `apiVersion: "v1"`, `contractVersion: "v1.1"`, `serviceId: "build-buds"`.
+2. Send an unsigned `POST` to `/api/v1/integrations/jaystarbliss/webhooks` → confirm `401`.
+3. Send an unsigned `GET` to `/api/v1/integrations/jaystarbliss/community-statistics` → confirm `401`.
+4. Trigger **Sync Official Schools (Full)** in Build Buds Admin Center → confirm cursor-paginated schools sync and Admin Center transitions from `Configured — Unverified` to `Connected (Verified)`.
+5. Verify a student with `schoolAffiliationOnly: true` or `identity_verified` is blocked from publishing (`403`), while an `active_private_hub` student succeeds.
+6. Verify a forwarded showcase item requires verified publicity consent, reuses existing Cloudinary `publicId`, sets `autoPublish: false`, and updates status via `showcase.status_updated` webhook.

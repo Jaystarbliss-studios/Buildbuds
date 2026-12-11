@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import {
+  BUILD_BUDS_SERVICE_ID,
+  ECOSYSTEM_API_VERSION,
+  getBuildBudsServiceId,
   isSecureHttpsUrl,
   signServiceRequest,
-  ECOSYSTEM_API_VERSION,
 } from './ecosystemSecurity.ts';
 import {
   adminSetDoc,
@@ -13,6 +15,8 @@ import type {
   IntegrationDiagnosticEvent,
   IntegrationDiagnosticOutcome,
   OfficialAffiliatedSchool,
+  PublicityAttributionPreference,
+  PublicityConsentEvidence,
   PublicityPermissionStatus,
   ShowcaseForwardMediaRef,
   ShowcaseForwardStatus,
@@ -68,8 +72,31 @@ export async function recordIntegrationDiagnostic(params: {
   return event;
 }
 
+/**
+ * Records verified authenticated communication with Jaystarbliss Studios in Firestore
+ * so Admin Center health status only reports `connected` after real verified traffic.
+ */
+export async function markVerifiedJaystarblissCommunication(extraFields?: Record<string, unknown>): Promise<void> {
+  if (!isFirestoreAdminConfigured()) return;
+  const nowIso = new Date().toISOString();
+  try {
+    await adminSetDoc(
+      'integrationStatus/jaystarbliss',
+      {
+        lastVerifiedCommunicationAt: nowIso,
+        updatedAt: nowIso,
+        ...(extraFields || {}),
+      },
+      { merge: true }
+    );
+  } catch {
+    // Non-fatal metadata update
+  }
+}
+
 export interface JaystarblissConfigState {
   configured: boolean;
+  serviceId: string;
   baseUrl: string;
   baseHost: string | null;
   hmacSecretConfigured: boolean;
@@ -82,9 +109,10 @@ export function getJaystarblissConfigState(): JaystarblissConfigState {
   const rawBaseUrl = (process.env.JBS_INTEGRATION_API_BASE_URL || '').trim().replace(/\/+$/, '');
   const hmacSecret = (process.env.JBS_INTEGRATION_HMAC_SECRET || '').trim();
   const prevSecret = (process.env.JBS_INTEGRATION_HMAC_SECRET_PREVIOUS || '').trim();
+  // Canonical V1.1 Jaystarbliss SSO portal handoff page
   const ssoAuthorizeUrl = (
     process.env.JBS_SSO_AUTHORIZE_URL ||
-    (rawBaseUrl ? `${rawBaseUrl}/api/v1/integrations/build-buds/sso/start` : '')
+    (rawBaseUrl ? `${rawBaseUrl}/sso/build-buds` : '')
   ).trim();
 
   const validBaseUrl = Boolean(rawBaseUrl && isSecureHttpsUrl(rawBaseUrl, true));
@@ -102,6 +130,7 @@ export function getJaystarblissConfigState(): JaystarblissConfigState {
 
   return {
     configured,
+    serviceId: getBuildBudsServiceId(),
     baseUrl: validBaseUrl ? rawBaseUrl : '',
     baseHost,
     hmacSecretConfigured: Boolean(hmacSecret),
@@ -173,6 +202,7 @@ export async function jaystarblissSignedRequest<T>(params: {
       path: params.path,
       body: serializedBody,
       secret,
+      serviceId: cfg.serviceId || BUILD_BUDS_SERVICE_ID,
     });
 
     const headers: Record<string, string> = {
@@ -204,6 +234,9 @@ export async function jaystarblissSignedRequest<T>(params: {
       };
 
       if (response.ok) {
+        if (!params.fetchImpl) {
+          await markVerifiedJaystarblissCommunication();
+        }
         return {
           ok: true,
           status: response.status,
@@ -258,12 +291,16 @@ export async function jaystarblissSignedRequest<T>(params: {
 export interface JaystarblissSsoExchangeResponse {
   jaystarblissStudentId: string;
   displayName?: string;
+  approvedPublicityPreference?: PublicityAttributionPreference;
   email?: string;
   schoolId?: string;
   schoolName?: string;
   identityStatus: StudentEntitlementState;
   privateHubAccess: boolean;
+  explicitPrivateHubGrant?: boolean;
+  schoolAffiliationOnly?: boolean;
   publicityPermission?: PublicityPermissionStatus;
+  publicityConsentEvidence?: PublicityConsentEvidence;
   verifiedAt?: string;
   entitlementLastUpdatedAt?: string;
 }
@@ -271,6 +308,7 @@ export interface JaystarblissSsoExchangeResponse {
 export async function exchangeJaystarblissSsoCode(params: {
   code: string;
   redirectUri: string;
+  state: string;
   nonce: string;
   fetchImpl?: typeof fetch;
 }): Promise<JaystarblissApiResult<JaystarblissSsoExchangeResponse>> {
@@ -280,9 +318,10 @@ export async function exchangeJaystarblissSsoCode(params: {
     body: {
       code: params.code,
       redirectUri: params.redirectUri,
+      state: params.state,
       nonce: params.nonce,
     },
-    maxRetries: 0, // Authorization codes are single-use; never retry code exchange
+    maxRetries: 0, // Authorization codes are single-use (60s); never retry code exchange
     fetchImpl: params.fetchImpl,
   });
 }
@@ -292,17 +331,21 @@ export interface JaystarblissAuthorizePostResponse {
   jaystarblissStudentId: string;
   identityStatus: StudentEntitlementState;
   privateHubAccess: boolean;
+  explicitPrivateHubGrant?: boolean;
+  schoolAffiliationOnly?: boolean;
   schoolId?: string;
   schoolName?: string;
   publicityPermission?: PublicityPermissionStatus;
+  approvedPublicityPreference?: PublicityAttributionPreference;
+  publicityConsentEvidence?: PublicityConsentEvidence;
   entitlementLastUpdatedAt?: string;
   reason?: string;
 }
 
 /**
  * Performs a fresh, authoritative Private Hub posting eligibility check with Jaystarbliss Studios.
- * Strictly requires `authorized === true`, `privateHubAccess === true`, and
- * `identityStatus === 'active_private_hub'` before permitting student publishing.
+ * Strictly requires `authorized === true`, `privateHubAccess === true`,
+ * `identityStatus === 'active_private_hub'`, and denies school-affiliation-only accounts.
  */
 export async function authorizeStudentPostWithJaystarbliss(params: {
   jaystarblissStudentId: string;
@@ -323,15 +366,26 @@ export async function authorizeStudentPostWithJaystarbliss(params: {
   });
 
   if (res.ok && res.data) {
-    // Enforce strict 4-state entitlement rule even if upstream sends ambiguous booleans
+    // Enforce strict 4-state entitlement rule + explicit Private Hub grant invariant
     const strictlyAuthorized =
       res.data.authorized === true &&
       res.data.privateHubAccess === true &&
-      res.data.identityStatus === 'active_private_hub';
+      res.data.identityStatus === 'active_private_hub' &&
+      res.data.explicitPrivateHubGrant !== false &&
+      res.data.schoolAffiliationOnly !== true;
+
     res.data = {
       ...res.data,
       authorized: strictlyAuthorized,
       privateHubAccess: strictlyAuthorized,
+      ...(!strictlyAuthorized && !res.data.reason
+        ? {
+            reason:
+              res.data.schoolAffiliationOnly === true || res.data.explicitPrivateHubGrant === false
+                ? 'Official school affiliation alone does not grant Build Buds Private Hub access.'
+                : 'Active Jaystarbliss Private Hub entitlement is required.',
+          }
+        : {}),
     };
   }
 
@@ -349,14 +403,22 @@ export interface JaystarblissSchoolsSyncResponse {
   }>;
   syncedAt?: string;
   hasMore?: boolean;
-  nextCursor?: string;
+  nextCursor?: string | null;
 }
 
 export async function fetchOfficialSchoolsFromJaystarbliss(params?: {
   since?: string;
+  cursor?: string;
+  limit?: number;
   fetchImpl?: typeof fetch;
 }): Promise<JaystarblissApiResult<JaystarblissSchoolsSyncResponse>> {
-  const query = params?.since ? `?since=${encodeURIComponent(params.since)}` : '';
+  const qs = new URLSearchParams();
+  if (params?.since) qs.set('since', params.since);
+  if (params?.cursor) qs.set('cursor', params.cursor);
+  if (typeof params?.limit === 'number' && params.limit > 0) {
+    qs.set('limit', String(Math.min(Math.floor(params.limit), 200)));
+  }
+  const query = qs.toString() ? `?${qs.toString()}` : '';
   return jaystarblissSignedRequest<JaystarblissSchoolsSyncResponse>({
     method: 'GET',
     path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/schools${query}`,
@@ -400,7 +462,10 @@ export function normalizeOfficialSchoolRecord(raw: {
 
 export interface JaystarblissShowcaseForwardRequestPayload {
   sourceApplication: 'build-buds';
+  idempotencyKey: string;
+  sourceProjectId: string;
   buildBudsProjectId: string;
+  sourceProjectUrl: string;
   title: string;
   summary: string;
   description: string;
@@ -410,9 +475,11 @@ export interface JaystarblissShowcaseForwardRequestPayload {
     jaystarblissStudentId: string;
     buildBudsUid: string;
     approvedDisplayName: string;
+    approvedPublicityPreference: PublicityAttributionPreference;
+    publicityPermission: PublicityPermissionStatus;
+    publicityConsentEvidence: PublicityConsentEvidence;
     schoolId?: string;
     schoolName?: string;
-    publicityPermission: PublicityPermissionStatus;
   };
   mediaAssets: ShowcaseForwardMediaRef[];
   links: {
@@ -431,6 +498,7 @@ export interface JaystarblissShowcaseForwardRequestPayload {
 
 export interface JaystarblissShowcaseForwardResponse {
   submissionId: string;
+  sourceProjectId?: string;
   status: ShowcaseForwardStatus;
   reviewerResponse?: string;
   publishedUrl?: string;
@@ -448,6 +516,7 @@ export async function submitProjectToJaystarblissShowcase(params: {
     path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/showcase-submissions`,
     body: {
       ...params.payload,
+      idempotencyKey: params.idempotencyKey,
       autoPublish: false,
     },
     idempotencyKey: params.idempotencyKey,

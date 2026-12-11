@@ -3,10 +3,14 @@ import {
   applyStrictCorsHeaders,
   checkRateLimit,
   ECOSYSTEM_API_VERSION,
-  verifyServiceRequestSignature,
+  JAYSTARBLISS_SERVICE_ID,
+  verifyServiceRequestSignaturePersistent,
 } from '../../../_lib/ecosystemSecurity.ts';
 import { adminListCollection, isFirestoreAdminConfigured } from '../../../_lib/firestoreAdmin.ts';
-import { recordIntegrationDiagnostic } from '../../../_lib/jaystarblissClient.ts';
+import {
+  markVerifiedJaystarblissCommunication,
+  recordIntegrationDiagnostic,
+} from '../../../_lib/jaystarblissClient.ts';
 import type {
   AffiliatedSchoolParticipationMetric,
   CommunityStatisticsPayload,
@@ -24,7 +28,7 @@ function parseIsoMillis(raw: unknown): number {
 
 /**
  * Pure aggregation helper (zero PII, zero private messages, zero fake statistics).
- * Exported for deterministic unit testing in Phase 13.
+ * Exported for deterministic unit testing.
  */
 export function computeCommunityStatisticsAggregate(params: {
   users: Array<Record<string, unknown>>;
@@ -42,7 +46,6 @@ export function computeCommunityStatisticsAggregate(params: {
   let newBuilders7d = 0;
   let newBuilders30d = 0;
 
-  // Map official active affiliated schools by lowercase name & ID
   const officialById = new Map<string, OfficialAffiliatedSchool>();
   const officialByLowerName = new Map<string, OfficialAffiliatedSchool>();
   for (const s of params.officialSchools) {
@@ -131,6 +134,7 @@ export function computeCommunityStatisticsAggregate(params: {
     metrics: {
       totalRegisteredBuilders,
       activeBuilders30d: activeUserIds30d.size,
+      activeBuildersWindowDays: 30,
       activeBuildersDefinition:
         'Unique non-banned builders who created/updated a profile or published a project within the last 30 days.',
       totalPublishedStudentProjects,
@@ -154,9 +158,9 @@ export function computeCommunityStatisticsAggregate(params: {
 }
 
 /**
- * Authenticated Versioned Community Statistics API (Phase 10).
+ * Authenticated Versioned Community Statistics API (V1.1).
  * Route: GET /api/v1/integrations/jaystarbliss/community-statistics
- * Auth: HMAC-SHA256 service-to-service headers (X-JBS-Timestamp, X-JBS-Nonce, X-JBS-Signature).
+ * Auth: Canonical V1.1 HMAC-SHA256 headers (`X-JBS-Service-Id: jaystarbliss-studios`).
  * Strictly returns real aggregate metrics only — zero private messages, zero student PII.
  */
 export default async function handler(req: ApiRequest, res: ApiResponse) {
@@ -175,11 +179,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     return res.status(429).json({ error: 'Rate limit exceeded.' });
   }
 
-  const sigCheck = verifyServiceRequestSignature({
+  const sigCheck = await verifyServiceRequestSignaturePersistent({
     headers: req.headers,
     method: 'GET',
     path: '/api/v1/integrations/jaystarbliss/community-statistics',
     rawBody: '',
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     replayNamespace: 'jbs_stats',
   });
 
@@ -216,6 +221,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       showcaseForwards: forwardsDocs.map((d) => ({ ...d.data, id: d.id })),
       officialSchools: officialSchoolsDocs.map((d) => ({ ...d.data, id: d.id })),
       messagesCount: messagesDocs.length,
+    });
+
+    await markVerifiedJaystarblissCommunication({
+      lastStatisticsServedAt: payload.generatedAt,
     });
 
     await recordIntegrationDiagnostic({

@@ -12,6 +12,7 @@ import {
   recordIntegrationDiagnostic,
 } from '../../_lib/jaystarblissClient.ts';
 import {
+  adminConsumeSsoChallengeAtomically,
   adminEnsureFirebaseAuthUser,
   adminGetDoc,
   adminMintFirebaseCustomToken,
@@ -79,15 +80,16 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const body = parseBody(req.body);
   const code = typeof body.code === 'string' ? body.code.trim() : '';
   const state = typeof body.state === 'string' ? body.state.trim() : '';
+  const callbackNonce = typeof body.nonce === 'string' ? body.nonce.trim() : '';
 
   if (!code || code.length < 8 || code.length > 512) {
     return res.status(400).json({ error: 'Missing or invalid single-use authorization code.' });
   }
-  if (!state) {
-    return res.status(400).json({ error: 'Missing SSO state parameter.' });
+  if (!state || state.length > 1024) {
+    return res.status(400).json({ error: 'Missing or malformed SSO state parameter.' });
   }
 
-  // 1. Validate signed state, expiration, and single-use nonce (replay protection)
+  // 1. Validate full-length signed state, expiration, and single-use nonce
   const stateVerification = verifySignedSsoStateToken(state);
   if (!stateVerification.valid || !stateVerification.payload) {
     await recordIntegrationDiagnostic({
@@ -102,42 +104,63 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const { nonce, redirectUri, returnTo } = stateVerification.payload;
 
+  // Verify callback nonce matches signed state nonce when returned by Jaystarbliss
+  if (callbackNonce && callbackNonce !== nonce) {
+    await recordIntegrationDiagnostic({
+      category: 'sso',
+      action: 'sso_exchange',
+      status: 'denied',
+      httpStatus: 400,
+      message: 'SSO callback nonce did not match the signed state nonce.',
+    });
+    return res.status(400).json({
+      error: 'SSO nonce verification failed. Please start sign-in again.',
+    });
+  }
+
   // Validate redirect URI strictly again
   const redirectCheck = validateStrictSsoRedirectUri(redirectUri);
   if (!redirectCheck.valid || !redirectCheck.normalized) {
     return res.status(400).json({ error: redirectCheck.error || 'Invalid redirect URI.' });
   }
 
-  // Check Firestore challenge record if present (prevents multi-instance replay across serverless functions)
+  // Atomically consume single-use Firestore SSO challenge across serverless instances
   try {
-    const challengeSnap = await adminGetDoc(`ssoChallenges/${nonce}`);
-    if (challengeSnap.exists && challengeSnap.data) {
-      if (challengeSnap.data.used === true) {
-        await recordIntegrationDiagnostic({
-          category: 'sso',
-          action: 'sso_exchange',
-          status: 'denied',
-          httpStatus: 409,
-          message: 'Blocked replayed SSO challenge nonce across serverless instance.',
-        });
-        return res.status(409).json({
-          error: 'This SSO sign-in link has already been used. Please sign in again.',
-        });
-      }
-      await adminSetDoc(
-        `ssoChallenges/${nonce}`,
-        { used: true, usedAt: new Date().toISOString() },
-        { merge: true }
-      );
+    const consumeRes = await adminConsumeSsoChallengeAtomically(nonce);
+    if (consumeRes.status === 'already_used') {
+      await recordIntegrationDiagnostic({
+        category: 'sso',
+        action: 'sso_exchange',
+        status: 'denied',
+        httpStatus: 409,
+        message: 'Blocked replayed SSO challenge nonce across serverless instance.',
+      });
+      return res.status(409).json({
+        error: 'This SSO sign-in link has already been used. Please sign in again.',
+      });
+    }
+    if (consumeRes.status === 'expired') {
+      await recordIntegrationDiagnostic({
+        category: 'sso',
+        action: 'sso_exchange',
+        status: 'denied',
+        httpStatus: 400,
+        message: 'Blocked expired SSO challenge nonce.',
+      });
+      return res.status(400).json({
+        error: 'This SSO sign-in link has expired. Please start sign-in again.',
+      });
     }
   } catch {
-    // Non-fatal if challenge doc wasn't created; state HMAC + Jaystarbliss single-use code still enforce replay safety
+    // Non-fatal if challenge doc wasn't created; state HMAC + Jaystarbliss single-use code enforce safety
   }
 
-  // 2. Exchange single-use authorization code directly with Jaystarbliss Studios over signed HTTPS
+  // 2. Exchange single-use 60s code directly with Jaystarbliss Studios over V1.1 HMAC-signed HTTPS
+  // Pass full state + nonce + redirectUri so Jaystarbliss verifies exact challenge binding
   const exchangeResult = await exchangeJaystarblissSsoCode({
     code,
     redirectUri: redirectCheck.normalized,
+    state,
     nonce,
   });
 
@@ -149,7 +172,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       httpStatus: exchangeResult.status,
       message: exchangeResult.error || 'Jaystarbliss SSO code exchange rejected.',
     });
-    return res.status(exchangeResult.status === 401 || exchangeResult.status === 403 ? 401 : 502).json({
+    const outStatus =
+      exchangeResult.status === 400 ||
+      exchangeResult.status === 401 ||
+      exchangeResult.status === 403 ||
+      exchangeResult.status === 409
+        ? exchangeResult.status
+        : 502;
+    return res.status(outStatus).json({
       error: exchangeResult.error || 'Could not validate Jaystarbliss SSO authorization code.',
     });
   }
@@ -175,10 +205,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   });
 
   // 4. Upsert dedicated server-owned identity mapping (`jaystarblissIdentityLinks/{buildBudsUid}`)
-  // CRITICAL: SSO authentication alone NEVER grants posting permission unless `identityStatus === 'active_private_hub'`
+  // CRITICAL: SSO authentication or school affiliation alone NEVER grants Private Hub access.
   const strictlyHasPrivateHub =
     studentPayload.identityStatus === 'active_private_hub' &&
-    studentPayload.privateHubAccess === true;
+    studentPayload.privateHubAccess === true &&
+    studentPayload.explicitPrivateHubGrant !== false &&
+    studentPayload.schoolAffiliationOnly !== true;
 
   const existingLinkSnap = await adminGetDoc(`jaystarblissIdentityLinks/${buildBudsUid}`);
   const linkedAt =
@@ -192,12 +224,19 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     verifiedAt: studentPayload.verifiedAt || nowIso,
     identityStatus: studentPayload.identityStatus || 'registered_student',
     privateHubAccess: strictlyHasPrivateHub,
+    explicitPrivateHubGrant: strictlyHasPrivateHub,
     entitlementCheckedAt: nowIso,
     entitlementLastUpdatedAt: studentPayload.entitlementLastUpdatedAt || nowIso,
     ...(studentPayload.displayName ? { displayName: studentPayload.displayName } : {}),
+    ...(studentPayload.approvedPublicityPreference
+      ? { approvedPublicityPreference: studentPayload.approvedPublicityPreference }
+      : {}),
     ...(studentPayload.schoolId ? { schoolId: studentPayload.schoolId } : {}),
     ...(studentPayload.schoolName ? { schoolName: studentPayload.schoolName } : {}),
     publicityPermission: studentPayload.publicityPermission || 'unknown',
+    ...(studentPayload.publicityConsentEvidence
+      ? { publicityConsentEvidence: studentPayload.publicityConsentEvidence }
+      : {}),
     linkedAt,
     updatedAt: nowIso,
   };

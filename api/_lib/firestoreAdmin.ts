@@ -644,3 +644,99 @@ export async function adminCommitTransaction(
     throw new Error(json.error?.message || `Firestore transaction commit failed (${res.status}).`);
   }
 }
+
+/**
+ * Atomically creates a Firestore document ONLY if it does not already exist
+ * (using Firestore's `currentDocument: { exists: false }` precondition).
+ * Used for cross-instance replay nonce protection and idempotent event deduplication.
+ */
+export async function adminCreateDocIfAbsent(
+  docPath: string,
+  data: Record<string, unknown>
+): Promise<{ created: boolean }> {
+  const token = await getAdminAccessToken();
+  const { baseUrl, rootName } = getDocumentsRootUrl();
+  const cleanPath = docPath.replace(/^\/+/, '');
+  const docName = `${rootName}/${cleanPath}`;
+  const fields = toFirestoreFields(data);
+
+  const res = await fetch(`${baseUrl}:commit`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: { name: docName, fields },
+          currentDocument: { exists: false },
+        },
+      ],
+    }),
+  });
+
+  if (res.ok) {
+    return { created: true };
+  }
+
+  const json = (await res.json().catch(() => ({}))) as {
+    error?: { message?: string; status?: string; code?: number };
+  };
+  const status = String(json.error?.status || '').toUpperCase();
+  if (
+    res.status === 409 ||
+    status === 'ALREADY_EXISTS' ||
+    status === 'FAILED_PRECONDITION' ||
+    (res.status === 400 && /already exists/i.test(json.error?.message || ''))
+  ) {
+    return { created: false };
+  }
+
+  throw new Error(
+    json.error?.message || `Firestore atomic create ${cleanPath} failed (${res.status}).`
+  );
+}
+
+/**
+ * Atomically verifies and consumes a single-use SSO challenge document (`ssoChallenges/{nonce}`)
+ * inside a Firestore read-write transaction so concurrent Netlify instances cannot replay it.
+ */
+export async function adminConsumeSsoChallengeAtomically(
+  nonce: string,
+  nowIso = new Date().toISOString()
+): Promise<{
+  status: 'consumed' | 'already_used' | 'expired' | 'not_found';
+  challenge?: Record<string, unknown>;
+}> {
+  const docPath = `ssoChallenges/${nonce}`;
+  const tx = await adminBeginTransaction();
+  const docs = await adminBatchGetDocs([docPath], tx);
+  const existing = docs.get(docPath) || null;
+
+  if (!existing) {
+    return { status: 'not_found' };
+  }
+  if (existing.used === true) {
+    return { status: 'already_used', challenge: existing };
+  }
+  const expiresAt = typeof existing.expiresAt === 'string' ? existing.expiresAt : '';
+  if (expiresAt && Date.parse(expiresAt) < Date.parse(nowIso)) {
+    return { status: 'expired', challenge: existing };
+  }
+
+  await adminCommitTransaction(tx, [
+    {
+      relativeDocPath: docPath,
+      data: {
+        used: true,
+        usedAt: nowIso,
+      },
+      mergeFields: ['used', 'usedAt'],
+      preconditionExists: true,
+    },
+  ]);
+
+  return { status: 'consumed', challenge: existing };
+}
+

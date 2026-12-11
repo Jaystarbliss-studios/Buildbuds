@@ -435,11 +435,14 @@
         "verifiedAt": { "type": "string", "format": "date-time" },
         "identityStatus": { "type": "string", "enum": ["registered_student", "identity_verified", "active_private_hub", "suspended_or_revoked"] },
         "privateHubAccess": { "type": "boolean" },
+        "explicitPrivateHubGrant": { "type": "boolean" },
+        "sessionInvalidatedAt": { "type": "string", "format": "date-time" },
         "entitlementCheckedAt": { "type": "string", "format": "date-time" },
         "entitlementLastUpdatedAt": { "type": "string", "format": "date-time" },
         "schoolId": { "type": "string" },
         "schoolName": { "type": "string" },
         "publicityPermission": { "type": "string", "enum": ["approved", "parent_consent_required", "private_only", "unknown"] },
+        "approvedPublicityPreference": { "type": "string", "enum": ["first_name_initial", "nickname_only", "nickname_or_first_initial", "school_attributed_only", "private_only"] },
         "linkedAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -620,6 +623,15 @@
     },
     "/ssoChallenges/{nonceId}": {
       "description": "Server-only short-lived single-use SSO challenges for replay protection"
+    },
+    "/integrationReplayNonces/{nonceId}": {
+      "description": "Server-only cross-instance HMAC replay nonce protection records"
+    },
+    "/integrationProcessedEvents/{eventId}": {
+      "description": "Server-only processed webhook event deduplication ledger"
+    },
+    "/cloudinaryAssetRegistry/{assetId}": {
+      "description": "Server-only Cloudinary asset ownership registry for showcase forwarding verification"
     }
   }
 }

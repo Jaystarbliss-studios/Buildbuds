@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { ApiRequest, ApiResponse } from '../../cloudinary/signature.ts';
 import {
   applyStrictCorsHeaders,
+  BUILD_BUDS_SERVICE_ID,
   checkRateLimit,
   createSignedSsoStateToken,
   DEFAULT_PRODUCTION_ORIGIN,
@@ -76,6 +77,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   const nonce = crypto.randomBytes(20).toString('hex');
+  // Preserve full-length cryptographic signed state token (never truncated)
   const stateToken = createSignedSsoStateToken({
     nonce,
     returnTo: safeReturnTo,
@@ -83,13 +85,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     ttlSeconds: 300,
   });
 
-  // Defense-in-depth: also persist short-lived single-use challenge in Firestore if Admin is configured
   if (isFirestoreAdminConfigured()) {
     const nowIso = new Date().toISOString();
     const expiresAtIso = new Date(Date.now() + 300_000).toISOString();
     try {
       await adminSetDoc(`ssoChallenges/${nonce}`, {
         nonce,
+        stateSha256: crypto.createHash('sha256').update(stateToken).digest('hex'),
         redirectUri: redirectCheck.normalized,
         returnTo: safeReturnTo,
         used: false,
@@ -102,8 +104,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   const authorizeUrl = new URL(cfg.ssoAuthorizeUrl);
-  authorizeUrl.searchParams.set('client_id', 'build-buds');
-  authorizeUrl.searchParams.set('response_type', 'code');
+  authorizeUrl.searchParams.set('client_id', cfg.serviceId || BUILD_BUDS_SERVICE_ID);
   authorizeUrl.searchParams.set('redirect_uri', redirectCheck.normalized);
   authorizeUrl.searchParams.set('state', stateToken);
   authorizeUrl.searchParams.set('nonce', nonce);

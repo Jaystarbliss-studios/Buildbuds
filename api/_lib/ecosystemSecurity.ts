@@ -1,9 +1,25 @@
 import crypto from 'node:crypto';
 import type { ApiRequest, ApiResponse } from '../cloudinary/signature.ts';
+import { adminCreateDocIfAbsent, isFirestoreAdminConfigured } from './firestoreAdmin.ts';
 
 export const ECOSYSTEM_API_VERSION = 'v1';
+export const ECOSYSTEM_CONTRACT_VERSION = 'v1.1';
+export const BUILD_BUDS_SERVICE_ID = 'build-buds';
+export const JAYSTARBLISS_SERVICE_ID = 'jaystarbliss-studios';
 export const DEFAULT_TIMESTAMP_SKEW_SECONDS = 300; // 5-minute replay window
 export const DEFAULT_PRODUCTION_ORIGIN = 'https://buildbuds.jaystarblissstudios.com';
+
+// Canonical V1.1 shared HMAC test vector (documented in docs/BUILD-BUDS-ECOSYSTEM-INTEGRATION.md)
+export const CANONICAL_HMAC_TEST_VECTOR = {
+  secret: 'jbs-v1-test-vector-secret-2026',
+  serviceId: BUILD_BUDS_SERVICE_ID,
+  keyId: 'bb-v1',
+  timestamp: '1765450000',
+  nonce: '0123456789abcdef0123456789abcdef',
+  method: 'POST',
+  path: '/api/v1/integrations/build-buds/students/authorize-post',
+  rawBody: '{"jaystarblissStudentId":"stu_001","buildBudsUid":"jbs_uid_001","action":"publish_post"}',
+} as const;
 
 // Bounded in-memory replay nonce store (nonce -> expiresAtMs)
 const replayNonceCache = new Map<string, number>();
@@ -13,27 +29,41 @@ const MAX_NONCE_CACHE_SIZE = 10_000;
 const rateLimitBuckets = new Map<string, number[]>();
 const MAX_RATE_BUCKETS = 5_000;
 
+export function getBuildBudsServiceId(): string {
+  return (process.env.JBS_INTEGRATION_SERVICE_ID || BUILD_BUDS_SERVICE_ID).trim() || BUILD_BUDS_SERVICE_ID;
+}
+
 export function computeBodySha256(rawBody: string | Buffer): string {
   return crypto.createHash('sha256').update(rawBody || '').digest('hex');
 }
 
+/**
+ * Canonical V1.1 8-field newline-delimited signing payload:
+ *   v1\n<serviceId>\n<keyId>\n<timestamp>\n<nonce>\n<METHOD>\n<path>\n<bodySha256>
+ */
 export function buildCanonicalSignaturePayload(params: {
+  serviceId: string;
+  keyId: string;
   timestamp: string;
   nonce: string;
   method: string;
   path: string;
   bodySha256: string;
+  apiVersion?: string;
 }): string {
+  const version = String(params.apiVersion || ECOSYSTEM_API_VERSION).trim();
   const cleanMethod = String(params.method || 'GET').toUpperCase();
   const cleanPath = String(params.path || '/').split('?')[0];
   return [
-    ECOSYSTEM_API_VERSION,
+    version,
+    params.serviceId.trim(),
+    params.keyId.trim(),
     params.timestamp.trim(),
     params.nonce.trim(),
     cleanMethod,
     cleanPath,
     params.bodySha256.toLowerCase(),
-  ].join('.');
+  ].join('\n');
 }
 
 export function computeHmacSha256Hex(payload: string, secret: string): string {
@@ -61,20 +91,27 @@ export function signServiceRequest(params: {
   path: string;
   body?: string;
   secret: string;
+  serviceId?: string;
   keyId?: string;
   timestamp?: string;
   nonce?: string;
 }): {
   'X-JBS-API-Version': string;
+  'X-JBS-Service-Id': string;
+  'X-JBS-Key-Id': string;
   'X-JBS-Timestamp': string;
   'X-JBS-Nonce': string;
   'X-JBS-Signature': string;
-  'X-JBS-Key-Id': string;
 } {
+  const serviceId = (params.serviceId || getBuildBudsServiceId()).trim();
+  const keyId = (params.keyId || process.env.JBS_INTEGRATION_KEY_ID || 'bb-v1').trim();
   const timestamp = params.timestamp || String(Math.floor(Date.now() / 1000));
   const nonce = params.nonce || crypto.randomBytes(16).toString('hex');
   const bodySha256 = computeBodySha256(params.body || '');
   const canonical = buildCanonicalSignaturePayload({
+    apiVersion: ECOSYSTEM_API_VERSION,
+    serviceId,
+    keyId,
     timestamp,
     nonce,
     method: params.method,
@@ -84,10 +121,11 @@ export function signServiceRequest(params: {
   const signature = computeHmacSha256Hex(canonical, params.secret);
   return {
     'X-JBS-API-Version': ECOSYSTEM_API_VERSION,
+    'X-JBS-Service-Id': serviceId,
+    'X-JBS-Key-Id': keyId,
     'X-JBS-Timestamp': timestamp,
     'X-JBS-Nonce': nonce,
     'X-JBS-Signature': signature,
-    'X-JBS-Key-Id': params.keyId || process.env.JBS_INTEGRATION_KEY_ID || 'bb-key-v1',
   };
 }
 
@@ -98,7 +136,6 @@ function pruneExpiredNonces(nowMs: number): void {
       replayNonceCache.delete(key);
     }
   }
-  // Hard cap protection against memory exhaustion
   if (replayNonceCache.size > MAX_NONCE_CACHE_SIZE) {
     const excess = replayNonceCache.size - MAX_NONCE_CACHE_SIZE;
     let removed = 0;
@@ -111,8 +148,8 @@ function pruneExpiredNonces(nowMs: number): void {
 }
 
 /**
- * Checks whether a nonce has already been used within its TTL window and records it atomically.
- * Returns `true` if fresh (not replayed), `false` if replayed.
+ * Checks whether a nonce has already been used within its TTL window in local memory
+ * and records it atomically. Returns `true` if fresh, `false` if replayed.
  */
 export function consumeReplayNonce(
   namespace: string,
@@ -156,6 +193,7 @@ export function getHeaderValue(
 export interface HmacVerificationResult {
   valid: boolean;
   error?: string;
+  serviceId?: string;
   keyId?: string;
   usedPreviousSecret?: boolean;
   nonce?: string;
@@ -163,14 +201,21 @@ export interface HmacVerificationResult {
 }
 
 /**
- * Verifies an incoming HMAC-SHA256 service-to-service or webhook request from Jaystarbliss Studios.
- * Supports primary + previous secret rotation, timestamp freshness window, and replay protection.
+ * Verifies an incoming canonical V1.1 HMAC-SHA256 service-to-service or webhook request.
+ * Enforces:
+ *  - X-JBS-API-Version === 'v1'
+ *  - X-JBS-Service-Id === expectedServiceId (defaults to 'jaystarbliss-studios')
+ *  - X-JBS-Key-Id present
+ *  - Timestamp freshness within ±300s
+ *  - Constant-time HMAC verification (primary + previous rotation secret)
+ *  - In-memory replay nonce protection
  */
 export function verifyServiceRequestSignature(params: {
   headers: Record<string, string | string[] | undefined>;
   method: string;
   path: string;
   rawBody: string;
+  expectedServiceId?: string;
   primarySecret?: string;
   previousSecret?: string;
   maxSkewSeconds?: number;
@@ -192,20 +237,45 @@ export function verifyServiceRequestSignature(params: {
     };
   }
 
+  const versionHeader = getHeaderValue(params.headers, 'x-jbs-api-version');
+  const serviceIdHeader = getHeaderValue(params.headers, 'x-jbs-service-id');
+  const keyIdHeader = getHeaderValue(params.headers, 'x-jbs-key-id');
   const timestampHeader = getHeaderValue(params.headers, 'x-jbs-timestamp');
   const nonceHeader = getHeaderValue(params.headers, 'x-jbs-nonce');
   const signatureHeader = getHeaderValue(params.headers, 'x-jbs-signature');
-  const keyIdHeader = getHeaderValue(params.headers, 'x-jbs-key-id') || 'unknown';
 
-  if (!timestampHeader || !nonceHeader || !signatureHeader) {
+  if (
+    !versionHeader ||
+    !serviceIdHeader ||
+    !keyIdHeader ||
+    !timestampHeader ||
+    !nonceHeader ||
+    !signatureHeader
+  ) {
     return {
       valid: false,
-      error: 'Missing required authentication headers (X-JBS-Timestamp, X-JBS-Nonce, X-JBS-Signature).',
+      error:
+        'Missing required authentication headers (X-JBS-API-Version, X-JBS-Service-Id, X-JBS-Key-Id, X-JBS-Timestamp, X-JBS-Nonce, X-JBS-Signature).',
+    };
+  }
+
+  if (versionHeader !== ECOSYSTEM_API_VERSION) {
+    return {
+      valid: false,
+      error: `Unsupported X-JBS-API-Version "${versionHeader}". Expected "${ECOSYSTEM_API_VERSION}".`,
+    };
+  }
+
+  const expectedService = (params.expectedServiceId || JAYSTARBLISS_SERVICE_ID).trim();
+  if (serviceIdHeader !== expectedService) {
+    return {
+      valid: false,
+      error: `Unauthorized X-JBS-Service-Id "${serviceIdHeader}". Expected "${expectedService}".`,
     };
   }
 
   const parsedTs = Number(timestampHeader);
-  if (!Number.isFinite(parsedTs) || parsedTs <= 0) {
+  if (!Number.isFinite(parsedTs) || parsedTs <= 0 || !Number.isInteger(parsedTs)) {
     return { valid: false, error: 'Invalid X-JBS-Timestamp header.' };
   }
 
@@ -224,6 +294,9 @@ export function verifyServiceRequestSignature(params: {
 
   const bodySha256 = computeBodySha256(params.rawBody || '');
   const canonical = buildCanonicalSignaturePayload({
+    apiVersion: versionHeader,
+    serviceId: serviceIdHeader,
+    keyId: keyIdHeader,
     timestamp: timestampHeader,
     nonce: nonceHeader,
     method: params.method,
@@ -264,11 +337,79 @@ export function verifyServiceRequestSignature(params: {
 
   return {
     valid: true,
+    serviceId: serviceIdHeader,
     keyId: keyIdHeader,
     usedPreviousSecret,
     nonce: nonceHeader,
     timestamp: parsedTs,
   };
+}
+
+/**
+ * Verifies canonical V1.1 HMAC signature AND enforces persistent cross-instance replay protection
+ * via Firestore `integrationReplayNonces/{namespace}_{nonce}` atomic create-if-absent.
+ */
+export async function verifyServiceRequestSignaturePersistent(params: {
+  headers: Record<string, string | string[] | undefined>;
+  method: string;
+  path: string;
+  rawBody: string;
+  expectedServiceId?: string;
+  primarySecret?: string;
+  previousSecret?: string;
+  maxSkewSeconds?: number;
+  nowSeconds?: number;
+  replayNamespace?: string;
+  persistReplayFn?: (docId: string, data: Record<string, unknown>) => Promise<{ created: boolean }>;
+}): Promise<HmacVerificationResult> {
+  const result = verifyServiceRequestSignature({
+    ...params,
+    skipReplayCheck: false,
+  });
+
+  if (!result.valid || !result.nonce) {
+    return result;
+  }
+
+  const namespace = (params.replayNamespace || 'jbs_hmac').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeNonce = result.nonce.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const docId = `${namespace}_${safeNonce}`;
+  const nowSec = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const maxSkew = params.maxSkewSeconds ?? DEFAULT_TIMESTAMP_SKEW_SECONDS;
+  const nonceRecord = {
+    namespace,
+    nonce: result.nonce,
+    serviceId: result.serviceId || JAYSTARBLISS_SERVICE_ID,
+    keyId: result.keyId || 'unknown',
+    createdAt: new Date(nowSec * 1000).toISOString(),
+    expiresAt: new Date((nowSec + maxSkew * 2) * 1000).toISOString(),
+  };
+
+  if (params.persistReplayFn) {
+    const persisted = await params.persistReplayFn(docId, nonceRecord);
+    if (!persisted.created) {
+      return {
+        valid: false,
+        error: 'Replay detected: request nonce has already been consumed across instances.',
+      };
+    }
+    return result;
+  }
+
+  if (isFirestoreAdminConfigured()) {
+    const persisted = await adminCreateDocIfAbsent(
+      `integrationReplayNonces/${docId}`,
+      nonceRecord
+    );
+    if (!persisted.created) {
+      return {
+        valid: false,
+        error: 'Replay detected: request nonce has already been consumed across instances.',
+      };
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -373,7 +514,7 @@ export function getAllowedCorsOrigins(): string[] {
 }
 
 export function isAllowedOrigin(origin: string | undefined): boolean {
-  if (!origin) return true; // Same-origin or server-to-server call without Origin header
+  if (!origin) return true;
   const allowed = getAllowedCorsOrigins();
   return allowed.includes(origin);
 }
@@ -394,7 +535,7 @@ export function applyStrictCorsHeaders(
   res.setHeader('Access-Control-Allow-Methods', methods);
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Idempotency-Key, X-JBS-Timestamp, X-JBS-Nonce, X-JBS-Signature, X-JBS-Key-Id, X-JBS-API-Version'
+    'Content-Type, Authorization, Idempotency-Key, X-JBS-Timestamp, X-JBS-Nonce, X-JBS-Signature, X-JBS-Key-Id, X-JBS-Service-Id, X-JBS-API-Version'
   );
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
@@ -449,7 +590,6 @@ function getSsoStateSecret(): string {
     ''
   ).trim();
   if (secret) return secret;
-  // Ephemeral fallback strictly for non-production local dev when env isn't set yet
   return 'dev-ephemeral-sso-state-secret-do-not-use-in-prod';
 }
 

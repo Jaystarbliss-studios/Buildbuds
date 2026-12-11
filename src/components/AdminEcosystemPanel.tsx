@@ -117,18 +117,22 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
           </div>
           <span
             className={`px-2.5 py-1 rounded text-[11px] font-bold uppercase tracking-wider ${
-              connection?.healthStatus === 'healthy'
+              connection?.healthStatus === 'connected'
                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                : connection?.healthStatus === 'degraded'
-                  ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
-                  : 'bg-white/10 text-white/75 border border-white/15'
+                : connection?.healthStatus === 'configured_unverified'
+                  ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
+                  : connection?.healthStatus === 'degraded'
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
+                    : 'bg-white/10 text-white/75 border border-white/15'
             }`}
           >
-            {connection?.healthStatus === 'healthy'
-              ? 'Connected & Ready'
-              : connection?.healthStatus === 'degraded'
-                ? 'Partially Configured'
-                : 'Awaiting External Configuration'}
+            {connection?.healthStatus === 'connected'
+              ? 'Connected (Verified)'
+              : connection?.healthStatus === 'configured_unverified'
+                ? 'Configured — Unverified'
+                : connection?.healthStatus === 'degraded'
+                  ? 'Partially Configured'
+                  : 'Awaiting External Configuration'}
           </span>
         </div>
 
@@ -136,11 +140,11 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
           <div className="p-3.5 rounded-lg border border-white/10 bg-[#0D0F14] space-y-1">
             <div className="text-[11px] text-white/50 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-[#FFF025]" />
-              <span>SSO & HMAC Signing</span>
+              <span>SSO &amp; HMAC V1.1</span>
             </div>
             <div className="text-xs font-bold text-white">
               {connection?.ssoConfigured
-                ? 'Configured (HTTPS + HMAC)'
+                ? `Configured (${connection.serviceId || 'build-buds'})`
                 : 'Waiting for JBS API URL & Secret'}
             </div>
             <div className="text-[11px] text-white/45">
@@ -209,9 +213,17 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
           >
             <span>Incremental Sync</span>
           </button>
-          <span className="text-[11px] text-white/45 ml-auto">
-            Last Webhook: {formatShortTime(connection?.lastWebhookReceivedAt)}
-          </span>
+          <div className="text-[11px] text-white/50 ml-auto flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>Verified Traffic: {formatShortTime(connection?.lastVerifiedCommunicationAt)}</span>
+            <span>• Webhook: {formatShortTime(connection?.lastWebhookReceivedAt)}</span>
+            <span>• Stats Served: {formatShortTime(connection?.lastStatisticsServedAt)}</span>
+            {typeof connection?.failedDiagnosticsCount === 'number' &&
+              connection.failedDiagnosticsCount > 0 && (
+                <span className="text-amber-300 font-semibold">
+                  • {connection.failedDiagnosticsCount} failed/denied
+                </span>
+              )}
+          </div>
         </div>
       </section>
 

@@ -3,8 +3,11 @@ import { verifyFirebaseIdTokenOptional } from '../_lib/firebaseAuthVerifier.ts';
 import { applyStrictCorsHeaders, checkRateLimit } from '../_lib/ecosystemSecurity.ts';
 import {
   fetchOfficialSchoolsFromJaystarbliss,
+  markVerifiedJaystarblissCommunication,
   normalizeOfficialSchoolRecord,
   recordIntegrationDiagnostic,
+  type JaystarblissApiResult,
+  type JaystarblissSchoolsSyncResponse,
 } from '../_lib/jaystarblissClient.ts';
 import {
   adminGetDoc,
@@ -13,6 +16,9 @@ import {
   isFirestoreAdminConfigured,
 } from '../_lib/firestoreAdmin.ts';
 import type { OfficialAffiliatedSchool } from '../../src/types/ecosystem.ts';
+
+const MAX_SYNC_PAGES = 50;
+const DEFAULT_PAGE_LIMIT = 100;
 
 function parseBody(body: unknown): Record<string, unknown> {
   if (!body) return {};
@@ -26,9 +32,94 @@ function parseBody(body: unknown): Record<string, unknown> {
   return typeof body === 'object' ? (body as Record<string, unknown>) : {};
 }
 
+export async function fetchAllPaginatedOfficialSchools(params: {
+  since?: string;
+  limit?: number;
+  maxPages?: number;
+  fetchPage?: (args: {
+    since?: string;
+    cursor?: string;
+    limit?: number;
+  }) => Promise<JaystarblissApiResult<JaystarblissSchoolsSyncResponse>>;
+}): Promise<{
+  ok: boolean;
+  status: number;
+  error?: string;
+  notConfigured?: boolean;
+  retriesUsed: number;
+  pagesFetched: number;
+  syncedAt: string;
+  schools: OfficialAffiliatedSchool[];
+}> {
+  const fetchPage = params.fetchPage || fetchOfficialSchoolsFromJaystarbliss;
+  const maxPages = Math.min(Math.max(params.maxPages ?? MAX_SYNC_PAGES, 1), MAX_SYNC_PAGES);
+  const limit = params.limit ?? DEFAULT_PAGE_LIMIT;
+
+  const schoolsById = new Map<string, OfficialAffiliatedSchool>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  let pagesFetched = 0;
+  let totalRetries = 0;
+  let latestSyncedAt = new Date().toISOString();
+
+  while (pagesFetched < maxPages) {
+    const pageRes = await fetchPage({
+      since: params.since,
+      cursor,
+      limit,
+    });
+    totalRetries += pageRes.retriesUsed;
+
+    if (!pageRes.ok || !pageRes.data) {
+      return {
+        ok: false,
+        status: pageRes.status,
+        error: pageRes.error || 'Failed to fetch official schools from Jaystarbliss Studios.',
+        notConfigured: pageRes.notConfigured,
+        retriesUsed: totalRetries,
+        pagesFetched,
+        syncedAt: latestSyncedAt,
+        schools: Array.from(schoolsById.values()),
+      };
+    }
+
+    pagesFetched += 1;
+    if (pageRes.data.syncedAt) {
+      latestSyncedAt = pageRes.data.syncedAt;
+    }
+
+    const rawSchools = Array.isArray(pageRes.data.schools) ? pageRes.data.schools : [];
+    for (const item of rawSchools) {
+      const normalized = normalizeOfficialSchoolRecord(item);
+      if (!normalized) continue;
+      schoolsById.set(normalized.id, normalized);
+    }
+
+    const nextCursor =
+      typeof pageRes.data.nextCursor === 'string' && pageRes.data.nextCursor.trim()
+        ? pageRes.data.nextCursor.trim()
+        : undefined;
+
+    if (!pageRes.data.hasMore || !nextCursor || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    retriesUsed: totalRetries,
+    pagesFetched,
+    syncedAt: latestSyncedAt,
+    schools: Array.from(schoolsById.values()),
+  };
+}
+
 /**
  * Syncs official affiliated schools from Jaystarbliss Studios (`GET /api/v1/integrations/build-buds/schools`).
- * - Supports full or incremental (`since`) synchronization.
+ * - Supports full or incremental (`since`) synchronization with full cursor pagination.
  * - Uses stable Jaystarbliss school IDs (`officialSchools/{schoolId}`) to prevent duplicates.
  * - Preserves historical project references when a school is suspended or de-affiliated (never deletes historical docs).
  */
@@ -70,72 +161,59 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     }
   }
 
-  const fetchRes = await fetchOfficialSchoolsFromJaystarbliss({ since });
+  const syncRes = await fetchAllPaginatedOfficialSchools({ since });
   const nowIso = new Date().toISOString();
 
-  if (!fetchRes.ok || !fetchRes.data) {
+  if (!syncRes.ok) {
     await recordIntegrationDiagnostic({
       category: 'school_sync',
       action: `sync_${mode}`,
-      status: fetchRes.notConfigured ? 'not_configured' : 'failed',
-      httpStatus: fetchRes.status,
-      retryCount: fetchRes.retriesUsed,
+      status: syncRes.notConfigured ? 'not_configured' : 'failed',
+      httpStatus: syncRes.status,
+      retryCount: syncRes.retriesUsed,
       actorUid: verifiedUser.uid,
-      message: fetchRes.error || 'Failed to fetch official schools from Jaystarbliss Studios.',
+      message: syncRes.error || 'Failed to fetch official schools from Jaystarbliss Studios.',
     });
-    return res.status(fetchRes.status).json({
-      error: fetchRes.error || 'Could not sync official schools from Jaystarbliss Studios.',
-      notConfigured: Boolean(fetchRes.notConfigured),
+    return res.status(syncRes.status).json({
+      error: syncRes.error || 'Could not sync official schools from Jaystarbliss Studios.',
+      notConfigured: Boolean(syncRes.notConfigured),
     });
   }
 
-  const rawSchools = Array.isArray(fetchRes.data.schools) ? fetchRes.data.schools : [];
-  const normalizedList: OfficialAffiliatedSchool[] = [];
-  const seenIds = new Set<string>();
-
-  for (const item of rawSchools) {
-    const normalized = normalizeOfficialSchoolRecord(item);
-    if (!normalized) continue;
-    if (seenIds.has(normalized.id)) continue;
-    seenIds.add(normalized.id);
-    normalizedList.push(normalized);
+  for (const normalized of syncRes.schools) {
     await adminSetDoc(
       `officialSchools/${normalized.id}`,
-      normalized as unknown as Record<string, unknown>
+      normalized as unknown as Record<string, unknown>,
+      { merge: true }
     );
   }
 
-  // Count active official schools currently stored
   const storedSchools = await adminListCollection('officialSchools', { maxDocs: 500 });
   const activeCount = storedSchools.filter((d) => d.data.affiliationStatus === 'active').length;
 
-  await adminSetDoc(
-    'integrationStatus/jaystarbliss',
-    {
-      lastSchoolSyncAt: fetchRes.data.syncedAt || nowIso,
-      lastSchoolSyncStatus: 'success',
-      lastSchoolSyncMode: mode,
-      lastSchoolSyncCount: activeCount,
-      updatedAt: nowIso,
-    },
-    { merge: true }
-  );
+  await markVerifiedJaystarblissCommunication({
+    lastSchoolSyncAt: syncRes.syncedAt || nowIso,
+    lastSchoolSyncStatus: 'success',
+    lastSchoolSyncMode: mode,
+    lastSchoolSyncCount: activeCount,
+  });
 
   await recordIntegrationDiagnostic({
     category: 'school_sync',
     action: `sync_${mode}`,
     status: 'success',
     httpStatus: 200,
-    retryCount: fetchRes.retriesUsed,
+    retryCount: syncRes.retriesUsed,
     actorUid: verifiedUser.uid,
-    message: `Synchronized ${normalizedList.length} official Jaystarbliss school record(s) (${activeCount} active).`,
+    message: `Synchronized ${syncRes.schools.length} official Jaystarbliss school record(s) across ${syncRes.pagesFetched} page(s) (${activeCount} active).`,
   });
 
   return res.status(200).json({
-    synced: normalizedList.length,
+    synced: syncRes.schools.length,
+    pagesFetched: syncRes.pagesFetched,
     activeOfficialSchools: activeCount,
     mode,
-    syncedAt: fetchRes.data.syncedAt || nowIso,
-    schools: normalizedList,
+    syncedAt: syncRes.syncedAt || nowIso,
+    schools: syncRes.schools,
   });
 }

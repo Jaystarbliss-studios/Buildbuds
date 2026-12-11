@@ -25,9 +25,10 @@ export const JaystarblissSSOCallbackPage: React.FC<JaystarblissSSOCallbackPagePr
     const params = new URLSearchParams(window.location.search);
     const code = (params.get('code') || '').trim();
     const state = (params.get('state') || '').trim();
+    const nonce = (params.get('nonce') || '').trim();
     const errorParam = (params.get('error_description') || params.get('error') || '').trim();
 
-    // Immediately scrub single-use auth code and state from browser URL & history
+    // Immediately scrub single-use auth code, state, and nonce from browser URL & history
     try {
       window.history.replaceState({}, '', '/auth/jaystarbliss/callback');
     } catch {
@@ -48,7 +49,7 @@ export const JaystarblissSSOCallbackPage: React.FC<JaystarblissSSOCallbackPagePr
       return;
     }
 
-    completeJaystarblissSsoExchange(code, state)
+    completeJaystarblissSsoExchange(code, state, nonce || undefined)
       .then((res) => {
         setStatus('success');
         setMessage(`Welcome back, ${res.profile.displayName}! Your Build Buds session is ready.`);

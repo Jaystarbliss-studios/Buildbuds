@@ -8,7 +8,10 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test src/utils/*.test.ts",
+    "test:ecosystem": "tsx --test src/utils/ecosystemIntegration.test.ts",
+    "test:rules": "tsx --test src/utils/firestoreRules.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

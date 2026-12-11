@@ -179,6 +179,34 @@ export async function evaluateStudentPublishingEntitlement(params: {
     };
   }
 
+  // 2b. Enforce global session logout webhook marker if student was signed out after last SSO verification
+  if (
+    linkDoc.sessionInvalidatedAt &&
+    (!linkDoc.verifiedAt || Date.parse(linkDoc.sessionInvalidatedAt) > Date.parse(linkDoc.verifiedAt))
+  ) {
+    await recordIntegrationDiagnostic({
+      category: 'entitlement',
+      action,
+      status: 'denied',
+      httpStatus: 401,
+      actorUid: verifiedUser.uid,
+      message: 'Blocked protected student action because Jaystarbliss session was invalidated via logout webhook.',
+    });
+    return {
+      allowed: false,
+      httpStatus: 401,
+      isAdmin: false,
+      linkedToJaystarbliss: true,
+      jaystarblissStudentId: linkDoc.jaystarblissStudentId,
+      identityStatus: linkDoc.identityStatus || 'registered_student',
+      privateHubAccess: false,
+      source: 'jaystarbliss_live',
+      message:
+        'Your Jaystarbliss Studios session was signed out. Please sign in again via Jaystarbliss Studios.',
+      checkedAt,
+    };
+  }
+
   // 3. Verify Jaystarbliss Integration API is configured (fail CLOSED)
   const jbsReady = deps?.isJaystarblissApiConfigured
     ? deps.isJaystarblissApiConfigured()
@@ -250,10 +278,13 @@ export async function evaluateStudentPublishingEntitlement(params: {
   }
 
   const upstream = authResult.data;
+  // Policy invariant: official school affiliation alone NEVER grants Private Hub access.
   const isStrictlyActiveHub =
     upstream.authorized === true &&
     upstream.privateHubAccess === true &&
-    upstream.identityStatus === 'active_private_hub';
+    upstream.identityStatus === 'active_private_hub' &&
+    upstream.explicitPrivateHubGrant !== false &&
+    upstream.schoolAffiliationOnly !== true;
 
   // Persist fresh entitlement snapshot to server-controlled identity link
   if (deps?.persistEntitlementCheck) {
@@ -274,6 +305,7 @@ export async function evaluateStudentPublishingEntitlement(params: {
         {
           identityStatus: upstream.identityStatus,
           privateHubAccess: isStrictlyActiveHub,
+          explicitPrivateHubGrant: isStrictlyActiveHub,
           entitlementCheckedAt: checkedAt,
           ...(upstream.entitlementLastUpdatedAt
             ? { entitlementLastUpdatedAt: upstream.entitlementLastUpdatedAt }
@@ -283,18 +315,24 @@ export async function evaluateStudentPublishingEntitlement(params: {
           ...(upstream.publicityPermission
             ? { publicityPermission: upstream.publicityPermission }
             : {}),
+          ...(upstream.approvedPublicityPreference
+            ? { approvedPublicityPreference: upstream.approvedPublicityPreference }
+            : {}),
+          ...(upstream.publicityConsentEvidence
+            ? { publicityConsentEvidence: upstream.publicityConsentEvidence }
+            : {}),
           updatedAt: checkedAt,
         },
         { merge: true }
       );
 
-      // Immediately revoke local Private Hub membership if suspended or revoked upstream
-      if (upstream.identityStatus === 'suspended_or_revoked') {
+      // Immediately revoke local Private Hub membership if suspended/revoked or not explicitly granted
+      if (upstream.identityStatus === 'suspended_or_revoked' || !isStrictlyActiveHub) {
         await adminSetDoc(
           `communityMemberships/${verifiedUser.uid}`,
           {
             uid: verifiedUser.uid,
-            status: 'revoked',
+            status: upstream.identityStatus === 'suspended_or_revoked' ? 'suspended' : 'revoked',
             updatedAt: checkedAt,
           },
           { merge: true }
@@ -305,6 +343,7 @@ export async function evaluateStudentPublishingEntitlement(params: {
         'integrationStatus/jaystarbliss',
         {
           lastEntitlementCheckAt: checkedAt,
+          lastVerifiedCommunicationAt: checkedAt,
           updatedAt: checkedAt,
         },
         { merge: true }

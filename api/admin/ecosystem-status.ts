@@ -1,6 +1,10 @@
 import type { ApiRequest, ApiResponse } from '../cloudinary/signature.ts';
 import { verifyFirebaseIdTokenOptional } from '../_lib/firebaseAuthVerifier.ts';
-import { applyStrictCorsHeaders, ECOSYSTEM_API_VERSION } from '../_lib/ecosystemSecurity.ts';
+import {
+  applyStrictCorsHeaders,
+  ECOSYSTEM_API_VERSION,
+  getBuildBudsServiceId,
+} from '../_lib/ecosystemSecurity.ts';
 import {
   getJaystarblissConfigState,
   getRecentInMemoryDiagnostics,
@@ -19,8 +23,36 @@ import type {
 } from '../../src/types/ecosystem.ts';
 
 /**
- * Admin Center Ecosystem Status & Diagnostics endpoint (Phase 12).
- * Returns connection readiness, official school directory sync state, showcase forwarding list,
+ * Computes an honest integration health status:
+ * - NEVER reports `connected` merely because env vars exist.
+ * - Requires at least one verified authenticated communication (`lastVerifiedCommunicationAt`)
+ *   to report `connected`; otherwise reports `configured_unverified`.
+ */
+export function computeHonestIntegrationHealthStatus(params: {
+  jaystarblissApiConfigured: boolean;
+  firebaseAdminConfigured: boolean;
+  cloudinaryConfigured: boolean;
+  lastVerifiedCommunicationAt: string | null;
+}): IntegrationConnectionSummary['healthStatus'] {
+  if (!params.jaystarblissApiConfigured && !params.firebaseAdminConfigured) {
+    return 'waiting_for_configuration';
+  }
+  if (
+    !params.jaystarblissApiConfigured ||
+    !params.firebaseAdminConfigured ||
+    !params.cloudinaryConfigured
+  ) {
+    return 'degraded';
+  }
+  if (!params.lastVerifiedCommunicationAt) {
+    return 'configured_unverified';
+  }
+  return 'connected';
+}
+
+/**
+ * Admin Center Ecosystem Status & Diagnostics endpoint (V1.1).
+ * Returns honest connection readiness, official school directory sync state, showcase forwarding list,
  * and recent integration diagnostics without ever exposing raw secrets or credentials.
  */
 export default async function handler(req: ApiRequest, res: ApiResponse) {
@@ -55,6 +87,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   let lastWebhookReceivedAt: string | null = null;
   let lastEntitlementCheckAt: string | null = null;
   let lastForwardAttemptAt: string | null = null;
+  let lastStatisticsServedAt: string | null = null;
+  let lastVerifiedCommunicationAt: string | null = null;
 
   let officialSchools: OfficialAffiliatedSchool[] = [];
   let showcaseForwards: JaystarblissShowcaseForward[] = [];
@@ -91,6 +125,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           typeof statusSnap.data.lastForwardAttemptAt === 'string'
             ? statusSnap.data.lastForwardAttemptAt
             : null;
+        lastStatisticsServedAt =
+          typeof statusSnap.data.lastStatisticsServedAt === 'string'
+            ? statusSnap.data.lastStatisticsServedAt
+            : null;
+        lastVerifiedCommunicationAt =
+          typeof statusSnap.data.lastVerifiedCommunicationAt === 'string'
+            ? statusSnap.data.lastVerifiedCommunicationAt
+            : null;
       }
 
       officialSchools = schoolsDocs
@@ -120,15 +162,20 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     }
   }
 
-  const healthStatus: IntegrationConnectionSummary['healthStatus'] =
-    jbsCfg.configured && adminReady && cloudinaryConfigured
-      ? 'healthy'
-      : jbsCfg.configured || adminReady
-        ? 'degraded'
-        : 'waiting_for_configuration';
+  const failedDiagnosticsCount = diagnostics.filter(
+    (d) => d.status === 'failed' || d.status === 'denied'
+  ).length;
+
+  const healthStatus = computeHonestIntegrationHealthStatus({
+    jaystarblissApiConfigured: jbsCfg.configured,
+    firebaseAdminConfigured: adminReady,
+    cloudinaryConfigured,
+    lastVerifiedCommunicationAt,
+  });
 
   const connection: IntegrationConnectionSummary = {
     apiVersion: ECOSYSTEM_API_VERSION,
+    serviceId: getBuildBudsServiceId(),
     jaystarblissApiConfigured: jbsCfg.configured,
     jaystarblissApiBaseHost: jbsCfg.baseHost,
     hmacSigningConfigured: jbsCfg.hmacSecretConfigured,
@@ -145,6 +192,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     lastWebhookReceivedAt,
     lastEntitlementCheckAt,
     lastForwardAttemptAt,
+    lastStatisticsServedAt,
+    lastVerifiedCommunicationAt,
+    failedDiagnosticsCount,
     healthStatus,
   };
 

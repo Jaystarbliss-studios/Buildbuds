@@ -2,14 +2,16 @@ import type { ApiRequest, ApiResponse } from '../../../cloudinary/signature.ts';
 import {
   applyStrictCorsHeaders,
   ECOSYSTEM_API_VERSION,
+  ECOSYSTEM_CONTRACT_VERSION,
+  getBuildBudsServiceId,
 } from '../../../_lib/ecosystemSecurity.ts';
 import { getJaystarblissConfigState } from '../../../_lib/jaystarblissClient.ts';
-import { isFirestoreAdminConfigured } from '../../../_lib/firestoreAdmin.ts';
+import { adminGetDoc, isFirestoreAdminConfigured } from '../../../_lib/firestoreAdmin.ts';
 
 /**
- * Integration Health Check Endpoint (Phase 11).
+ * Integration Health Check Endpoint (V1.1).
  * Route: GET /api/v1/integrations/jaystarbliss/health
- * Exposes readiness flags and version metadata without leaking any secrets or credentials.
+ * Exposes honest readiness & verified communication metadata without leaking secrets.
  */
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (!applyStrictCorsHeaders(req, res, 'GET, OPTIONS')) {
@@ -30,10 +32,31 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       process.env.CLOUDINARY_API_SECRET?.trim()
   );
 
+  let lastVerifiedCommunicationAt: string | null = null;
+  if (firebaseAdminReady) {
+    try {
+      const snap = await adminGetDoc('integrationStatus/jaystarbliss');
+      if (snap.exists && typeof snap.data?.lastVerifiedCommunicationAt === 'string') {
+        lastVerifiedCommunicationAt = snap.data.lastVerifiedCommunicationAt;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const status = !jbsCfg.configured || !firebaseAdminReady
+    ? 'awaiting_external_configuration'
+    : lastVerifiedCommunicationAt
+      ? 'connected'
+      : 'configured_unverified';
+
   return res.status(200).json({
     service: 'build-buds-ecosystem-integration',
+    serviceId: getBuildBudsServiceId(),
     apiVersion: ECOSYSTEM_API_VERSION,
-    status: jbsCfg.configured && firebaseAdminReady ? 'ready' : 'awaiting_external_configuration',
+    contractVersion: ECOSYSTEM_CONTRACT_VERSION,
+    status,
+    lastVerifiedCommunicationAt,
     timestamp: new Date().toISOString(),
     checks: {
       jaystarblissApiConfigured: jbsCfg.configured,

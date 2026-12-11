@@ -66,7 +66,8 @@ export async function startJaystarblissSso(returnTo = '/community'): Promise<{
  */
 export async function completeJaystarblissSsoExchange(
   code: string,
-  state: string
+  state: string,
+  nonce?: string
 ): Promise<{
   user: User;
   profile: BuilderProfile;
@@ -77,7 +78,7 @@ export async function completeJaystarblissSsoExchange(
   const res = await fetch('/api/sso/jaystarbliss/exchange', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code, state }),
+    body: JSON.stringify({ code, state, ...(nonce ? { nonce } : {}) }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     customToken?: string;

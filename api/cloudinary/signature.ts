@@ -21,17 +21,24 @@ export interface ApiResponse {
   end: (data?: string) => void;
 }
 
-const ALLOWED_MIME_TYPES = new Set([
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
   'image/jpg',
   'image/png',
   'image/webp',
   'image/avif',
 ]);
+const ALLOWED_IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'avif']);
 
-const ALLOWED_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'avif']);
+const ALLOWED_VIDEO_MIME_TYPES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+]);
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov']);
 
 const MAX_PROJECT_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_PROJECT_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB
 const MAX_PROFILE_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB
 
 export interface ResolvedCloudinaryUploadPolicy {
@@ -39,16 +46,22 @@ export interface ResolvedCloudinaryUploadPolicy {
   folder: string;
   uploadPreset: string;
   maxBytes: number;
-  resourceType: 'image';
+  resourceType: 'image' | 'video';
+  allowedResourceTypes: Array<'image' | 'video'>;
   requiresPrivateHubEntitlement: boolean;
 }
 
 /**
- * Maps an explicit upload purpose to strict server-controlled Cloudinary folder, signed preset,
- * resource type, and size limit (Phase 9). Never accepts arbitrary folder or preset strings from clients.
+ * Maps an explicit upload purpose + resource type to strict server-controlled Cloudinary folder,
+ * signed preset, resource type, and size limit (V1.1).
+ * - `student_project`: supports `image` (5 MB) and `video` (25 MB), requires live Private Hub entitlement.
+ * - `hub_cover`: supports `image` only (5 MB), requires live Private Hub entitlement.
+ * - `profile_media`: supports `image` only (2 MB), independent community permission.
+ * Never accepts arbitrary folder, preset, `raw`, or `auto` resource types from clients.
  */
 export function resolveCloudinaryUploadPolicy(
-  rawPurpose: unknown
+  rawPurpose: unknown,
+  rawResourceType: unknown = 'image'
 ): ResolvedCloudinaryUploadPolicy {
   const purpose: CloudinaryUploadPurpose =
     rawPurpose === 'profile_media'
@@ -56,6 +69,9 @@ export function resolveCloudinaryUploadPolicy(
       : rawPurpose === 'hub_cover'
         ? 'hub_cover'
         : 'student_project';
+
+  const requestedType =
+    typeof rawResourceType === 'string' ? rawResourceType.toLowerCase().trim() : 'image';
 
   if (purpose === 'profile_media') {
     return {
@@ -68,20 +84,39 @@ export function resolveCloudinaryUploadPolicy(
       ).trim(),
       maxBytes: MAX_PROFILE_IMAGE_BYTES,
       resourceType: 'image',
+      allowedResourceTypes: ['image'],
       requiresPrivateHubEntitlement: false,
     };
   }
 
+  if (purpose === 'hub_cover') {
+    return {
+      purpose: 'hub_cover',
+      folder: (process.env.CLOUDINARY_PROJECT_FOLDER || 'build-buds/student-projects').trim(),
+      uploadPreset: (
+        process.env.CLOUDINARY_PROJECT_UPLOAD_PRESET ||
+        process.env.CLOUDINARY_UPLOAD_PRESET ||
+        'bb-student-projects-signed'
+      ).trim(),
+      maxBytes: MAX_PROJECT_IMAGE_BYTES,
+      resourceType: 'image',
+      allowedResourceTypes: ['image'],
+      requiresPrivateHubEntitlement: true,
+    };
+  }
+
+  const isVideo = requestedType === 'video';
   return {
-    purpose,
+    purpose: 'student_project',
     folder: (process.env.CLOUDINARY_PROJECT_FOLDER || 'build-buds/student-projects').trim(),
     uploadPreset: (
       process.env.CLOUDINARY_PROJECT_UPLOAD_PRESET ||
       process.env.CLOUDINARY_UPLOAD_PRESET ||
       'bb-student-projects-signed'
     ).trim(),
-    maxBytes: MAX_PROJECT_IMAGE_BYTES,
-    resourceType: 'image',
+    maxBytes: isVideo ? MAX_PROJECT_VIDEO_BYTES : MAX_PROJECT_IMAGE_BYTES,
+    resourceType: isVideo ? 'video' : 'image',
+    allowedResourceTypes: ['image', 'video'],
     requiresPrivateHubEntitlement: true,
   };
 }
@@ -116,7 +151,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     const verifiedUser = await verifyFirebaseIdTokenOptional(req.headers.authorization);
     if (!verifiedUser) {
       return res.status(401).json({
-        error: 'Authentication required. Please sign in before uploading images.',
+        error: 'Authentication required. Please sign in before uploading media.',
       });
     }
 
@@ -138,16 +173,22 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       });
     }
 
-    const resourceType = typeof body.resourceType === 'string' ? body.resourceType.trim() : 'image';
-    if (resourceType !== 'image') {
+    const rawResourceType =
+      typeof body.resourceType === 'string' ? body.resourceType.toLowerCase().trim() : 'image';
+    if (rawResourceType !== 'image' && rawResourceType !== 'video') {
       return res.status(400).json({
-        error: 'Unsupported resource type. Only verified image uploads are permitted.',
+        error: `Unsupported resource type "${rawResourceType}". Only governed image or student project video uploads are permitted.`,
       });
     }
 
-    const policy = resolveCloudinaryUploadPolicy(body.purpose);
+    const policy = resolveCloudinaryUploadPolicy(body.purpose, rawResourceType);
+    if (!policy.allowedResourceTypes.includes(rawResourceType as 'image' | 'video')) {
+      return res.status(400).json({
+        error: `Resource type "${rawResourceType}" is not permitted for "${policy.purpose}".`,
+      });
+    }
 
-    // 3. Enforce fresh live Jaystarbliss Private Hub entitlement for student project/post uploads (Phase 4 & Phase 9)
+    // 3. Enforce fresh live Jaystarbliss Private Hub entitlement for student project/cover uploads
     if (policy.requiresPrivateHubEntitlement) {
       const entitlement = await evaluateStudentPublishingEntitlement({
         verifiedUser,
@@ -189,26 +230,42 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     const fileSize = typeof body.fileSize === 'number' ? body.fileSize : Number(body.fileSize);
     const ext = fileName.includes('.') ? fileName.split('.').pop()?.toLowerCase() || '' : '';
 
-    if (!fileType || !ALLOWED_MIME_TYPES.has(fileType) || (fileName && !ALLOWED_EXTENSIONS.has(ext))) {
-      return res.status(400).json({
-        error: 'Unsupported image format. Allowed formats: JPEG, PNG, WebP, and AVIF.',
-      });
+    if (policy.resourceType === 'video') {
+      if (
+        !fileType ||
+        !ALLOWED_VIDEO_MIME_TYPES.has(fileType) ||
+        (fileName && !ALLOWED_VIDEO_EXTENSIONS.has(ext))
+      ) {
+        return res.status(400).json({
+          error: 'Unsupported video format. Allowed formats: MP4, WebM, and MOV.',
+        });
+      }
+    } else {
+      if (
+        !fileType ||
+        !ALLOWED_IMAGE_MIME_TYPES.has(fileType) ||
+        (fileName && !ALLOWED_IMAGE_EXTENSIONS.has(ext))
+      ) {
+        return res.status(400).json({
+          error: 'Unsupported image format. Allowed formats: JPEG, PNG, WebP, and AVIF.',
+        });
+      }
     }
 
     if (!Number.isFinite(fileSize) || fileSize <= 0) {
-      return res.status(400).json({ error: 'Image file size is invalid or empty.' });
+      return res.status(400).json({ error: 'Media file size is invalid or empty.' });
     }
 
     if (fileSize > policy.maxBytes) {
       const maxMb = (policy.maxBytes / (1024 * 1024)).toFixed(0);
       return res.status(400).json({
-        error: `Image exceeds the ${maxMb} MB maximum file size for ${policy.purpose.replace('_', ' ')}.`,
+        error: `File exceeds the ${maxMb} MB maximum size for ${policy.purpose.replace('_', ' ')} ${policy.resourceType} uploads.`,
       });
     }
 
     const timestamp = Math.floor(Date.now() / 1000);
     const safeUid = verifiedUser.uid.replace(/[^a-zA-Z0-9_-]/g, '');
-    const context = `owner_uid=${safeUid}|app=buildbuds|purpose=${policy.purpose}`;
+    const context = `owner_uid=${safeUid}|app=buildbuds|purpose=${policy.purpose}|resource=${policy.resourceType}`;
 
     // Build signed parameters strictly matching the Cloudinary upload form fields
     const paramsToSign: Record<string, string | number> = {
@@ -222,11 +279,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
     await recordIntegrationDiagnostic({
       category: 'cloudinary',
-      action: `sign_${policy.purpose}`,
+      action: `sign_${policy.purpose}_${policy.resourceType}`,
       status: 'success',
       httpStatus: 200,
       actorUid: verifiedUser.uid,
-      message: `Issued signed Cloudinary upload token for ${policy.folder} (${policy.uploadPreset}).`,
+      message: `Issued signed Cloudinary ${policy.resourceType} upload token for ${policy.folder} (${policy.uploadPreset}).`,
     });
 
     return res.status(200).json({

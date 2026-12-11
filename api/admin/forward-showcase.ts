@@ -20,6 +20,8 @@ import type { PublicPost } from '../../src/types/community.ts';
 import type {
   JaystarblissIdentityLink,
   JaystarblissShowcaseForward,
+  PublicityAttributionPreference,
+  PublicityConsentEvidence,
   PublicityPermissionStatus,
   ShowcaseForwardMediaRef,
 } from '../../src/types/ecosystem.ts';
@@ -36,7 +38,10 @@ function parseBody(body: unknown): Record<string, unknown> {
   return typeof body === 'object' ? (body as Record<string, unknown>) : {};
 }
 
-export function extractReusableCloudinaryMediaRefs(post: Partial<PublicPost>): ShowcaseForwardMediaRef[] {
+export function extractReusableCloudinaryMediaRefs(
+  post: Partial<PublicPost>,
+  fallbackOwnerUid?: string
+): ShowcaseForwardMediaRef[] {
   if (!Array.isArray(post.media)) return [];
   const refs: ShowcaseForwardMediaRef[] = [];
   for (const item of post.media) {
@@ -44,10 +49,22 @@ export function extractReusableCloudinaryMediaRefs(post: Partial<PublicPost>): S
     const publicId = String(item.publicId || '').trim();
     const secureUrl = String(item.secureUrl || '').trim();
     if (!publicId || !secureUrl.startsWith('https://res.cloudinary.com/')) continue;
+    const rawFormat = String(item.format || 'jpg').toLowerCase();
+    const isVideo =
+      secureUrl.includes('/video/upload/') ||
+      rawFormat === 'mp4' ||
+      rawFormat === 'webm' ||
+      rawFormat === 'mov';
+    const ownerUid =
+      typeof (item as unknown as Record<string, unknown>).ownerUid === 'string'
+        ? String((item as unknown as Record<string, unknown>).ownerUid).trim()
+        : fallbackOwnerUid || post.authorId || '';
     refs.push({
       publicId,
       secureUrl,
-      format: item.format || 'jpg',
+      resourceType: isVideo ? 'video' : 'image',
+      ...(ownerUid ? { ownerUid } : {}),
+      format: rawFormat,
       width: Number(item.width) || 0,
       height: Number(item.height) || 0,
       bytes: Number(item.bytes) || 0,
@@ -57,9 +74,178 @@ export function extractReusableCloudinaryMediaRefs(post: Partial<PublicPost>): S
 }
 
 /**
- * Admin Action: FORWARD TO JAYSTARBLISS SHOWCASE (Phase 7).
+ * Pure V1.1 publicity consent validator.
+ * Strictly blocks `private_only`, `parent_consent_required`, and unverified `unknown` consent.
+ * Never invents consent evidence or exposes private legal names.
+ */
+export function validateShowcasePublicityConsent(identityLink: JaystarblissIdentityLink | null): {
+  allowed: boolean;
+  error?: string;
+  publicityPermission?: PublicityPermissionStatus;
+  approvedPublicityPreference?: PublicityAttributionPreference;
+  evidence?: PublicityConsentEvidence;
+} {
+  if (!identityLink || !identityLink.jaystarblissStudentId) {
+    return {
+      allowed: false,
+      error:
+        'Originating builder does not have a verified Jaystarbliss Student Identity Link. Student must sign in via Jaystarbliss SSO or be linked before forwarding.',
+    };
+  }
+
+  if (identityLink.identityStatus === 'suspended_or_revoked') {
+    return {
+      allowed: false,
+      error: 'Cannot forward project: originating student entitlement is suspended or revoked.',
+    };
+  }
+
+  const publicityPermission: PublicityPermissionStatus =
+    identityLink.publicityPermission || 'unknown';
+  if (publicityPermission !== 'approved') {
+    const reasonMap: Record<Exclude<PublicityPermissionStatus, 'approved'>, string> = {
+      private_only:
+        'Cannot forward project: originating student publicity setting is marked private_only in Jaystarbliss Studios.',
+      parent_consent_required:
+        'Cannot forward project: parent/guardian publicity consent is still required in Jaystarbliss Studios.',
+      unknown:
+        'Cannot forward project: verified publicity consent from Jaystarbliss Studios is missing (status: unknown). Build Buds never invents consent.',
+    };
+    return {
+      allowed: false,
+      error: reasonMap[publicityPermission],
+    };
+  }
+
+  const pref: PublicityAttributionPreference =
+    identityLink.approvedPublicityPreference || 'nickname_or_first_initial';
+  if (pref === 'private_only') {
+    return {
+      allowed: false,
+      error:
+        'Cannot forward project: student attribution preference is set to private_only.',
+    };
+  }
+
+  const rawEvidence = identityLink.publicityConsentEvidence;
+  const verifiedTimestamp =
+    rawEvidence?.verifiedAt ||
+    rawEvidence?.grantedAt ||
+    identityLink.entitlementLastUpdatedAt ||
+    identityLink.verifiedAt;
+
+  if (!rawEvidence?.consentRecordId && !verifiedTimestamp) {
+    return {
+      allowed: false,
+      error:
+        'Cannot forward project: no verifiable publicity consent timestamp or consent record ID exists on the student link.',
+    };
+  }
+
+  const evidence: PublicityConsentEvidence = {
+    ...(rawEvidence?.consentRecordId ? { consentRecordId: rawEvidence.consentRecordId } : {}),
+    ...(rawEvidence?.grantedAt ? { grantedAt: rawEvidence.grantedAt } : {}),
+    verifiedAt: verifiedTimestamp,
+    scope: rawEvidence?.scope || 'showcase_public_attribution',
+    source: rawEvidence?.source || 'jaystarbliss_identity_link',
+  };
+
+  return {
+    allowed: true,
+    publicityPermission,
+    approvedPublicityPreference: pref,
+    evidence,
+  };
+}
+
+/**
+ * Validates that every Cloudinary asset reference belongs to the Build Buds project namespace
+ * and is owned by the project's author (never forwards unowned or cross-student assets).
+ */
+export function validateCloudinaryAssetOwnership(params: {
+  mediaAssets: ShowcaseForwardMediaRef[];
+  expectedAuthorUid: string;
+  allowedFolderPrefix?: string;
+  registryOwnerByPublicId?: Map<string, string>;
+}): { valid: boolean; error?: string } {
+  if (params.mediaAssets.length === 0) {
+    return {
+      valid: false,
+      error:
+        'Project must have at least one valid Cloudinary media asset reference before forwarding.',
+    };
+  }
+
+  const allowedPrefix = (
+    params.allowedFolderPrefix ||
+    process.env.CLOUDINARY_PROJECT_FOLDER ||
+    'build-buds/student-projects'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  for (const asset of params.mediaAssets) {
+    if (!asset.secureUrl.startsWith('https://res.cloudinary.com/')) {
+      return {
+        valid: false,
+        error: `Asset "${asset.publicId}" is not hosted on verified Cloudinary HTTPS storage.`,
+      };
+    }
+    if (
+      asset.publicId.includes('..') ||
+      !asset.publicId.startsWith(`${allowedPrefix}/`)
+    ) {
+      return {
+        valid: false,
+        error: `Asset "${asset.publicId}" is outside the governed Build Buds student project folder (${allowedPrefix}/).`,
+      };
+    }
+    if (asset.ownerUid && asset.ownerUid !== params.expectedAuthorUid) {
+      return {
+        valid: false,
+        error: `Asset ownership mismatch: "${asset.publicId}" does not belong to the originating project author.`,
+      };
+    }
+    const registeredOwner = params.registryOwnerByPublicId?.get(asset.publicId);
+    if (registeredOwner && registeredOwner !== params.expectedAuthorUid) {
+      return {
+        valid: false,
+        error: `Registry ownership mismatch: "${asset.publicId}" is registered to another user.`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Resolves a safe public attribution name respecting student publicity preference.
+ * Never exposes private legal `fullName`.
+ */
+export function resolveApprovedPublicDisplayName(params: {
+  preference: PublicityAttributionPreference;
+  nickname?: string;
+  postAuthorName?: string;
+  schoolName?: string;
+}): string {
+  const cleanNickname = String(params.nickname || params.postAuthorName || '').trim();
+  if (params.preference === 'school_attributed_only') {
+    return params.schoolName ? `Student Builder (${params.schoolName})` : 'Build Buds Student Builder';
+  }
+  if (params.preference === 'first_name_initial') {
+    const parts = cleanNickname.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0]} ${parts[1][0].toUpperCase()}.`;
+    }
+    return parts[0] || 'Build Buds Creator';
+  }
+  return cleanNickname || 'Build Buds Creator';
+}
+
+/**
+ * Admin Action: FORWARD TO JAYSTARBLISS SHOWCASE (V1.1).
  * - Strictly requires an authorized Build Buds administrator.
- * - Validates project existence, originating student status, and publicity/attribution requirements.
+ * - Validates project existence, originating student status, verified publicity consent, and Cloudinary asset ownership.
  * - Reuses existing Cloudinary `public_id` references without re-uploading media.
  * - Uses deterministic `Idempotency-Key` to prevent duplicate submissions.
  * - NEVER auto-publishes on Jaystarbliss Studios or alters project privacy/ownership in Build Buds.
@@ -139,7 +325,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     });
   }
 
-  // 4. Validate originating student identity link & publicity/attribution requirements
+  // 4. Validate originating student identity link & verified publicity consent
   const authorSnap = await adminGetDoc(`users/${post.authorId}`);
   const authorData = authorSnap.data || {};
   if (authorData.status === 'banned' || authorData.status === 'suspended') {
@@ -153,53 +339,70 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     ? (linkSnap.data as unknown as JaystarblissIdentityLink)
     : null;
 
-  if (!identityLink || !identityLink.jaystarblissStudentId) {
+  const consentCheck = validateShowcasePublicityConsent(identityLink);
+  if (
+    !consentCheck.allowed ||
+    !identityLink ||
+    !consentCheck.publicityPermission ||
+    !consentCheck.approvedPublicityPreference ||
+    !consentCheck.evidence
+  ) {
     return res.status(400).json({
-      error:
-        'Originating builder does not have a verified Jaystarbliss Student Identity Link. Student must sign in via Jaystarbliss SSO or be linked before forwarding.',
+      error: consentCheck.error || 'Verified publicity consent is required before forwarding.',
     });
   }
 
-  if (identityLink.identityStatus === 'suspended_or_revoked') {
+  // 5. Reuse existing Cloudinary public_id asset references & verify ownership (NEVER re-upload)
+  const mediaAssets = extractReusableCloudinaryMediaRefs(post, post.authorId);
+  const registryOwnerByPublicId = new Map<string, string>();
+  for (const asset of mediaAssets) {
+    const safeAssetDocId = asset.publicId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 180);
+    try {
+      const regSnap = await adminGetDoc(`cloudinaryAssetRegistry/${safeAssetDocId}`);
+      if (regSnap.exists && typeof regSnap.data?.ownerUid === 'string') {
+        registryOwnerByPublicId.set(asset.publicId, regSnap.data.ownerUid);
+      }
+    } catch {
+      // Non-fatal if asset was uploaded before registry existed
+    }
+  }
+
+  const ownershipCheck = validateCloudinaryAssetOwnership({
+    mediaAssets,
+    expectedAuthorUid: post.authorId,
+    registryOwnerByPublicId,
+  });
+  if (!ownershipCheck.valid) {
     return res.status(400).json({
-      error: 'Cannot forward project: originating student entitlement is suspended or revoked.',
+      error: ownershipCheck.error || 'Cloudinary asset ownership validation failed.',
     });
   }
 
-  const publicityPermission: PublicityPermissionStatus =
-    identityLink.publicityPermission || 'unknown';
-  if (publicityPermission === 'private_only') {
-    return res.status(400).json({
-      error:
-        'Cannot forward project: originating student publicity setting is marked private_only in Jaystarbliss Studios.',
-    });
-  }
-
-  // 5. Reuse existing Cloudinary public_id asset references (NEVER re-upload)
-  const mediaAssets = extractReusableCloudinaryMediaRefs(post);
-  if (mediaAssets.length === 0) {
-    return res.status(400).json({
-      error: 'Project must have at least one valid Cloudinary media asset reference before forwarding.',
-    });
-  }
-
-  // Approved public display name ONLY (never expose private legal name without explicit permission)
-  const approvedDisplayName =
-    (typeof authorData.displayName === 'string' && authorData.displayName.trim()) ||
-    post.authorName ||
-    'Build Buds Creator';
   const schoolName =
     identityLink.schoolName ||
     (typeof authorData.schoolName === 'string' ? authorData.schoolName.trim() : '');
+
+  // Approved public display name ONLY — NEVER expose private legal fullName
+  const approvedDisplayName = resolveApprovedPublicDisplayName({
+    preference: consentCheck.approvedPublicityPreference,
+    nickname: typeof authorData.displayName === 'string' ? authorData.displayName : undefined,
+    postAuthorName: post.authorName,
+    schoolName,
+  });
+
   const appBase = (
     process.env.BUILDBUDS_APP_URL ||
     process.env.APP_URL ||
     DEFAULT_PRODUCTION_ORIGIN
   ).replace(/\/+$/, '');
+  const sourceProjectUrl = `${appBase}/community/posts/${encodeURIComponent(post.id)}`;
 
   const outboundPayload: JaystarblissShowcaseForwardRequestPayload = {
     sourceApplication: 'build-buds',
+    idempotencyKey,
+    sourceProjectId: post.id,
     buildBudsProjectId: post.id,
+    sourceProjectUrl,
     title: post.title,
     summary: post.summary || '',
     description: post.body,
@@ -209,13 +412,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       jaystarblissStudentId: identityLink.jaystarblissStudentId,
       buildBudsUid: post.authorId,
       approvedDisplayName,
+      approvedPublicityPreference: consentCheck.approvedPublicityPreference,
+      publicityPermission: consentCheck.publicityPermission,
+      publicityConsentEvidence: consentCheck.evidence,
       ...(identityLink.schoolId ? { schoolId: identityLink.schoolId } : {}),
       ...(schoolName ? { schoolName } : {}),
-      publicityPermission,
     },
     mediaAssets,
     links: {
-      buildBudsUrl: `${appBase}/community/posts/${encodeURIComponent(post.id)}`,
+      buildBudsUrl: sourceProjectUrl,
       ...(post.websiteUrl ? { websiteUrl: post.websiteUrl } : {}),
       ...(post.gameUrl ? { gameUrl: post.gameUrl } : {}),
       ...(post.githubUrl ? { githubUrl: post.githubUrl } : {}),
@@ -263,7 +468,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     });
   }
 
-  // 7. Store server-controlled forward record (status strictly from Jaystarbliss response, defaulting to pending_review)
+  // 7. Store server-controlled forward record (status strictly from Jaystarbliss response)
   const forwardRecord: JaystarblissShowcaseForward = {
     id: forwardDocId,
     idempotencyKey,
@@ -277,7 +482,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     approvedDisplayName,
     ...(identityLink.schoolId ? { schoolId: identityLink.schoolId } : {}),
     ...(schoolName ? { schoolName } : {}),
-    publicityPermission,
+    publicityPermission: consentCheck.publicityPermission,
     ...(editorialNote ? { editorialNote } : {}),
     mediaAssets,
     ...(post.websiteUrl ? { websiteUrl: post.websiteUrl } : {}),

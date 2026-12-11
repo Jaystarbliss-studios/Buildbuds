@@ -5,18 +5,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  BUILD_BUDS_SERVICE_ID,
+  buildCanonicalSignaturePayload,
   buildDeterministicForwardIdempotencyKey,
+  CANONICAL_HMAC_TEST_VECTOR,
   clearRateLimitBucketsForTests,
   clearReplayNonceCacheForTests,
+  computeBodySha256,
+  computeHmacSha256Hex,
   createSignedSsoStateToken,
   isSecureHttpsUrl,
+  JAYSTARBLISS_SERVICE_ID,
   signServiceRequest,
   validateStrictSsoRedirectUri,
   verifyServiceRequestSignature,
+  verifyServiceRequestSignaturePersistent,
   verifySignedSsoStateToken,
 } from '../../api/_lib/ecosystemSecurity.ts';
 import { adminMintFirebaseCustomToken } from '../../api/_lib/firestoreAdmin.ts';
-import { normalizeOfficialSchoolRecord } from '../../api/_lib/jaystarblissClient.ts';
+import {
+  exchangeJaystarblissSsoCode,
+  getJaystarblissConfigState,
+  normalizeOfficialSchoolRecord,
+} from '../../api/_lib/jaystarblissClient.ts';
 import { evaluateStudentPublishingEntitlement } from '../../api/_lib/privateHubEntitlement.ts';
 import { deriveStableBuildBudsUidForStudent } from '../../api/sso/jaystarbliss/exchange.ts';
 import {
@@ -31,13 +42,23 @@ import { default as entitlementStatusHandler } from '../../api/entitlement/statu
 import {
   default as forwardShowcaseHandler,
   extractReusableCloudinaryMediaRefs,
+  resolveApprovedPublicDisplayName,
+  validateCloudinaryAssetOwnership,
+  validateShowcasePublicityConsent,
 } from '../../api/admin/forward-showcase.ts';
-import { default as schoolsSyncHandler } from '../../api/schools/sync.ts';
+import {
+  default as schoolsSyncHandler,
+  fetchAllPaginatedOfficialSchools,
+} from '../../api/schools/sync.ts';
 import {
   computeCommunityStatisticsAggregate,
   default as communityStatisticsHandler,
 } from '../../api/v1/integrations/jaystarbliss/community-statistics.ts';
-import { default as webhooksHandler } from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
+import {
+  default as webhooksHandler,
+  parseCanonicalWebhookEnvelope,
+} from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
+import { computeHonestIntegrationHealthStatus } from '../../api/admin/ecosystem-status.ts';
 import type { JaystarblissIdentityLink } from '../types/ecosystem.ts';
 
 const WORKSPACE_ROOT = process.cwd();
@@ -564,45 +585,74 @@ test('14 & 15 & 16. Admin showcase forwarding uses deterministic Idempotency-Key
   assert.notEqual(keyA1, keyB);
   assert.equal(keyA1, 'bb-showcase-forward:v1:post_abc_123');
 
-  // Verify forward-showcase.ts enforces autoPublish: false and never writes to publicPosts
+  // Verify forward-showcase.ts enforces autoPublish: false, consent validation, and never writes to publicPosts
   const forwardSrc = fs.readFileSync(
     path.join(WORKSPACE_ROOT, 'api/admin/forward-showcase.ts'),
     'utf8'
   );
   assert.match(forwardSrc, /autoPublish:\s*false/);
-  assert.match(forwardSrc, /publicityPermission === 'private_only'/);
+  assert.match(forwardSrc, /validateShowcasePublicityConsent/);
+  assert.match(forwardSrc, /validateCloudinaryAssetOwnership/);
   assert.doesNotMatch(forwardSrc, /adminSetDoc\(`publicPosts\//);
 });
 
-test('17. Signed webhook status updates verify HMAC with primary + previous secret rotation and block tampering/replay', () => {
+test('17. Signed V1.1 webhooks verify HMAC with service ID, rotation, tampering, skew, and replay protection', () => {
   clearReplayNonceCacheForTests();
   const primary = 'primary-jbs-hmac-secret-v2-strong';
   const previous = 'previous-jbs-hmac-secret-v1-strong';
   const rawBody = JSON.stringify({
+    apiVersion: 'v1',
+    eventId: 'evt_showcase_001',
     eventType: 'showcase.status_updated',
-    projectId: 'post_123',
-    status: 'under_review',
+    payload: {
+      sourceProjectId: 'post_123',
+      status: 'under_review',
+    },
   });
   const pathStr = '/api/v1/integrations/jaystarbliss/webhooks';
 
-  // Signed with primary secret succeeds
+  // Signed with primary secret and jaystarbliss-studios serviceId succeeds
   const primaryHeaders = signServiceRequest({
     method: 'POST',
     path: pathStr,
     body: rawBody,
     secret: primary,
+    serviceId: JAYSTARBLISS_SERVICE_ID,
+    keyId: 'jbs-v1',
   });
   const vPrimary = verifyServiceRequestSignature({
     headers: primaryHeaders,
     method: 'POST',
     path: pathStr,
     rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
     previousSecret: previous,
     replayNamespace: 'test_webhook',
   });
   assert.equal(vPrimary.valid, true);
   assert.equal(vPrimary.usedPreviousSecret, false);
+  assert.equal(vPrimary.serviceId, JAYSTARBLISS_SERVICE_ID);
+
+  // Wrong X-JBS-Service-Id fails immediately
+  const wrongServiceHeaders = signServiceRequest({
+    method: 'POST',
+    path: pathStr,
+    body: rawBody,
+    secret: primary,
+    serviceId: 'rogue-client',
+  });
+  const vWrongService = verifyServiceRequestSignature({
+    headers: wrongServiceHeaders,
+    method: 'POST',
+    path: pathStr,
+    rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
+    primarySecret: primary,
+    replayNamespace: 'test_webhook',
+  });
+  assert.equal(vWrongService.valid, false);
+  assert.match(vWrongService.error || '', /Unauthorized X-JBS-Service-Id/i);
 
   // Replay of same signed webhook fails immediately
   const vReplay = verifyServiceRequestSignature({
@@ -610,6 +660,7 @@ test('17. Signed webhook status updates verify HMAC with primary + previous secr
     method: 'POST',
     path: pathStr,
     rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
     previousSecret: previous,
     replayNamespace: 'test_webhook',
@@ -623,12 +674,15 @@ test('17. Signed webhook status updates verify HMAC with primary + previous secr
     path: pathStr,
     body: rawBody,
     secret: previous,
+    serviceId: JAYSTARBLISS_SERVICE_ID,
+    keyId: 'jbs-v0',
   });
   const vPrev = verifyServiceRequestSignature({
     headers: prevHeaders,
     method: 'POST',
     path: pathStr,
     rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
     previousSecret: previous,
     replayNamespace: 'test_webhook',
@@ -642,12 +696,14 @@ test('17. Signed webhook status updates verify HMAC with primary + previous secr
     path: pathStr,
     body: rawBody,
     secret: primary,
+    serviceId: JAYSTARBLISS_SERVICE_ID,
   });
   const vTampered = verifyServiceRequestSignature({
     headers: tamperedHeaders,
     method: 'POST',
     path: pathStr,
     rawBody: rawBody.replace('under_review', 'published'),
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
     previousSecret: previous,
     replayNamespace: 'test_webhook',
@@ -661,6 +717,7 @@ test('17. Signed webhook status updates verify HMAC with primary + previous secr
     path: pathStr,
     body: rawBody,
     secret: primary,
+    serviceId: JAYSTARBLISS_SERVICE_ID,
     timestamp: staleTs,
   });
   const vStale = verifyServiceRequestSignature({
@@ -668,6 +725,7 @@ test('17. Signed webhook status updates verify HMAC with primary + previous secr
     method: 'POST',
     path: pathStr,
     rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
     replayNamespace: 'test_webhook',
   });
@@ -939,4 +997,442 @@ test('24. Integration failures fail safely (fail-closed entitlement & HTTPS-only
   // Plaintext HTTP rejected for external integration URLs
   assert.equal(isSecureHttpsUrl('http://jaystarblissstudios.com/api/v1'), false);
   assert.equal(isSecureHttpsUrl('https://jaystarblissstudios.com/api/v1'), true);
+});
+
+// ============================================================================
+// V1.1 INTEROPERABILITY & HARDENING TESTS (25 - 32)
+// ============================================================================
+
+test('25. Canonical V1.1 8-field HMAC test vector & persistent cross-instance replay protection', async () => {
+  clearReplayNonceCacheForTests();
+  const bodySha = computeBodySha256(CANONICAL_HMAC_TEST_VECTOR.rawBody);
+  const canonical = buildCanonicalSignaturePayload({
+    serviceId: CANONICAL_HMAC_TEST_VECTOR.serviceId,
+    keyId: CANONICAL_HMAC_TEST_VECTOR.keyId,
+    timestamp: CANONICAL_HMAC_TEST_VECTOR.timestamp,
+    nonce: CANONICAL_HMAC_TEST_VECTOR.nonce,
+    method: CANONICAL_HMAC_TEST_VECTOR.method,
+    path: CANONICAL_HMAC_TEST_VECTOR.path,
+    bodySha256: bodySha,
+  });
+
+  // Must be newline-delimited with exactly 8 fields
+  const fields = canonical.split('\n');
+  assert.equal(fields.length, 8);
+  assert.equal(fields[0], 'v1');
+  assert.equal(fields[1], 'build-buds');
+  assert.equal(fields[2], 'bb-v1');
+  assert.equal(fields[3], CANONICAL_HMAC_TEST_VECTOR.timestamp);
+  assert.equal(fields[4], CANONICAL_HMAC_TEST_VECTOR.nonce);
+  assert.equal(fields[5], 'POST');
+  assert.equal(fields[6], CANONICAL_HMAC_TEST_VECTOR.path);
+  assert.equal(fields[7], bodySha);
+
+  const expectedSig = computeHmacSha256Hex(canonical, CANONICAL_HMAC_TEST_VECTOR.secret);
+  const headers = signServiceRequest({
+    method: CANONICAL_HMAC_TEST_VECTOR.method,
+    path: CANONICAL_HMAC_TEST_VECTOR.path,
+    body: CANONICAL_HMAC_TEST_VECTOR.rawBody,
+    secret: CANONICAL_HMAC_TEST_VECTOR.secret,
+    serviceId: CANONICAL_HMAC_TEST_VECTOR.serviceId,
+    keyId: CANONICAL_HMAC_TEST_VECTOR.keyId,
+    timestamp: CANONICAL_HMAC_TEST_VECTOR.timestamp,
+    nonce: CANONICAL_HMAC_TEST_VECTOR.nonce,
+  });
+  assert.equal(headers['X-JBS-Signature'], expectedSig);
+  assert.equal(headers['X-JBS-Service-Id'], BUILD_BUDS_SERVICE_ID);
+
+  // Cross-instance persistent replay check simulates two separate serverless instances sharing Firestore
+  const sharedStore = new Set<string>();
+  const persistReplayFn = async (docId: string) => {
+    if (sharedStore.has(docId)) return { created: false };
+    sharedStore.add(docId);
+    return { created: true };
+  };
+
+  const firstInstance = await verifyServiceRequestSignaturePersistent({
+    headers,
+    method: CANONICAL_HMAC_TEST_VECTOR.method,
+    path: CANONICAL_HMAC_TEST_VECTOR.path,
+    rawBody: CANONICAL_HMAC_TEST_VECTOR.rawBody,
+    expectedServiceId: BUILD_BUDS_SERVICE_ID,
+    primarySecret: CANONICAL_HMAC_TEST_VECTOR.secret,
+    nowSeconds: Number(CANONICAL_HMAC_TEST_VECTOR.timestamp),
+    replayNamespace: 'vector_test',
+    persistReplayFn,
+  });
+  assert.equal(firstInstance.valid, true);
+
+  // Clear local memory cache to simulate a second cold Netlify function instance
+  clearReplayNonceCacheForTests();
+  const secondInstance = await verifyServiceRequestSignaturePersistent({
+    headers,
+    method: CANONICAL_HMAC_TEST_VECTOR.method,
+    path: CANONICAL_HMAC_TEST_VECTOR.path,
+    rawBody: CANONICAL_HMAC_TEST_VECTOR.rawBody,
+    expectedServiceId: BUILD_BUDS_SERVICE_ID,
+    primarySecret: CANONICAL_HMAC_TEST_VECTOR.secret,
+    nowSeconds: Number(CANONICAL_HMAC_TEST_VECTOR.timestamp),
+    replayNamespace: 'vector_test',
+    persistReplayFn,
+  });
+  assert.equal(secondInstance.valid, false);
+  assert.match(secondInstance.error || '', /replay|consumed across instances/i);
+});
+
+test('26. Canonical V1.1 webhook envelope validates payload field and covers all 11 canonical events', () => {
+  const okEnvelope = parseCanonicalWebhookEnvelope(
+    JSON.stringify({
+      apiVersion: 'v1',
+      eventId: 'evt_school_01',
+      eventType: 'school.approved',
+      payload: { id: 'sch_01', name: 'Sunrise STEM Academy' },
+    })
+  );
+  assert.equal(okEnvelope.valid, true);
+  assert.equal(okEnvelope.envelope?.eventType, 'school.approved');
+  assert.equal(okEnvelope.envelope?.payload.id, 'sch_01');
+
+  // Legacy data-only envelope without canonical payload is rejected
+  const legacyBad = parseCanonicalWebhookEnvelope(
+    JSON.stringify({
+      apiVersion: 'v1',
+      eventId: 'evt_legacy_01',
+      eventType: 'school.approved',
+      data: { id: 'sch_01', name: 'Old Shape' },
+    })
+  );
+  assert.equal(legacyBad.valid, false);
+  assert.match(legacyBad.error || '', /payload/i);
+
+  // Missing eventId rejected
+  const missingId = parseCanonicalWebhookEnvelope(
+    JSON.stringify({
+      apiVersion: 'v1',
+      eventType: 'school.approved',
+      payload: { id: 'sch_01' },
+    })
+  );
+  assert.equal(missingId.valid, false);
+
+  // Verify webhook handler implements all 11 canonical event types + persistent eventId deduplication
+  const webhookSrc = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'api/v1/integrations/jaystarbliss/webhooks.ts'),
+    'utf8'
+  );
+  const expectedEvents = [
+    'school.approved',
+    'school.updated',
+    'school.suspended',
+    'school.deaffiliated',
+    'school.reactivated',
+    'student.entitlement_updated',
+    'student.suspended',
+    'student.revoked',
+    'student.entitlement_restored',
+    'student.session.logout',
+    'showcase.status_updated',
+  ];
+  for (const evt of expectedEvents) {
+    assert.ok(webhookSrc.includes(`'${evt}'`), `Missing webhook handler for ${evt}`);
+  }
+  assert.match(webhookSrc, /integrationProcessedEvents/);
+});
+
+test('27. Cursor-paginated official school sync traverses all pages and deduplicates by stable ID', async () => {
+  const receivedCursors: Array<string | undefined> = [];
+  const res = await fetchAllPaginatedOfficialSchools({
+    since: '2026-01-01T00:00:00.000Z',
+    limit: 2,
+    fetchPage: async ({ cursor }) => {
+      receivedCursors.push(cursor);
+      if (!cursor) {
+        return {
+          ok: true,
+          status: 200,
+          retriesUsed: 0,
+          data: {
+            schools: [
+              { id: 'sch_1', name: 'Alpha Academy', affiliationStatus: 'active' },
+              { id: 'sch_2', name: 'Beta High', affiliationStatus: 'active' },
+            ],
+            hasMore: true,
+            nextCursor: 'cursor_page_2',
+            syncedAt: '2026-12-11T10:00:00.000Z',
+          },
+        };
+      }
+      if (cursor === 'cursor_page_2') {
+        return {
+          ok: true,
+          status: 200,
+          retriesUsed: 0,
+          data: {
+            schools: [
+              { id: 'sch_2', name: 'Beta High Updated', affiliationStatus: 'suspended' },
+              { id: 'sch_3', name: 'Gamma STEM', affiliationStatus: 'active' },
+            ],
+            hasMore: false,
+            nextCursor: null,
+            syncedAt: '2026-12-11T10:01:00.000Z',
+          },
+        };
+      }
+      throw new Error(`Unexpected cursor: ${cursor}`);
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.pagesFetched, 2);
+  assert.deepEqual(receivedCursors, [undefined, 'cursor_page_2']);
+  assert.equal(res.schools.length, 3);
+  const sch2 = res.schools.find((s) => s.id === 'sch_2');
+  assert.equal(sch2?.name, 'Beta High Updated');
+  assert.equal(sch2?.affiliationStatus, 'suspended');
+});
+
+test('28. School affiliation alone NEVER grants Private Hub access & global session logout blocks publishing', async () => {
+  // School affiliation only must be denied even if upstream sets ambiguous booleans
+  const schoolOnlyRes = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'jbs_school_only',
+      email: 'student@school.org',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'publish_post',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'jbs_school_only', status: 'active' }),
+      getIdentityLink: async () => makeStudentLink({ buildBudsUid: 'jbs_school_only' }),
+      authorizeWithJaystarbliss: async () => ({
+        ok: true,
+        status: 200,
+        retriesUsed: 0,
+        data: {
+          jaystarblissStudentId: 'stu-001',
+          authorized: true,
+          identityStatus: 'active_private_hub',
+          privateHubAccess: true,
+          explicitPrivateHubGrant: false,
+          schoolAffiliationOnly: true,
+        },
+      }),
+      persistEntitlementCheck: async () => {},
+    },
+  });
+  assert.equal(schoolOnlyRes.allowed, false);
+  assert.equal(schoolOnlyRes.httpStatus, 403);
+  assert.equal(schoolOnlyRes.privateHubAccess, false);
+
+  // Global logout webhook invalidation blocks action with 401
+  const loggedOutRes = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'jbs_logged_out',
+      email: 'student@school.org',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'publish_post',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'jbs_logged_out', status: 'active' }),
+      getIdentityLink: async () =>
+        makeStudentLink({
+          buildBudsUid: 'jbs_logged_out',
+          verifiedAt: '2026-12-10T10:00:00.000Z',
+          sessionInvalidatedAt: '2026-12-11T10:00:00.000Z',
+        }),
+    },
+  });
+  assert.equal(loggedOutRes.allowed, false);
+  assert.equal(loggedOutRes.httpStatus, 401);
+});
+
+test('29. Showcase forwarding blocks unverified consent, validates Cloudinary asset ownership, and protects legal names', () => {
+  assert.equal(
+    validateShowcasePublicityConsent(makeStudentLink({ publicityPermission: 'private_only' })).allowed,
+    false
+  );
+  assert.equal(
+    validateShowcasePublicityConsent(
+      makeStudentLink({ publicityPermission: 'parent_consent_required' })
+    ).allowed,
+    false
+  );
+  assert.equal(
+    validateShowcasePublicityConsent(makeStudentLink({ publicityPermission: 'unknown' })).allowed,
+    false
+  );
+
+  const validConsent = validateShowcasePublicityConsent(
+    makeStudentLink({
+      publicityPermission: 'approved',
+      approvedPublicityPreference: 'first_name_initial',
+      publicityConsentEvidence: {
+        consentRecordId: 'con_123',
+        grantedAt: '2026-09-01T00:00:00.000Z',
+        verifiedAt: '2026-12-11T10:00:00.000Z',
+        source: 'jaystarbliss_identity_link',
+      },
+    })
+  );
+  assert.equal(validConsent.allowed, true);
+  assert.equal(validConsent.evidence?.consentRecordId, 'con_123');
+
+  // Asset ownership validation
+  const ownedAsset = {
+    publicId: 'build-buds/student-projects/demo_01',
+    secureUrl:
+      'https://res.cloudinary.com/demo/image/upload/v1/build-buds/student-projects/demo_01.webp',
+    resourceType: 'image' as const,
+    ownerUid: 'jbs_stu_001',
+    format: 'webp',
+    width: 1200,
+    height: 800,
+    bytes: 50000,
+  };
+  assert.equal(
+    validateCloudinaryAssetOwnership({
+      mediaAssets: [ownedAsset],
+      expectedAuthorUid: 'jbs_stu_001',
+    }).valid,
+    true
+  );
+  // Cross-student asset rejected
+  assert.equal(
+    validateCloudinaryAssetOwnership({
+      mediaAssets: [{ ...ownedAsset, ownerUid: 'jbs_other_student' }],
+      expectedAuthorUid: 'jbs_stu_001',
+    }).valid,
+    false
+  );
+  // Out-of-folder asset rejected
+  assert.equal(
+    validateCloudinaryAssetOwnership({
+      mediaAssets: [{ ...ownedAsset, publicId: 'other-app/private/leak_01' }],
+      expectedAuthorUid: 'jbs_stu_001',
+    }).valid,
+    false
+  );
+
+  // Public display attribution respects preference
+  assert.equal(
+    resolveApprovedPublicDisplayName({
+      preference: 'first_name_initial',
+      nickname: 'Ada Lovelace',
+    }),
+    'Ada L.'
+  );
+  assert.equal(
+    resolveApprovedPublicDisplayName({
+      preference: 'school_attributed_only',
+      nickname: 'Ada Lovelace',
+      schoolName: 'Sunrise STEM Academy',
+    }),
+    'Student Builder (Sunrise STEM Academy)'
+  );
+});
+
+test('30. Cloudinary V1.1 signing policy governs student_project images (5 MB) + videos (25 MB) and image-only profile media (2 MB)', () => {
+  const projImg = resolveCloudinaryUploadPolicy('student_project', 'image');
+  assert.equal(projImg.resourceType, 'image');
+  assert.equal(projImg.maxBytes, 5 * 1024 * 1024);
+  assert.equal(projImg.requiresPrivateHubEntitlement, true);
+
+  const projVid = resolveCloudinaryUploadPolicy('student_project', 'video');
+  assert.equal(projVid.resourceType, 'video');
+  assert.equal(projVid.maxBytes, 25 * 1024 * 1024);
+  assert.equal(projVid.requiresPrivateHubEntitlement, true);
+
+  const profilePol = resolveCloudinaryUploadPolicy('profile_media', 'video');
+  assert.deepEqual(profilePol.allowedResourceTypes, ['image']);
+  assert.equal(profilePol.maxBytes, 2 * 1024 * 1024);
+  assert.equal(profilePol.requiresPrivateHubEntitlement, false);
+});
+
+test('31. Admin Center health status NEVER reports connected without verified live communication', () => {
+  assert.equal(
+    computeHonestIntegrationHealthStatus({
+      jaystarblissApiConfigured: false,
+      firebaseAdminConfigured: false,
+      cloudinaryConfigured: false,
+      lastVerifiedCommunicationAt: null,
+    }),
+    'waiting_for_configuration'
+  );
+
+  assert.equal(
+    computeHonestIntegrationHealthStatus({
+      jaystarblissApiConfigured: true,
+      firebaseAdminConfigured: true,
+      cloudinaryConfigured: true,
+      lastVerifiedCommunicationAt: null,
+    }),
+    'configured_unverified'
+  );
+
+  assert.equal(
+    computeHonestIntegrationHealthStatus({
+      jaystarblissApiConfigured: true,
+      firebaseAdminConfigured: true,
+      cloudinaryConfigured: true,
+      lastVerifiedCommunicationAt: '2026-12-11T12:00:00.000Z',
+    }),
+    'connected'
+  );
+});
+
+test('32. SSO V1.1 defaults authorize URL to /sso/build-buds and sends state + nonce + X-JBS-Service-Id on exchange', async () => {
+  const prevBase = process.env.JBS_INTEGRATION_API_BASE_URL;
+  const prevSecret = process.env.JBS_INTEGRATION_HMAC_SECRET;
+  const prevSso = process.env.JBS_SSO_AUTHORIZE_URL;
+
+  try {
+    process.env.JBS_INTEGRATION_API_BASE_URL = 'https://jaystarblissstudios.com';
+    process.env.JBS_INTEGRATION_HMAC_SECRET = 'test-secret-sso-v11-32-chars-min';
+    delete process.env.JBS_SSO_AUTHORIZE_URL;
+
+    const cfg = getJaystarblissConfigState();
+    assert.equal(cfg.ssoAuthorizeUrl, 'https://jaystarblissstudios.com/sso/build-buds');
+    assert.equal(cfg.serviceId, BUILD_BUDS_SERVICE_ID);
+
+    let capturedBody = '';
+    let capturedHeaders: Record<string, string> = {};
+    const mockFetch: typeof fetch = async (_url, init) => {
+      capturedBody = String(init?.body || '');
+      capturedHeaders = (init?.headers || {}) as Record<string, string>;
+      return new Response(
+        JSON.stringify({
+          jaystarblissStudentId: 'stu_999',
+          identityStatus: 'active_private_hub',
+          privateHubAccess: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const res = await exchangeJaystarblissSsoCode({
+      code: 'single_use_code_12345',
+      redirectUri: 'https://buildbuds.jaystarblissstudios.com/auth/jaystarbliss/callback',
+      state: 'full_length_signed_state_token_preserved',
+      nonce: 'nonce_v11_000111222',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(capturedHeaders['X-JBS-Service-Id'], BUILD_BUDS_SERVICE_ID);
+    const parsed = JSON.parse(capturedBody);
+    assert.equal(parsed.state, 'full_length_signed_state_token_preserved');
+    assert.equal(parsed.nonce, 'nonce_v11_000111222');
+    assert.equal(parsed.code, 'single_use_code_12345');
+  } finally {
+    if (prevBase === undefined) delete process.env.JBS_INTEGRATION_API_BASE_URL;
+    else process.env.JBS_INTEGRATION_API_BASE_URL = prevBase;
+    if (prevSecret === undefined) delete process.env.JBS_INTEGRATION_HMAC_SECRET;
+    else process.env.JBS_INTEGRATION_HMAC_SECRET = prevSecret;
+    if (prevSso === undefined) delete process.env.JBS_SSO_AUTHORIZE_URL;
+    else process.env.JBS_SSO_AUTHORIZE_URL = prevSso;
+  }
 });

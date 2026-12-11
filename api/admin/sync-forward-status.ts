@@ -3,6 +3,7 @@ import { verifyFirebaseIdTokenOptional } from '../_lib/firebaseAuthVerifier.ts';
 import { applyStrictCorsHeaders, checkRateLimit } from '../_lib/ecosystemSecurity.ts';
 import {
   fetchShowcaseStatusFromJaystarbliss,
+  markVerifiedJaystarblissCommunication,
   recordIntegrationDiagnostic,
 } from '../_lib/jaystarblissClient.ts';
 import {
@@ -38,7 +39,7 @@ function parseBody(body: unknown): Record<string, unknown> {
 }
 
 /**
- * Refreshes forwarded showcase submission statuses directly from Jaystarbliss Studios API (Phase 8).
+ * Refreshes forwarded showcase submission statuses directly from Jaystarbliss Studios API (V1.1).
  * Build Buds admins can NEVER edit submission status manually — status updates only flow from
  * authenticated Jaystarbliss API responses or signed webhooks.
  */
@@ -132,6 +133,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
     await adminSetDoc(`jaystarblissShowcaseForwards/${record.id}`, patch, { merge: true });
     updatedRecords.push({ ...record, ...(patch as Partial<JaystarblissShowcaseForward>) });
+  }
+
+  if (updatedRecords.length > 0) {
+    await markVerifiedJaystarblissCommunication();
   }
 
   return res.status(200).json({
