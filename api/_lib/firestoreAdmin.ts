@@ -1,68 +1,49 @@
-import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 interface ServiceAccountJson {
   project_id: string;
-  private_key: string;
   client_email: string;
+  private_key: string;
   token_uri?: string;
 }
 
-interface FirebaseRuntimeConfig {
-  projectId: string;
-  databaseId: string;
+interface CachedToken {
+  accessToken: string;
+  expiresAtMs: number;
 }
 
-let cachedToken: { accessToken: string; expiresAtMs: number; clientEmail: string } | null = null;
+let cachedAccessToken: CachedToken | null = null;
+let cachedAppletConfig: { projectId?: string; firestoreDatabaseId?: string } | null = null;
 
-function getFirebaseRuntimeConfig(): FirebaseRuntimeConfig {
-  let projectId =
-    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '';
-  let databaseId =
-    process.env.FIREBASE_DATABASE_ID ||
-    process.env.VITE_FIREBASE_DATABASE_ID ||
-    '(default)';
-
+function readAppletConfig(): { projectId?: string; firestoreDatabaseId?: string } {
+  if (cachedAppletConfig) return cachedAppletConfig;
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(configPath)) {
-      const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
-        projectId?: string;
-        firestoreDatabaseId?: string;
-      };
-      if (!projectId && raw.projectId) projectId = raw.projectId;
-      if (raw.firestoreDatabaseId) databaseId = raw.firestoreDatabaseId;
-    }
+    const raw = fs.readFileSync(configPath, 'utf8');
+    cachedAppletConfig = JSON.parse(raw) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    };
   } catch {
-    // Fallback to env/service account
+    cachedAppletConfig = {};
   }
-
-  const sa = parseServiceAccountJson();
-  if (!projectId && sa?.project_id) {
-    projectId = sa.project_id;
-  }
-
-  return {
-    projectId,
-    databaseId: databaseId || '(default)',
-  };
+  return cachedAppletConfig;
 }
 
-function parseServiceAccountJson(): ServiceAccountJson | null {
-  const raw = process.env.FB_ADMIN_SERVICE_ACCOUNT_JSON;
-  if (!raw || !raw.trim().startsWith('{')) {
-    return null;
-  }
+export function getServiceAccount(): ServiceAccountJson | null {
+  const raw = process.env.FB_ADMIN_SERVICE_ACCOUNT_JSON?.trim();
+  if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<ServiceAccountJson>;
-    if (!parsed.project_id || !parsed.private_key || !parsed.client_email) {
+    if (!parsed.client_email || !parsed.private_key || !parsed.project_id) {
       return null;
     }
     return {
       project_id: parsed.project_id,
-      private_key: parsed.private_key.replace(/\\n/g, '\n'),
       client_email: parsed.client_email,
+      private_key: parsed.private_key.replace(/\\n/g, '\n'),
       token_uri: parsed.token_uri || 'https://oauth2.googleapis.com/token',
     };
   } catch {
@@ -71,282 +52,554 @@ function parseServiceAccountJson(): ServiceAccountJson | null {
 }
 
 export function isFirestoreAdminConfigured(): boolean {
-  const sa = parseServiceAccountJson();
-  const cfg = getFirebaseRuntimeConfig();
-  return Boolean(sa && cfg.projectId);
+  return Boolean(getServiceAccount());
 }
 
-function base64UrlEncode(input: string | Buffer): string {
+export function getProjectAndDatabase(): { projectId: string; databaseId: string } {
+  const sa = getServiceAccount();
+  const appletCfg = readAppletConfig();
+  const projectId =
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.VITE_FIREBASE_PROJECT_ID ||
+    sa?.project_id ||
+    appletCfg.projectId ||
+    '';
+  const databaseId =
+    process.env.FIREBASE_DATABASE_ID ||
+    process.env.VITE_FIREBASE_DATABASE_ID ||
+    appletCfg.firestoreDatabaseId ||
+    '(default)';
+  return { projectId, databaseId };
+}
+
+function base64UrlEncode(input: Buffer | string): string {
   return Buffer.from(input)
     .toString('base64')
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
-    .replace(/=+$/, '');
+    .replace(/=+$/g, '');
 }
 
 async function getAdminAccessToken(): Promise<string> {
-  const sa = parseServiceAccountJson();
+  const sa = getServiceAccount();
   if (!sa) {
-    throw new Error('FB_ADMIN_SERVICE_ACCOUNT_JSON is not configured on the server.');
+    throw new Error(
+      'Server Firestore Admin credentials (FB_ADMIN_SERVICE_ACCOUNT_JSON) are not configured.'
+    );
   }
 
   const nowMs = Date.now();
-  if (
-    cachedToken &&
-    cachedToken.clientEmail === sa.client_email &&
-    cachedToken.expiresAtMs - 60_000 > nowMs
-  ) {
-    return cachedToken.accessToken;
+  if (cachedAccessToken && cachedAccessToken.expiresAtMs - 60_000 > nowMs) {
+    return cachedAccessToken.accessToken;
   }
 
-  const nowSec = Math.floor(nowMs / 1000);
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + 3600;
   const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
-  const claim = base64UrlEncode(
+  const claimSet = base64UrlEncode(
     JSON.stringify({
       iss: sa.client_email,
-      scope: 'https://www.googleapis.com/auth/datastore',
+      scope:
+        'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit',
       aud: sa.token_uri || 'https://oauth2.googleapis.com/token',
-      exp: nowSec + 3600,
-      iat: nowSec,
+      exp,
+      iat,
     })
   );
-
-  const signingInput = `${header}.${claim}`;
+  const unsigned = `${header}.${claimSet}`;
   const signer = crypto.createSign('RSA-SHA256');
-  signer.update(signingInput);
+  signer.update(unsigned);
   signer.end();
   const signature = base64UrlEncode(signer.sign(sa.private_key));
-  const assertion = `${signingInput}.${signature}`;
+  const assertion = `${unsigned}.${signature}`;
 
-  const tokenResponse = await fetch(sa.token_uri || 'https://oauth2.googleapis.com/token', {
+  const tokenRes = await fetch(sa.token_uri || 'https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion,
-    }).toString(),
+    }),
   });
 
-  if (!tokenResponse.ok) {
-    const errText = await tokenResponse.text().catch(() => '');
-    throw new Error(`Failed to authenticate Firebase Admin service account (${tokenResponse.status}): ${errText}`);
-  }
-
-  const tokenData = (await tokenResponse.json()) as {
+  const tokenData = (await tokenRes.json().catch(() => ({}))) as {
     access_token?: string;
     expires_in?: number;
+    error_description?: string;
+    error?: string;
   };
-  if (!tokenData.access_token) {
-    throw new Error('Service account OAuth2 response did not contain an access_token.');
+
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(
+      tokenData.error_description ||
+        tokenData.error ||
+        `Failed to mint Google OAuth access token (HTTP ${tokenRes.status}).`
+    );
   }
 
-  cachedToken = {
+  cachedAccessToken = {
     accessToken: tokenData.access_token,
     expiresAtMs: nowMs + (tokenData.expires_in || 3600) * 1000,
-    clientEmail: sa.client_email,
   };
-
-  return cachedToken.accessToken;
+  return tokenData.access_token;
 }
 
-export function getDocumentsBasePath(): string {
-  const { projectId, databaseId } = getFirebaseRuntimeConfig();
-  return `projects/${projectId}/databases/${databaseId}/documents`;
+/**
+ * Mints a Firebase Auth Custom Token for the independent Build Buds Firebase project.
+ * Used exclusively by the Jaystarbliss SSO backend callback after validating a single-use code.
+ */
+export function adminMintFirebaseCustomToken(
+  uid: string,
+  developerClaims?: Record<string, unknown>,
+  overrideServiceAccount?: { client_email: string; private_key: string }
+): string {
+  const sa = overrideServiceAccount || getServiceAccount();
+  if (!sa) {
+    throw new Error(
+      'Cannot mint Firebase Custom Token: FB_ADMIN_SERVICE_ACCOUNT_JSON is not configured.'
+    );
+  }
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid || cleanUid.length > 128) {
+    throw new Error('Invalid UID for Firebase Custom Token.');
+  }
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + 3600;
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const payload: Record<string, unknown> = {
+    iss: sa.client_email,
+    sub: sa.client_email,
+    aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
+    iat,
+    exp,
+    uid: cleanUid,
+  };
+  if (developerClaims && Object.keys(developerClaims).length > 0) {
+    payload.claims = developerClaims;
+  }
+  const encodedPayload = base64UrlEncode(JSON.stringify(payload));
+  const unsigned = `${header}.${encodedPayload}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(unsigned);
+  signer.end();
+  const signature = base64UrlEncode(signer.sign(sa.private_key));
+  return `${unsigned}.${signature}`;
 }
 
-export function getDocumentsBaseUrl(): string {
-  return `https://firestore.googleapis.com/v1/${getDocumentsBasePath()}`;
+/**
+ * Ensures a Build Buds Firebase Auth user exists for the mapped Build Buds UID (non-fatal if already exists).
+ */
+export async function adminEnsureFirebaseAuthUser(params: {
+  uid: string;
+  email?: string;
+  displayName?: string;
+}): Promise<{ ensured: boolean; warning?: string }> {
+  if (!isFirestoreAdminConfigured()) {
+    return { ensured: false, warning: 'Firebase Admin not configured.' };
+  }
+  try {
+    const token = await getAdminAccessToken();
+    const { projectId } = getProjectAndDatabase();
+    const lookupRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ localId: [params.uid] }),
+      }
+    );
+    const lookupJson = (await lookupRes.json().catch(() => ({}))) as {
+      users?: Array<{ localId?: string }>;
+    };
+    if (lookupRes.ok && Array.isArray(lookupJson.users) && lookupJson.users.length > 0) {
+      return { ensured: true };
+    }
+
+    const createRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          localId: params.uid,
+          ...(params.email ? { email: params.email, emailVerified: true } : {}),
+          ...(params.displayName ? { displayName: params.displayName } : {}),
+        }),
+      }
+    );
+    if (createRes.ok) {
+      return { ensured: true };
+    }
+    // Note: Firebase Auth automatically provisions the UID upon signInWithCustomToken if it doesn't exist yet.
+    return { ensured: false, warning: `Identity Toolkit returned HTTP ${createRes.status}` };
+  } catch (err) {
+    return {
+      ensured: false,
+      warning: err instanceof Error ? err.message : 'Could not pre-create Auth user.',
+    };
+  }
 }
 
-export type FirestoreValue =
+type FirestoreRestValue =
   | { nullValue: null }
   | { booleanValue: boolean }
   | { integerValue: string }
   | { doubleValue: number }
-  | { timestampValue: string }
   | { stringValue: string }
-  | { arrayValue: { values?: FirestoreValue[] } }
-  | { mapValue: { fields?: Record<string, FirestoreValue> } };
+  | { timestampValue: string }
+  | { arrayValue: { values?: FirestoreRestValue[] } }
+  | { mapValue: { fields?: Record<string, FirestoreRestValue> } };
 
-export function encodeFirestoreValue(value: unknown): FirestoreValue {
-  if (value === null || value === undefined) {
-    return { nullValue: null };
+export function toFirestoreValue(val: unknown): FirestoreRestValue {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (Number.isInteger(val)) return { integerValue: String(val) };
+    return { doubleValue: val };
   }
-  if (typeof value === 'boolean') {
-    return { booleanValue: value };
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
   }
-  if (typeof value === 'number') {
-    if (Number.isInteger(value)) {
-      return { integerValue: String(value) };
-    }
-    return { doubleValue: value };
-  }
-  if (value instanceof Date) {
-    return { timestampValue: value.toISOString() };
-  }
-  if (typeof value === 'string') {
-    return { stringValue: value };
-  }
-  if (Array.isArray(value)) {
-    return {
-      arrayValue: {
-        values: value.map((item) => encodeFirestoreValue(item)),
-      },
-    };
-  }
-  if (typeof value === 'object') {
-    const fields: Record<string, FirestoreValue> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+  if (typeof val === 'object') {
+    const fields: Record<string, FirestoreRestValue> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
       if (v !== undefined) {
-        fields[k] = encodeFirestoreValue(v);
+        fields[k] = toFirestoreValue(v);
       }
     }
     return { mapValue: { fields } };
   }
-  return { stringValue: String(value) };
+  return { stringValue: String(val) };
 }
 
-export function encodeFirestoreFields(obj: Record<string, unknown>): Record<string, FirestoreValue> {
-  const fields: Record<string, FirestoreValue> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) {
-      fields[k] = encodeFirestoreValue(v);
-    }
-  }
-  return fields;
-}
-
-export function decodeFirestoreValue(val: FirestoreValue | undefined): unknown {
+export function fromFirestoreValue(val: FirestoreRestValue | undefined): unknown {
   if (!val) return undefined;
   if ('nullValue' in val) return null;
   if ('booleanValue' in val) return val.booleanValue;
   if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('timestampValue' in val) return val.timestampValue;
+  if ('doubleValue' in val) return val.doubleValue;
   if ('stringValue' in val) return val.stringValue;
+  if ('timestampValue' in val) return val.timestampValue;
   if ('arrayValue' in val) {
-    return (val.arrayValue.values || []).map((v) => decodeFirestoreValue(v));
+    return (val.arrayValue.values || []).map((v) => fromFirestoreValue(v));
   }
   if ('mapValue' in val) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
-      out[k] = decodeFirestoreValue(v);
+      out[k] = fromFirestoreValue(v);
     }
     return out;
   }
   return undefined;
 }
 
-export function decodeFirestoreDocument<T = Record<string, unknown>>(doc: {
-  name?: string;
-  fields?: Record<string, FirestoreValue>;
-}): (T & { _id: string }) | null {
-  if (!doc || !doc.fields) return null;
+export function fromFirestoreFields(
+  fields?: Record<string, FirestoreRestValue>
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(doc.fields)) {
-    out[k] = decodeFirestoreValue(v);
+  if (!fields) return out;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = fromFirestoreValue(v);
   }
-  const id = doc.name ? doc.name.split('/').pop() || '' : '';
-  return { ...(out as T), _id: id };
+  return out;
 }
 
-export async function adminGetDoc<T = Record<string, unknown>>(
-  relativeDocPath: string
-): Promise<(T & { _id: string }) | null> {
+export function toFirestoreFields(
+  data: Record<string, unknown>
+): Record<string, FirestoreRestValue> {
+  const fields: Record<string, FirestoreRestValue> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (v !== undefined) {
+      fields[k] = toFirestoreValue(v);
+    }
+  }
+  return fields;
+}
+
+function getDocumentsRootUrl(): { baseUrl: string; rootName: string } {
+  const { projectId, databaseId } = getProjectAndDatabase();
+  const rootName = `projects/${projectId}/databases/${databaseId}/documents`;
+  const baseUrl = `https://firestore.googleapis.com/v1/${rootName}`;
+  return { baseUrl, rootName };
+}
+
+export interface FirestoreDocSnapshot {
+  exists: boolean;
+  id: string;
+  path: string;
+  data: Record<string, unknown> | null;
+}
+
+export async function adminGetDoc(docPath: string): Promise<FirestoreDocSnapshot> {
   const token = await getAdminAccessToken();
-  const cleanPath = relativeDocPath.replace(/^\/+/, '');
-  const url = `${getDocumentsBaseUrl()}/${cleanPath}`;
-  const res = await fetch(url, {
+  const { baseUrl } = getDocumentsRootUrl();
+  const cleanPath = docPath.replace(/^\/+/, '');
+  const id = cleanPath.split('/').pop() || '';
+  const res = await fetch(`${baseUrl}/${cleanPath}`, {
+    method: 'GET',
     headers: { Authorization: `Bearer ${token}` },
   });
+
   if (res.status === 404) {
-    return null;
+    return { exists: false, id, path: cleanPath, data: null };
   }
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`Firestore Admin GET failed (${res.status}): ${text}`);
-  }
-  const data = (await res.json()) as {
-    name?: string;
-    fields?: Record<string, FirestoreValue>;
+  const json = (await res.json().catch(() => ({}))) as {
+    fields?: Record<string, FirestoreRestValue>;
+    error?: { message?: string };
   };
-  return decodeFirestoreDocument<T>(data);
+  if (!res.ok) {
+    throw new Error(json.error?.message || `Firestore GET ${cleanPath} failed (${res.status}).`);
+  }
+  return {
+    exists: true,
+    id,
+    path: cleanPath,
+    data: fromFirestoreFields(json.fields),
+  };
 }
 
-export async function adminBatchGetDocs(
-  relativeDocPaths: string[],
-  transaction?: string
-): Promise<Map<string, Record<string, unknown> | null>> {
+export async function adminSetDoc(
+  docPath: string,
+  data: Record<string, unknown>,
+  options?: { merge?: boolean }
+): Promise<void> {
   const token = await getAdminAccessToken();
-  const basePath = getDocumentsBasePath();
-  const url = `${getDocumentsBaseUrl()}:batchGet`;
-  const fullPaths = relativeDocPaths.map((p) => `${basePath}/${p.replace(/^\/+/, '')}`);
+  const { baseUrl } = getDocumentsRootUrl();
+  const cleanPath = docPath.replace(/^\/+/, '');
+  const fields = toFirestoreFields(data);
+
+  let url = `${baseUrl}/${cleanPath}`;
+  if (options?.merge) {
+    const maskParams = Object.keys(fields)
+      .map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
+      .join('&');
+    if (maskParams) {
+      url = `${url}?${maskParams}`;
+    }
+  }
 
   const res = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ fields }),
+  });
+
+  if (!res.ok) {
+    const json = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+    throw new Error(json.error?.message || `Firestore PATCH ${cleanPath} failed (${res.status}).`);
+  }
+}
+
+export async function adminDeleteDoc(docPath: string): Promise<void> {
+  const token = await getAdminAccessToken();
+  const { baseUrl } = getDocumentsRootUrl();
+  const cleanPath = docPath.replace(/^\/+/, '');
+  const res = await fetch(`${baseUrl}/${cleanPath}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok && res.status !== 404) {
+    const json = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+    throw new Error(json.error?.message || `Firestore DELETE ${cleanPath} failed (${res.status}).`);
+  }
+}
+
+export async function adminListCollection(
+  collectionPath: string,
+  options?: { pageSize?: number; maxDocs?: number }
+): Promise<Array<{ id: string; path: string; data: Record<string, unknown> }>> {
+  const token = await getAdminAccessToken();
+  const { baseUrl } = getDocumentsRootUrl();
+  const cleanCol = collectionPath.replace(/^\/+/, '').replace(/\/+$/, '');
+  const pageSize = Math.min(options?.pageSize ?? 200, 300);
+  const maxDocs = options?.maxDocs ?? 1000;
+
+  const docs: Array<{ id: string; path: string; data: Record<string, unknown> }> = [];
+  let nextPageToken = '';
+
+  while (docs.length < maxDocs) {
+    const queryStr = nextPageToken
+      ? `?pageSize=${pageSize}&pageToken=${encodeURIComponent(nextPageToken)}`
+      : `?pageSize=${pageSize}`;
+    const res = await fetch(`${baseUrl}/${cleanCol}${queryStr}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 404) break;
+    const json = (await res.json().catch(() => ({}))) as {
+      documents?: Array<{ name?: string; fields?: Record<string, FirestoreRestValue> }>;
+      nextPageToken?: string;
+      error?: { message?: string };
+    };
+    if (!res.ok) {
+      throw new Error(
+        json.error?.message || `Firestore LIST ${cleanCol} failed (${res.status}).`
+      );
+    }
+
+    for (const d of json.documents || []) {
+      const fullName = d.name || '';
+      const id = fullName.split('/').pop() || '';
+      docs.push({
+        id,
+        path: `${cleanCol}/${id}`,
+        data: fromFirestoreFields(d.fields),
+      });
+      if (docs.length >= maxDocs) break;
+    }
+
+    if (!json.nextPageToken) break;
+    nextPageToken = json.nextPageToken;
+  }
+
+  return docs;
+}
+
+export async function adminQueryCollectionEquals(
+  collectionId: string,
+  fieldPath: string,
+  value: string | boolean | number,
+  limitCount = 50
+): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  const token = await getAdminAccessToken();
+  const { baseUrl } = getDocumentsRootUrl();
+  const res = await fetch(`${baseUrl}:runQuery`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      documents: fullPaths,
-      ...(transaction ? { transaction } : {}),
+      structuredQuery: {
+        from: [{ collectionId }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath },
+            op: 'EQUAL',
+            value: toFirestoreValue(value),
+          },
+        },
+        limit: limitCount,
+      },
     }),
   });
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`Firestore Admin batchGet failed (${res.status}): ${text}`);
-  }
-
-  const rows = (await res.json()) as Array<{
-    found?: { name: string; fields?: Record<string, FirestoreValue> };
-    missing?: string;
+  const rows = (await res.json().catch(() => [])) as Array<{
+    document?: { name?: string; fields?: Record<string, FirestoreRestValue> };
+    error?: { message?: string };
   }>;
 
-  const result = new Map<string, Record<string, unknown> | null>();
+  if (!res.ok) {
+    throw new Error(`Firestore runQuery on ${collectionId} failed (${res.status}).`);
+  }
+
+  const results: Array<{ id: string; data: Record<string, unknown> }> = [];
   for (const row of rows) {
-    if (row.found?.name) {
-      const rel = row.found.name.slice(row.found.name.indexOf('/documents/') + '/documents/'.length);
-      result.set(rel, decodeFirestoreDocument(row.found));
-    } else if (row.missing) {
-      const rel = row.missing.slice(row.missing.indexOf('/documents/') + '/documents/'.length);
-      result.set(rel, null);
+    if (row.document?.name) {
+      const id = row.document.name.split('/').pop() || '';
+      results.push({
+        id,
+        data: fromFirestoreFields(row.document.fields),
+      });
     }
   }
-  return result;
+  return results;
+}
+
+export function buildAutoFirestoreId(): string {
+  return crypto.randomBytes(12).toString('hex');
+}
+
+export async function adminGetDocData<T = Record<string, unknown>>(
+  docPath: string
+): Promise<T | null> {
+  const snap = await adminGetDoc(docPath);
+  if (!snap.exists || !snap.data) return null;
+  return snap.data as T;
 }
 
 export interface FirestoreTransactionWrite {
   relativeDocPath: string;
   data: Record<string, unknown>;
-  /** Specify `mergeFields` for partial merge updates instead of full overwrite */
   mergeFields?: string[];
   preconditionExists?: boolean;
 }
 
 export async function adminBeginTransaction(): Promise<string> {
   const token = await getAdminAccessToken();
-  const url = `${getDocumentsBaseUrl()}:beginTransaction`;
-  const res = await fetch(url, {
+  const { baseUrl } = getDocumentsRootUrl();
+  const res = await fetch(`${baseUrl}:beginTransaction`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      options: { readWrite: {} },
-    }),
+    body: JSON.stringify({ options: { readWrite: {} } }),
   });
+  const json = (await res.json().catch(() => ({}))) as {
+    transaction?: string;
+    error?: { message?: string };
+  };
+  if (!res.ok || !json.transaction) {
+    throw new Error(json.error?.message || `Failed to begin Firestore transaction (${res.status}).`);
+  }
+  return json.transaction;
+}
+
+export async function adminBatchGetDocs(
+  docPaths: string[],
+  transaction?: string
+): Promise<Map<string, Record<string, unknown> | null>> {
+  const token = await getAdminAccessToken();
+  const { baseUrl, rootName } = getDocumentsRootUrl();
+  const cleanPaths = docPaths.map((p) => p.replace(/^\/+/, ''));
+  const documents = cleanPaths.map((p) => `${rootName}/${p}`);
+
+  const body: Record<string, unknown> = { documents };
+  if (transaction) {
+    body.transaction = transaction;
+  }
+
+  const res = await fetch(`${baseUrl}:batchGet`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+
+  const rows = (await res.json().catch(() => [])) as Array<{
+    found?: { name: string; fields?: Record<string, FirestoreRestValue> };
+    missing?: string;
+    error?: { message?: string };
+  }>;
+
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`Firestore Admin beginTransaction failed (${res.status}): ${text}`);
+    throw new Error(`Firestore batchGet failed (${res.status}).`);
   }
-  const data = (await res.json()) as { transaction?: string };
-  if (!data.transaction) {
-    throw new Error('Firestore beginTransaction returned no transaction token.');
+
+  const result = new Map<string, Record<string, unknown> | null>();
+  for (const row of rows) {
+    if (row.found) {
+      const relPath = row.found.name.replace(`${rootName}/`, '');
+      result.set(relPath, fromFirestoreFields(row.found.fields));
+    } else if (row.missing) {
+      const relPath = row.missing.replace(`${rootName}/`, '');
+      result.set(relPath, null);
+    }
   }
-  return data.transaction;
+  return result;
 }
 
 export async function adminCommitTransaction(
@@ -354,16 +607,14 @@ export async function adminCommitTransaction(
   writes: FirestoreTransactionWrite[]
 ): Promise<void> {
   const token = await getAdminAccessToken();
-  const basePath = getDocumentsBasePath();
-  const url = `${getDocumentsBaseUrl()}:commit`;
+  const { baseUrl, rootName } = getDocumentsRootUrl();
 
-  const formattedWrites = writes.map((w) => {
-    const cleanRel = w.relativeDocPath.replace(/^\/+/, '');
+  const firestoreWrites = writes.map((w) => {
+    const cleanPath = w.relativeDocPath.replace(/^\/+/, '');
+    const docName = `${rootName}/${cleanPath}`;
+    const fields = toFirestoreFields(w.data);
     const writeObj: Record<string, unknown> = {
-      update: {
-        name: `${basePath}/${cleanRel}`,
-        fields: encodeFirestoreFields(w.data),
-      },
+      update: { name: docName, fields },
     };
     if (w.mergeFields && w.mergeFields.length > 0) {
       writeObj.updateMask = { fieldPaths: w.mergeFields };
@@ -374,7 +625,7 @@ export async function adminCommitTransaction(
     return writeObj;
   });
 
-  const res = await fetch(url, {
+  const res = await fetch(`${baseUrl}:commit`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -382,20 +633,14 @@ export async function adminCommitTransaction(
     },
     body: JSON.stringify({
       transaction,
-      writes: formattedWrites,
+      writes: firestoreWrites,
     }),
   });
 
+  const json = (await res.json().catch(() => ({}))) as {
+    error?: { message?: string; status?: string };
+  };
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    const err = new Error(`Firestore Admin commit failed (${res.status}): ${text}`) as Error & {
-      statusCode?: number;
-    };
-    err.statusCode = res.status;
-    throw err;
+    throw new Error(json.error?.message || `Firestore transaction commit failed (${res.status}).`);
   }
-}
-
-export function buildAutoFirestoreId(): string {
-  return crypto.randomBytes(12).toString('hex');
 }

@@ -1,0 +1,942 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import {
+  buildDeterministicForwardIdempotencyKey,
+  clearRateLimitBucketsForTests,
+  clearReplayNonceCacheForTests,
+  createSignedSsoStateToken,
+  isSecureHttpsUrl,
+  signServiceRequest,
+  validateStrictSsoRedirectUri,
+  verifyServiceRequestSignature,
+  verifySignedSsoStateToken,
+} from '../../api/_lib/ecosystemSecurity.ts';
+import { adminMintFirebaseCustomToken } from '../../api/_lib/firestoreAdmin.ts';
+import { normalizeOfficialSchoolRecord } from '../../api/_lib/jaystarblissClient.ts';
+import { evaluateStudentPublishingEntitlement } from '../../api/_lib/privateHubEntitlement.ts';
+import { deriveStableBuildBudsUidForStudent } from '../../api/sso/jaystarbliss/exchange.ts';
+import {
+  default as cloudinarySignatureHandler,
+  resolveCloudinaryUploadPolicy,
+  type ApiRequest,
+  type ApiResponse,
+} from '../../api/cloudinary/signature.ts';
+import { default as publishPostHandler } from '../../api/posts/publish.ts';
+import { default as submitShowcaseHandler } from '../../api/showcase/submit.ts';
+import { default as entitlementStatusHandler } from '../../api/entitlement/status.ts';
+import {
+  default as forwardShowcaseHandler,
+  extractReusableCloudinaryMediaRefs,
+} from '../../api/admin/forward-showcase.ts';
+import { default as schoolsSyncHandler } from '../../api/schools/sync.ts';
+import {
+  computeCommunityStatisticsAggregate,
+  default as communityStatisticsHandler,
+} from '../../api/v1/integrations/jaystarbliss/community-statistics.ts';
+import { default as webhooksHandler } from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
+import type { JaystarblissIdentityLink } from '../types/ecosystem.ts';
+
+const WORKSPACE_ROOT = process.cwd();
+
+function createMockRes() {
+  let statusCode = 200;
+  let body: unknown = undefined;
+  const headers: Record<string, string> = {};
+  const res: ApiResponse = {
+    status(code: number) {
+      statusCode = code;
+      return res;
+    },
+    json(data: unknown) {
+      body = data;
+    },
+    setHeader(name: string, value: string) {
+      headers[name.toLowerCase()] = value;
+    },
+    end(data?: string) {
+      if (data !== undefined) body = data;
+    },
+  };
+  return {
+    res,
+    getStatus: () => statusCode,
+    getBody: () => body as Record<string, unknown>,
+    getHeaders: () => headers,
+  };
+}
+
+function makeReq(overrides: Partial<ApiRequest> = {}): ApiRequest {
+  return {
+    method: 'POST',
+    url: '/api/test',
+    headers: {},
+    body: {},
+    ...overrides,
+  };
+}
+
+function makeStudentLink(
+  overrides: Partial<JaystarblissIdentityLink> = {}
+): JaystarblissIdentityLink {
+  const iso = '2026-01-01T00:00:00.000Z';
+  return {
+    buildBudsUid: 'jbs_stu_001',
+    jaystarblissStudentId: 'stu-001',
+    verifiedAt: iso,
+    identityStatus: 'active_private_hub',
+    privateHubAccess: true,
+    entitlementCheckedAt: iso,
+    entitlementLastUpdatedAt: iso,
+    schoolId: 'sch-001',
+    schoolName: 'Jaystarbliss Coding Academy',
+    publicityPermission: 'approved',
+    linkedAt: iso,
+    updatedAt: iso,
+    ...overrides,
+  };
+}
+
+// ============================================================================
+// PHASE 13 — 24 MANDATORY SECURITY & INTEGRATION TEST SCENARIOS
+// ============================================================================
+
+test('1. Valid Jaystarbliss SSO login validates state, redirect URI, stable UID, and mints RS256 Custom Token', () => {
+  clearReplayNonceCacheForTests();
+  const redirectCheck = validateStrictSsoRedirectUri(
+    'https://buildbuds.jaystarblissstudios.com/auth/jaystarbliss/callback'
+  );
+  assert.equal(redirectCheck.valid, true);
+
+  const secret = 'test-sso-state-secret-32-chars-minimum';
+  const token = createSignedSsoStateToken({
+    nonce: 'nonce_valid_sso_001',
+    returnTo: '/hub',
+    redirectUri: 'https://buildbuds.jaystarblissstudios.com/auth/jaystarbliss/callback',
+    ttlSeconds: 300,
+    secret,
+  });
+
+  const verified = verifySignedSsoStateToken(token, { secret });
+  assert.equal(verified.valid, true);
+  assert.equal(verified.payload?.nonce, 'nonce_valid_sso_001');
+  assert.equal(verified.payload?.returnTo, '/hub');
+
+  // Stable Build Buds UID mapped from Jaystarbliss student ID (never mutable email)
+  const uid1 = deriveStableBuildBudsUidForStudent('jbs-student-42');
+  const uid2 = deriveStableBuildBudsUidForStudent('jbs-student-42');
+  const uidOther = deriveStableBuildBudsUidForStudent('jbs-student-99');
+  assert.equal(uid1, uid2);
+  assert.notEqual(uid1, uidOther);
+  assert.ok(uid1.startsWith('jbs_'));
+
+  // Mint Firebase RS256 Custom Token with ephemeral RSA keypair
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const customToken = adminMintFirebaseCustomToken(
+    uid1,
+    { jaystarblissLinked: true },
+    {
+      client_email: 'firebase-adminsdk@build-buds-test.iam.gserviceaccount.com',
+      private_key: privateKey,
+    }
+  );
+  const [headerB64, payloadB64, sigB64] = customToken.split('.');
+  assert.ok(headerB64 && payloadB64 && sigB64);
+
+  const verify = crypto.createVerify('RSA-SHA256');
+  verify.update(`${headerB64}.${payloadB64}`);
+  assert.equal(verify.verify(publicKey, Buffer.from(sigB64, 'base64url')), true);
+
+  const decodedPayload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  assert.equal(decodedPayload.uid, uid1);
+  assert.equal(
+    decodedPayload.aud,
+    'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit'
+  );
+});
+
+test('2. Expired SSO state token fails validation', () => {
+  clearReplayNonceCacheForTests();
+  const secret = 'test-sso-state-secret-expiry';
+  const token = createSignedSsoStateToken({
+    nonce: 'nonce_expired_002',
+    returnTo: '/community',
+    redirectUri: 'https://buildbuds.jaystarblissstudios.com/auth/jaystarbliss/callback',
+    ttlSeconds: 60,
+    secret,
+  });
+
+  const futureSeconds = Math.floor(Date.now() / 1000) + 120;
+  const verified = verifySignedSsoStateToken(token, { secret, nowSeconds: futureSeconds });
+  assert.equal(verified.valid, false);
+  assert.match(verified.error || '', /expired/i);
+});
+
+test('3. Replayed SSO state/nonce fails on second attempt', () => {
+  clearReplayNonceCacheForTests();
+  const secret = 'test-sso-state-secret-replay';
+  const token = createSignedSsoStateToken({
+    nonce: 'nonce_replay_003',
+    returnTo: '/community',
+    redirectUri: 'https://buildbuds.jaystarblissstudios.com/auth/jaystarbliss/callback',
+    ttlSeconds: 300,
+    secret,
+  });
+
+  const first = verifySignedSsoStateToken(token, { secret });
+  assert.equal(first.valid, true);
+
+  const second = verifySignedSsoStateToken(token, { secret });
+  assert.equal(second.valid, false);
+  assert.match(second.error || '', /replay|already been used/i);
+});
+
+test('4. Forged SSO token or tampered signature fails validation', () => {
+  clearReplayNonceCacheForTests();
+  const secret = 'test-sso-state-secret-forged';
+  const token = createSignedSsoStateToken({
+    nonce: 'nonce_forged_004',
+    returnTo: '/community',
+    redirectUri: 'https://buildbuds.jaystarblissstudios.com/auth/jaystarbliss/callback',
+    secret,
+  });
+
+  const [payloadB64, sig] = token.split('.');
+  const forgedPayload = Buffer.from(
+    JSON.stringify({
+      nonce: 'nonce_forged_004',
+      returnTo: '/admin/student-access',
+      redirectUri: 'https://evil.example.com/auth/jaystarbliss/callback',
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 300,
+    }),
+    'utf8'
+  ).toString('base64url');
+
+  assert.equal(verifySignedSsoStateToken(`${forgedPayload}.${sig}`, { secret }).valid, false);
+  assert.equal(verifySignedSsoStateToken(`${payloadB64}.${'0'.repeat(64)}`, { secret }).valid, false);
+  assert.equal(verifySignedSsoStateToken('not-a-valid-token', { secret }).valid, false);
+
+  // Open-redirect URI also strictly blocked
+  assert.equal(
+    validateStrictSsoRedirectUri('https://evil.example.com/auth/jaystarbliss/callback').valid,
+    false
+  );
+  assert.equal(
+    validateStrictSsoRedirectUri('https://buildbuds.jaystarblissstudios.com/other-path').valid,
+    false
+  );
+});
+
+test('5. SSO login alone does NOT grant posting access without active Private Hub membership', async () => {
+  const result = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'jbs_stu_sso_only',
+      email: 'student@school.org',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'publish_post',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'jbs_stu_sso_only', status: 'active' }),
+      getIdentityLink: async () =>
+        makeStudentLink({
+          buildBudsUid: 'jbs_stu_sso_only',
+          identityStatus: 'identity_verified',
+          privateHubAccess: false,
+        }),
+      authorizeWithJaystarbliss: async () => ({
+        ok: true,
+        status: 200,
+        retriesUsed: 0,
+        data: {
+          jaystarblissStudentId: 'stu-001',
+          authorized: false,
+          identityStatus: 'identity_verified',
+          privateHubAccess: false,
+        },
+      }),
+      persistEntitlementCheck: async () => {},
+    },
+  });
+
+  assert.equal(result.allowed, false);
+  assert.equal(result.httpStatus, 403);
+  assert.equal(result.privateHubAccess, false);
+  assert.equal(result.identityStatus, 'identity_verified');
+});
+
+test('6. Active Private Hub student CAN publish posts/projects', async () => {
+  let persistedStatus = '';
+  const result = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'jbs_stu_active',
+      email: 'builder@school.org',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'publish_post',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'jbs_stu_active', status: 'active' }),
+      getIdentityLink: async () => makeStudentLink({ buildBudsUid: 'jbs_stu_active' }),
+      authorizeWithJaystarbliss: async () => ({
+        ok: true,
+        status: 200,
+        retriesUsed: 0,
+        data: {
+          jaystarblissStudentId: 'stu-001',
+          authorized: true,
+          identityStatus: 'active_private_hub',
+          privateHubAccess: true,
+          schoolId: 'sch-001',
+          schoolName: 'Jaystarbliss Coding Academy',
+          publicityPermission: 'approved',
+        },
+      }),
+      persistEntitlementCheck: async (p) => {
+        persistedStatus = p.identityStatus;
+      },
+    },
+  });
+
+  assert.equal(result.allowed, true);
+  assert.equal(result.httpStatus, 200);
+  assert.equal(result.identityStatus, 'active_private_hub');
+  assert.equal(result.privateHubAccess, true);
+  assert.equal(persistedStatus, 'active_private_hub');
+});
+
+test('7. Authenticated non-Private-Hub (unlinked) user CANNOT publish posts/projects', async () => {
+  const result = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'public_member_123',
+      email: 'visitor@example.com',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'publish_post',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'public_member_123', status: 'active' }),
+      getIdentityLink: async () => null,
+    },
+  });
+
+  assert.equal(result.allowed, false);
+  assert.equal(result.httpStatus, 403);
+  assert.equal(result.linkedToJaystarbliss, false);
+  assert.equal(result.identityStatus, 'unlinked');
+});
+
+test('8. Registered student without Private Hub access CANNOT publish posts/projects', async () => {
+  const result = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'jbs_stu_registered',
+      email: 'reg@school.org',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'submit_showcase',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'jbs_stu_registered', status: 'active' }),
+      getIdentityLink: async () =>
+        makeStudentLink({
+          buildBudsUid: 'jbs_stu_registered',
+          identityStatus: 'registered_student',
+          privateHubAccess: false,
+        }),
+      authorizeWithJaystarbliss: async () => ({
+        ok: true,
+        status: 200,
+        retriesUsed: 0,
+        data: {
+          jaystarblissStudentId: 'stu-001',
+          authorized: false,
+          identityStatus: 'registered_student',
+          privateHubAccess: false,
+        },
+      }),
+      persistEntitlementCheck: async () => {},
+    },
+  });
+
+  assert.equal(result.allowed, false);
+  assert.equal(result.httpStatus, 403);
+  assert.equal(result.identityStatus, 'registered_student');
+});
+
+test('9. Suspended or revoked student CANNOT publish posts/projects and triggers revocation sync', async () => {
+  let persistedPrivateHub: boolean | undefined;
+  let persistedState = '';
+  const result = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'jbs_stu_revoked',
+      email: 'revoked@school.org',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'publish_post',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'jbs_stu_revoked', status: 'active' }),
+      getIdentityLink: async () => makeStudentLink({ buildBudsUid: 'jbs_stu_revoked' }),
+      authorizeWithJaystarbliss: async () => ({
+        ok: true,
+        status: 200,
+        retriesUsed: 0,
+        data: {
+          jaystarblissStudentId: 'stu-001',
+          authorized: false,
+          identityStatus: 'suspended_or_revoked',
+          privateHubAccess: false,
+        },
+      }),
+      persistEntitlementCheck: async (p) => {
+        persistedPrivateHub = p.privateHubAccess;
+        persistedState = p.identityStatus;
+      },
+    },
+  });
+
+  assert.equal(result.allowed, false);
+  assert.equal(result.httpStatus, 403);
+  assert.equal(result.identityStatus, 'suspended_or_revoked');
+  assert.equal(persistedPrivateHub, false);
+  assert.equal(persistedState, 'suspended_or_revoked');
+});
+
+test('10. Forged client claims or local role fields CANNOT bypass Private Hub restriction', async () => {
+  const result = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'attacker_uid',
+      email: 'attacker@example.com',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'publish_post',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({
+        uid: 'attacker_uid',
+        status: 'active',
+        role: 'admin',
+        privateHubAccess: true,
+        identityStatus: 'active_private_hub',
+      }),
+      getIdentityLink: async () => null,
+    },
+  });
+
+  assert.equal(result.allowed, false);
+  assert.equal(result.httpStatus, 403);
+
+  const mock = createMockRes();
+  await publishPostHandler(
+    makeReq({
+      method: 'POST',
+      headers: {},
+      body: {
+        title: 'Forged Post',
+        caption: 'Trying to spoof admin & student ID',
+        isAdmin: true,
+        privateHubAccess: true,
+        jaystarblissStudentId: 'stu-001',
+      },
+    }),
+    mock.res
+  );
+  assert.equal(mock.getStatus(), 401);
+});
+
+test('11. Direct Firestore write attempts to protected collections are denied by firestore.rules', () => {
+  const rules = fs.readFileSync(path.join(WORKSPACE_ROOT, 'firestore.rules'), 'utf8');
+
+  // Public student posts cannot be directly created by non-admin clients (only via /api/posts/publish)
+  const publicPostsBlock = rules.slice(
+    rules.indexOf('match /publicPosts/{postId}'),
+    rules.indexOf('match /publicPosts/{postId}') + 1400
+  );
+  assert.match(publicPostsBlock, /allow create: if[\s\S]*postId\.matches\('\^seed-\.\*'\)[\s\S]*isAdmin\(\);/);
+  assert.doesNotMatch(publicPostsBlock, /allow create:[\s\S]*isApprovedStudent\(\)/);
+
+  // Showcase submissions cannot be directly created by non-admin clients (only via /api/showcase/submit)
+  const showcaseBlock = rules.slice(
+    rules.indexOf('match /showcaseSubmissions/{submissionId}'),
+    rules.indexOf('match /showcaseSubmissions/{submissionId}') + 500
+  );
+  assert.match(showcaseBlock, /allow create, update, delete: if isAdmin\(\)/);
+
+  // Server-authoritative ecosystem collections strictly deny all client writes
+  const serverOnlyCollections = [
+    'match /jaystarblissIdentityLinks/{userId}',
+    'match /jaystarblissStudentIndex/{studentId}',
+    'match /officialSchools/{schoolId}',
+    'match /jaystarblissShowcaseForwards/{forwardId}',
+    'match /integrationStatus/{docId}',
+    'match /integrationDiagnostics/{eventId}',
+    'match /ssoChallenges/{nonceId}',
+  ];
+
+  for (const matcher of serverOnlyCollections) {
+    const idx = rules.indexOf(matcher);
+    assert.ok(idx !== -1, `Missing Firestore rule block: ${matcher}`);
+    const block = rules.slice(idx, idx + 350);
+    assert.match(block, /allow (read,\s*)?write: if false;/, `Expected server-only write denial in ${matcher}`);
+  }
+});
+
+test('12. Unauthenticated API calls to protected endpoints are rejected (401/403)', async () => {
+  clearRateLimitBucketsForTests();
+
+  const endpoints: Array<{
+    name: string;
+    handler: typeof publishPostHandler;
+    method: string;
+    url: string;
+  }> = [
+    { name: '/api/posts/publish', handler: publishPostHandler, method: 'POST', url: '/api/posts/publish' },
+    { name: '/api/showcase/submit', handler: submitShowcaseHandler, method: 'POST', url: '/api/showcase/submit' },
+    { name: '/api/cloudinary/signature', handler: cloudinarySignatureHandler, method: 'POST', url: '/api/cloudinary/signature' },
+    { name: '/api/entitlement/status', handler: entitlementStatusHandler, method: 'GET', url: '/api/entitlement/status' },
+    { name: '/api/admin/forward-showcase', handler: forwardShowcaseHandler, method: 'POST', url: '/api/admin/forward-showcase' },
+    { name: '/api/schools/sync', handler: schoolsSyncHandler, method: 'POST', url: '/api/schools/sync' },
+    {
+      name: '/api/v1/integrations/jaystarbliss/community-statistics',
+      handler: communityStatisticsHandler,
+      method: 'GET',
+      url: '/api/v1/integrations/jaystarbliss/community-statistics',
+    },
+    {
+      name: '/api/v1/integrations/jaystarbliss/webhooks',
+      handler: webhooksHandler,
+      method: 'POST',
+      url: '/api/v1/integrations/jaystarbliss/webhooks',
+    },
+  ];
+
+  for (const ep of endpoints) {
+    const mock = createMockRes();
+    await ep.handler(makeReq({ method: ep.method, url: ep.url, headers: {} }), mock.res);
+    assert.ok(
+      mock.getStatus() === 401 || mock.getStatus() === 403,
+      `Expected 401 or 403 for unauthenticated ${ep.name}, got ${mock.getStatus()}`
+    );
+  }
+});
+
+test('13. Unauthorized (non-admin) users CANNOT forward projects to Jaystarbliss Showcase', async () => {
+  const mock = createMockRes();
+  await forwardShowcaseHandler(
+    makeReq({
+      method: 'POST',
+      url: '/api/admin/forward-showcase',
+      headers: { authorization: 'Bearer invalid-non-admin-token' },
+      body: { projectId: 'post_123' },
+    }),
+    mock.res
+  );
+  assert.equal(mock.getStatus(), 403);
+  assert.match(String(mock.getBody().error || ''), /administrators/i);
+});
+
+test('14 & 15 & 16. Admin showcase forwarding uses deterministic Idempotency-Key, sets autoPublish: false, and preserves ownership', () => {
+  const keyA1 = buildDeterministicForwardIdempotencyKey('post_abc_123');
+  const keyA2 = buildDeterministicForwardIdempotencyKey('post_abc_123');
+  const keyB = buildDeterministicForwardIdempotencyKey('post_xyz_999');
+
+  assert.equal(keyA1, keyA2);
+  assert.notEqual(keyA1, keyB);
+  assert.equal(keyA1, 'bb-showcase-forward:v1:post_abc_123');
+
+  // Verify forward-showcase.ts enforces autoPublish: false and never writes to publicPosts
+  const forwardSrc = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'api/admin/forward-showcase.ts'),
+    'utf8'
+  );
+  assert.match(forwardSrc, /autoPublish:\s*false/);
+  assert.match(forwardSrc, /publicityPermission === 'private_only'/);
+  assert.doesNotMatch(forwardSrc, /adminSetDoc\(`publicPosts\//);
+});
+
+test('17. Signed webhook status updates verify HMAC with primary + previous secret rotation and block tampering/replay', () => {
+  clearReplayNonceCacheForTests();
+  const primary = 'primary-jbs-hmac-secret-v2-strong';
+  const previous = 'previous-jbs-hmac-secret-v1-strong';
+  const rawBody = JSON.stringify({
+    eventType: 'showcase.status_updated',
+    projectId: 'post_123',
+    status: 'under_review',
+  });
+  const pathStr = '/api/v1/integrations/jaystarbliss/webhooks';
+
+  // Signed with primary secret succeeds
+  const primaryHeaders = signServiceRequest({
+    method: 'POST',
+    path: pathStr,
+    body: rawBody,
+    secret: primary,
+  });
+  const vPrimary = verifyServiceRequestSignature({
+    headers: primaryHeaders,
+    method: 'POST',
+    path: pathStr,
+    rawBody,
+    primarySecret: primary,
+    previousSecret: previous,
+    replayNamespace: 'test_webhook',
+  });
+  assert.equal(vPrimary.valid, true);
+  assert.equal(vPrimary.usedPreviousSecret, false);
+
+  // Replay of same signed webhook fails immediately
+  const vReplay = verifyServiceRequestSignature({
+    headers: primaryHeaders,
+    method: 'POST',
+    path: pathStr,
+    rawBody,
+    primarySecret: primary,
+    previousSecret: previous,
+    replayNamespace: 'test_webhook',
+  });
+  assert.equal(vReplay.valid, false);
+  assert.match(vReplay.error || '', /replay/i);
+
+  // Signed with previous secret succeeds during rotation window
+  const prevHeaders = signServiceRequest({
+    method: 'POST',
+    path: pathStr,
+    body: rawBody,
+    secret: previous,
+  });
+  const vPrev = verifyServiceRequestSignature({
+    headers: prevHeaders,
+    method: 'POST',
+    path: pathStr,
+    rawBody,
+    primarySecret: primary,
+    previousSecret: previous,
+    replayNamespace: 'test_webhook',
+  });
+  assert.equal(vPrev.valid, true);
+  assert.equal(vPrev.usedPreviousSecret, true);
+
+  // Tampered body fails signature verification
+  const tamperedHeaders = signServiceRequest({
+    method: 'POST',
+    path: pathStr,
+    body: rawBody,
+    secret: primary,
+  });
+  const vTampered = verifyServiceRequestSignature({
+    headers: tamperedHeaders,
+    method: 'POST',
+    path: pathStr,
+    rawBody: rawBody.replace('under_review', 'published'),
+    primarySecret: primary,
+    previousSecret: previous,
+    replayNamespace: 'test_webhook',
+  });
+  assert.equal(vTampered.valid, false);
+
+  // Stale timestamp outside ±300s skew window fails
+  const staleTs = String(Math.floor(Date.now() / 1000) - 900);
+  const staleHeaders = signServiceRequest({
+    method: 'POST',
+    path: pathStr,
+    body: rawBody,
+    secret: primary,
+    timestamp: staleTs,
+  });
+  const vStale = verifyServiceRequestSignature({
+    headers: staleHeaders,
+    method: 'POST',
+    path: pathStr,
+    rawBody,
+    primarySecret: primary,
+    replayNamespace: 'test_webhook',
+  });
+  assert.equal(vStale.valid, false);
+  assert.match(vStale.error || '', /freshness window/i);
+});
+
+test('18 & 19. Official schools normalize cleanly and exclude de-affiliated/suspended schools from active stats', () => {
+  const activeSchool = normalizeOfficialSchoolRecord({
+    id: 'sch-01',
+    name: 'Sunrise Stem High',
+    location: 'Lagos',
+    affiliationStatus: 'active',
+  });
+  const suspendedSchool = normalizeOfficialSchoolRecord({
+    id: 'sch-02',
+    name: 'Legacy Suspended Academy',
+    affiliationStatus: 'suspended',
+  });
+  const deaffiliatedSchool = normalizeOfficialSchoolRecord({
+    id: 'sch-03',
+    name: 'Former Partner School',
+    affiliationStatus: 'de-affiliated',
+  });
+
+  assert.ok(activeSchool);
+  assert.ok(suspendedSchool);
+  assert.ok(deaffiliatedSchool);
+  assert.equal(activeSchool.id, 'sch-01');
+  assert.equal(activeSchool.affiliationStatus, 'active');
+  assert.equal(activeSchool.source, 'jaystarbliss_official');
+  assert.equal(suspendedSchool.affiliationStatus, 'suspended');
+  assert.equal(deaffiliatedSchool.affiliationStatus, 'deaffiliated');
+
+  const stats = computeCommunityStatisticsAggregate({
+    users: [
+      { uid: 'u1', schoolName: 'Sunrise Stem High', status: 'active', createdAt: new Date().toISOString() },
+      { uid: 'u2', schoolName: 'Legacy Suspended Academy', status: 'active', createdAt: new Date().toISOString() },
+      { uid: 'u3', schoolName: 'Unapproved Random School', status: 'active', createdAt: new Date().toISOString() },
+    ],
+    publicPosts: [],
+    showcaseForwards: [],
+    officialSchools: [activeSchool, suspendedSchool, deaffiliatedSchool] as unknown as Array<
+      Record<string, unknown>
+    >,
+    messagesCount: 5,
+  });
+
+  // Only active official affiliated schools appear in active school participation
+  assert.equal(stats.metrics.affiliatedSchoolParticipation.length, 1);
+  assert.equal(stats.metrics.affiliatedSchoolParticipation[0].schoolId, 'sch-01');
+  assert.equal(stats.metrics.affiliatedSchoolParticipation[0].builderCount, 1);
+});
+
+test('20. Cloudinary API secret and Jaystarbliss HMAC secrets are NEVER exposed in client bundles', () => {
+  const viteCfg = fs.readFileSync(path.join(WORKSPACE_ROOT, 'vite.config.ts'), 'utf8');
+  assert.match(viteCfg, /envPrefix:\s*\['VITE_',\s*'FIREBASE_'\]/);
+
+  const forbiddenSecretIdentifiers = [
+    'CLOUDINARY_API_SECRET',
+    'JBS_INTEGRATION_HMAC_SECRET',
+    'FB_ADMIN_SERVICE_ACCOUNT_JSON',
+    'JBS_SSO_STATE_SECRET',
+  ];
+
+  function scanDir(dirPath: string): string[] {
+    const violations: string[] = [];
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        violations.push(...scanDir(fullPath));
+      } else if (
+        (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) &&
+        !entry.name.endsWith('.test.ts')
+      ) {
+        const content = fs.readFileSync(fullPath, 'utf8');
+        for (const forbidden of forbiddenSecretIdentifiers) {
+          if (content.includes(forbidden)) {
+            violations.push(`${path.relative(WORKSPACE_ROOT, fullPath)} references ${forbidden}`);
+          }
+        }
+      }
+    }
+    return violations;
+  }
+
+  const violations = scanDir(path.join(WORKSPACE_ROOT, 'src'));
+  assert.deepEqual(violations, []);
+});
+
+test('21. Cloudinary upload policies enforce Private Hub entitlement and reject arbitrary client folders/presets', async () => {
+  const projectPolicy = resolveCloudinaryUploadPolicy('student_project');
+  assert.equal(projectPolicy.requiresPrivateHubEntitlement, true);
+  assert.equal(projectPolicy.folder, 'build-buds/student-projects');
+  assert.equal(projectPolicy.uploadPreset, 'bb-student-projects-signed');
+
+  const hubCoverPolicy = resolveCloudinaryUploadPolicy('hub_cover');
+  assert.equal(hubCoverPolicy.requiresPrivateHubEntitlement, true);
+
+  const profilePolicy = resolveCloudinaryUploadPolicy('profile_media');
+  assert.equal(profilePolicy.requiresPrivateHubEntitlement, false);
+  assert.equal(profilePolicy.folder, 'build-buds/profile-media');
+  assert.equal(profilePolicy.uploadPreset, 'bb-profile-media-signed');
+
+  // Non-Private-Hub user uploading student_project media is blocked by evaluateStudentPublishingEntitlement
+  const deniedUpload = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'non_hub_user',
+      email: 'user@example.com',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'upload_student_media',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'non_hub_user', status: 'active' }),
+      getIdentityLink: async () => null,
+    },
+  });
+  assert.equal(deniedUpload.allowed, false);
+  assert.equal(deniedUpload.httpStatus, 403);
+
+  // Unauthenticated signature request rejected with 401
+  const mock = createMockRes();
+  await cloudinarySignatureHandler(
+    makeReq({
+      method: 'POST',
+      headers: {},
+      body: {
+        folder: 'hacked/folder',
+        uploadPreset: 'unsigned-preset',
+        fileType: 'image/png',
+        fileSize: 1024,
+      },
+    }),
+    mock.res
+  );
+  assert.equal(mock.getStatus(), 401);
+});
+
+test('22. Forwarded projects reuse existing Cloudinary public_id references without re-uploading', () => {
+  const refs = extractReusableCloudinaryMediaRefs({
+    media: [
+      {
+        publicId: 'build-buds/student-projects/game_cover_01',
+        secureUrl:
+          'https://res.cloudinary.com/demo/image/upload/v1/build-buds/student-projects/game_cover_01.webp',
+        format: 'webp',
+        width: 1280,
+        height: 720,
+        bytes: 84200,
+        ownerUid: 'jbs_stu_001',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        publicId: 'invalid_external',
+        secureUrl: 'https://evil.example.com/spoof.png',
+        format: 'png',
+        width: 100,
+        height: 100,
+        bytes: 1000,
+        ownerUid: 'jbs_stu_001',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ],
+  });
+
+  assert.equal(refs.length, 1);
+  assert.equal(refs[0].publicId, 'build-buds/student-projects/game_cover_01');
+  assert.ok(refs[0].secureUrl.startsWith('https://res.cloudinary.com/'));
+});
+
+test('23. Community statistics API excludes private messages & student PII and returns real aggregate counts', () => {
+  const nowMs = Date.now();
+  const recentIso = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+  const stats = computeCommunityStatisticsAggregate({
+    users: [
+      {
+        uid: 'u_secret_1',
+        email: 'private.student@school.org',
+        fullName: 'Ada Lovelace',
+        schoolName: 'Sunrise Stem High',
+        status: 'active',
+        createdAt: recentIso,
+        updatedAt: recentIso,
+      },
+      {
+        uid: 'u_banned_2',
+        email: 'banned@school.org',
+        status: 'banned',
+        createdAt: recentIso,
+      },
+    ],
+    publicPosts: [
+      {
+        id: 'p1',
+        authorId: 'u_secret_1',
+        status: 'published',
+        totalReactions: 4,
+        commentCount: 2,
+        createdAt: recentIso,
+      },
+      {
+        id: 'p2_hidden',
+        authorId: 'u_secret_1',
+        status: 'hidden',
+        totalReactions: 99,
+        commentCount: 99,
+        createdAt: recentIso,
+      },
+    ],
+    showcaseForwards: [
+      { id: 'f1', status: 'pending_review' },
+      { id: 'f2', status: 'published' },
+      { id: 'f3', status: 'approved' },
+    ],
+    officialSchools: [
+      {
+        id: 'sch-01',
+        name: 'Sunrise Stem High',
+        affiliationStatus: 'active',
+      },
+    ],
+    messagesCount: 17,
+    nowMs,
+  });
+
+  assert.equal(stats.metrics.totalRegisteredBuilders, 1);
+  assert.equal(stats.metrics.totalPublishedStudentProjects, 1);
+  assert.equal(stats.metrics.totalApprovedShowcasedProjects, 2);
+  assert.equal(stats.metrics.totalPublicReactions, 4);
+  assert.equal(stats.metrics.totalPublicComments, 2);
+  assert.equal(stats.metrics.totalCommunityMessages, 17);
+
+  // Confirm ZERO PII leaks anywhere in serialized JSON response
+  const serialized = JSON.stringify(stats);
+  assert.equal(serialized.includes('private.student@school.org'), false);
+  assert.equal(serialized.includes('Ada Lovelace'), false);
+  assert.equal(serialized.includes('u_secret_1'), false);
+});
+
+test('24. Integration failures fail safely (fail-closed entitlement & HTTPS-only enforcement)', async () => {
+  const outageResult = await evaluateStudentPublishingEntitlement({
+    verifiedUser: {
+      uid: 'jbs_stu_active',
+      email: 'builder@school.org',
+      emailVerified: true,
+      isAdmin: false,
+    },
+    action: 'publish_post',
+    deps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getUserRecord: async () => ({ uid: 'jbs_stu_active', status: 'active' }),
+      getIdentityLink: async () => makeStudentLink({ buildBudsUid: 'jbs_stu_active' }),
+      authorizeWithJaystarbliss: async () => ({
+        ok: false,
+        status: 503,
+        retriesUsed: 2,
+        error: 'Upstream Jaystarbliss Studios timeout',
+      }),
+    },
+  });
+  assert.equal(outageResult.allowed, false);
+  assert.equal(outageResult.httpStatus, 503);
+
+  // Plaintext HTTP rejected for external integration URLs
+  assert.equal(isSecureHttpsUrl('http://jaystarblissstudios.com/api/v1'), false);
+  assert.equal(isSecureHttpsUrl('https://jaystarblissstudios.com/api/v1'), true);
+});

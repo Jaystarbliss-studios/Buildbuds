@@ -11,6 +11,7 @@ import {
   subscribeToRegisteredSchools,
   normalizeRegisteredSchoolsList,
 } from '../utils/communityService.ts';
+import { startJaystarblissSso } from '../utils/ecosystemClient.ts';
 import {
   auth,
   googleProvider,
@@ -111,6 +112,24 @@ export const JoinModal: React.FC<JoinModalProps> = ({
     setPendingAuthUser(null);
     onAuthBusyChange?.(false);
     onClose();
+  };
+
+  const handleJaystarblissSso = async () => {
+    setAuthError(null);
+    setRedirectNotice(null);
+    setIsLoading(true);
+    try {
+      const returnTo = window.location.pathname || '/community';
+      const { authorizeUrl } = await startJaystarblissSso(returnTo);
+      window.location.assign(authorizeUrl);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Jaystarbliss Studios SSO is unavailable right now.'
+      );
+      setIsLoading(false);
+    }
   };
 
   // SIGN IN with Google: ONLY allows users whose account is ALREADY signed up in the database
@@ -622,6 +641,15 @@ export const JoinModal: React.FC<JoinModalProps> = ({
                     ? 'Sign In with Google (Existing Users Only)'
                     : 'Sign Up with Google (Create New Account)'}
                 </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isLoading}
+                onClick={handleJaystarblissSso}
+                className="w-full mt-2.5 py-3 px-4 rounded-2xl bg-[#B11469] hover:bg-[#9c115b] text-white font-black text-xs sm:text-sm border-2 border-black brand-shadow-sm flex items-center justify-center gap-2.5 cursor-pointer transition-transform hover:-translate-y-0.5 active:translate-y-0.5 disabled:opacity-60"
+              >
+                <span>Continue with Jaystarbliss Studios (Student SSO)</span>
               </button>
 
               <div className="relative flex py-3 items-center">

@@ -67,6 +67,12 @@ import {
 import { validateSuggestionContribution } from './contributions.ts';
 import { resolveMentionedTargets } from './messageGrouping.ts';
 import { INITIAL_PUBLIC_COMMUNITY_POSTS } from '../data/publicCommunitySeeds.ts';
+import {
+  publishPostViaTrustedBackend,
+  submitShowcaseViaTrustedBackend,
+  subscribeToOfficialAffiliatedSchools,
+} from './ecosystemClient.ts';
+import type { CloudinaryUploadPurpose } from '../types/ecosystem.ts';
 
 export type ContributionAwardApiPayload =
   | {
@@ -236,11 +242,13 @@ export function getCloudinaryResponsiveUrl(
 }
 
 /**
- * Uploads an image to Cloudinary using our signed backend endpoint (`/api/cloudinary/signature`).
+ * Uploads an image to Cloudinary using our hardened signed backend endpoint (`/api/cloudinary/signature`).
+ * Protected student project uploads enforce fresh live Jaystarbliss Private Hub entitlement server-side.
  */
 export async function uploadImageToCloudinarySigned(
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  purpose: CloudinaryUploadPurpose = 'student_project'
 ): Promise<CloudinaryMediaItem> {
   const check = validateCloudinaryImageFile(file);
   if (!check.valid) {
@@ -249,14 +257,7 @@ export async function uploadImageToCloudinarySigned(
 
   const currentUser = auth.currentUser;
   if (!currentUser) {
-    throw new Error('Please sign in with Google before uploading images.');
-  }
-
-  const accessState = await getStudentAccessState(currentUser);
-  if (!accessState.isApprovedForHub) {
-    throw new Error(
-      'Only verified and approved Build Buds Student Hub members can upload and publish creations.'
-    );
+    throw new Error('Please sign in before uploading images.');
   }
 
   const idToken = await currentUser.getIdToken();
@@ -271,6 +272,8 @@ export async function uploadImageToCloudinarySigned(
       fileName: file.name,
       fileType: file.type,
       fileSize: file.size,
+      purpose,
+      resourceType: 'image',
     }),
   });
 
@@ -278,7 +281,7 @@ export async function uploadImageToCloudinarySigned(
   if (!sigRes.ok) {
     throw new Error(
       sigData.error ||
-        'Cloudinary upload signature could not be generated. Ensure CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET are configured.'
+        'Cloudinary upload signature could not be generated. Ensure your Private Hub access and server Cloudinary credentials are active.'
     );
   }
 
@@ -437,7 +440,8 @@ export async function seedDefaultCategoriesIfNeeded(): Promise<void> {
 }
 
 /**
- * Creates or updates a Public Post in `publicPosts/{postId}`.
+ * Creates or updates a Public Post via the trusted Build Buds backend (`/api/posts/publish`),
+ * which enforces fresh live Jaystarbliss Private Hub entitlement before committing to Firestore.
  */
 export async function savePublicPost(params: {
   existingPostId?: string;
@@ -459,15 +463,7 @@ export async function savePublicPost(params: {
 }): Promise<PublicPost> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
-    throw new Error('You must be signed in with Google to create or save a post.');
-  }
-
-  // Enforce role-based publishing permissions: only verified & approved Student Hub core members or admins can publish
-  const accessState = await getStudentAccessState(currentUser, params.authorProfile);
-  if (!accessState.isApprovedForHub) {
-    throw new Error(
-      'Only verified and approved Build Buds Student Hub members are permitted to publish public creations and posts.'
-    );
+    throw new Error('You must be signed in to create or save a post.');
   }
 
   if (params.authorProfile.publishingDisabled) {
@@ -484,11 +480,6 @@ export async function savePublicPost(params: {
   if (!filteredBody) {
     throw new Error('Please write content or a project description for your post.');
   }
-
-  const isAdmin =
-    currentUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase() ||
-    params.authorProfile.role === 'admin';
-  const isModeratorOrAdmin = isAdmin || params.authorProfile.role === 'moderator';
 
   const cleanGameUrl = params.gameUrl?.trim() || '';
   const cleanWebsiteUrl = params.websiteUrl?.trim() || '';
@@ -519,137 +510,58 @@ export async function savePublicPost(params: {
       }
       validatedWebsiteUrl = webCheck.normalizedUrl;
     }
-  }
 
-  // Mandatory Cloudinary image requirement for all non-draft submissions
-  if (params.desiredStatus !== 'draft' && (!params.media || params.media.length < 1)) {
-    throw new Error(
-      'Every post requires at least 1 uploaded image hosted on Cloudinary before submission.'
-    );
+    if (!params.media || params.media.length < 1) {
+      throw new Error(
+        'Every post requires at least 1 uploaded image hosted on Cloudinary before submission.'
+      );
+    }
   }
-
-  // Mandatory Moderator pre-approval for ALL non-moderator / non-admin submissions
-  let finalStatus: PublicPostStatus = 'published';
-  if (params.desiredStatus === 'draft') {
-    finalStatus = 'draft';
-  } else if (!isModeratorOrAdmin) {
-    finalStatus = 'pending_review';
-  } else {
-    finalStatus = 'published';
-  }
-
-  const nowIso = new Date().toISOString();
-  const postRef = params.existingPostId
-    ? doc(db, 'publicPosts', params.existingPostId)
-    : doc(collection(db, 'publicPosts'));
 
   const cleanTags = params.tags
     .map((t) => filterProfanity(t.trim().replace(/^#/, '')).filteredText)
     .filter(Boolean)
     .slice(0, 8);
 
-  const attachedMedia = params.media.slice(0, MAX_IMAGES_PER_POST).map((m) => ({
-    ...m,
-    postId: postRef.id,
-  }));
-
-  if (params.existingPostId) {
-    const existingSnap = await getDoc(postRef);
-    if (!existingSnap.exists()) {
-      throw new Error('Post not found.');
-    }
-    const existingData = existingSnap.data() as PublicPost;
-    const updatedPost: PublicPost = {
-      ...existingData,
-      title: filteredTitle,
-      summary: filteredSummary || filteredBody.slice(0, 160),
-      body: filteredBody,
-      categoryId: params.categoryId,
-      categoryName: params.categoryName,
-      tags: cleanTags,
-      media: attachedMedia,
-      websiteUrl: validatedWebsiteUrl,
-      gameUrl: validatedGameUrl,
-      githubUrl: params.githubUrl?.trim() || '',
-      challengeId: params.challengeId?.trim() || existingData.challengeId || '',
-      challengeTitle: params.challengeTitle?.trim() || existingData.challengeTitle || '',
-      status: finalStatus,
-      updatedAt: nowIso,
-    };
-    await setDoc(postRef, updatedPost, { merge: true });
-    clearPostDraftLocally(currentUser.uid);
-    if (finalStatus === 'pending_review') {
-      void notifyModeratorsOfPendingPost(updatedPost, params.authorProfile);
-    } else if (finalStatus === 'published' && existingData.status !== 'published') {
-      void notifyFollowersOfPublishedPost(updatedPost);
-      void dispatchMentionNotifications({
-        text: `${updatedPost.title}\n${updatedPost.body}`,
-        senderUid: currentUser.uid,
-        senderName: params.authorProfile.displayName,
-        senderAvatar: params.authorProfile.avatarUrl,
-        sourceType: 'public_post',
-        postId: updatedPost.id,
-        contextTitle: updatedPost.title,
-      });
-      void triggerContributionAward({
-        action: 'showcase_published',
-        postId: updatedPost.id,
-      });
-    }
-    return updatedPost;
-  }
-
-  const newPost: PublicPost = {
-    id: postRef.id,
+  const savedPost = await publishPostViaTrustedBackend({
+    existingPostId: params.existingPostId,
     title: filteredTitle,
     summary: filteredSummary || filteredBody.slice(0, 160),
     body: filteredBody,
     categoryId: params.categoryId,
     categoryName: params.categoryName,
     tags: cleanTags,
-    media: attachedMedia,
+    media: params.media.slice(0, MAX_IMAGES_PER_POST),
     websiteUrl: validatedWebsiteUrl,
     gameUrl: validatedGameUrl,
     githubUrl: params.githubUrl?.trim() || '',
     challengeId: params.challengeId?.trim() || '',
     challengeTitle: params.challengeTitle?.trim() || '',
-    authorId: currentUser.uid,
-    authorName: params.authorProfile.displayName,
-    authorAvatar: params.authorProfile.avatarUrl || '',
-    authorColor: params.authorProfile.avatarColor || '#FFF025',
-    authorRole: params.authorProfile.role || 'member',
-    status: finalStatus,
-    isFeatured: false,
-    reactionCounts: {},
-    totalReactions: 0,
-    commentCount: 0,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
+    desiredStatus: params.desiredStatus,
+  });
 
-  await setDoc(postRef, newPost);
   clearPostDraftLocally(currentUser.uid);
 
-  if (finalStatus === 'pending_review') {
-    void notifyModeratorsOfPendingPost(newPost, params.authorProfile);
-  } else if (finalStatus === 'published') {
-    void notifyFollowersOfPublishedPost(newPost);
+  if (savedPost.status === 'pending_review') {
+    void notifyModeratorsOfPendingPost(savedPost, params.authorProfile);
+  } else if (savedPost.status === 'published') {
+    void notifyFollowersOfPublishedPost(savedPost);
     void dispatchMentionNotifications({
-      text: `${newPost.title}\n${newPost.body}`,
+      text: `${savedPost.title}\n${savedPost.body}`,
       senderUid: currentUser.uid,
       senderName: params.authorProfile.displayName,
       senderAvatar: params.authorProfile.avatarUrl,
       sourceType: 'public_post',
-      postId: newPost.id,
-      contextTitle: newPost.title,
+      postId: savedPost.id,
+      contextTitle: savedPost.title,
     });
     void triggerContributionAward({
       action: 'showcase_published',
-      postId: newPost.id,
+      postId: savedPost.id,
     });
   }
 
-  return newPost;
+  return savedPost;
 }
 
 /**
@@ -1774,7 +1686,8 @@ export async function updatePublicCommunityConfig(
 }
 
 /**
- * Submits a creator link from private student hub for consideration in the public community showcase.
+ * Submits a creator link from private student hub for consideration in the public community showcase
+ * via the trusted Build Buds backend (`/api/showcase/submit`), enforcing live Jaystarbliss Private Hub access.
  */
 export async function submitCreationForPublicShowcase(params: {
   messageId: string;
@@ -1801,42 +1714,16 @@ export async function submitCreationForPublicShowcase(params: {
     throw new Error(linkCheck.error);
   }
 
-  const nowIso = new Date().toISOString();
-  const subRef = doc(db, 'showcaseSubmissions', params.messageId);
-
-  const submission: ShowcaseSubmission = {
-    id: params.messageId,
-    sourceMessageId: params.messageId,
+  return submitShowcaseViaTrustedBackend({
+    messageId: params.messageId,
     channelId: params.channelId,
-    creatorId: params.creatorId,
-    creatorName: params.creatorName,
-    creatorAvatar: params.creatorAvatar || '',
-    creatorColor: params.creatorColor || '#FFF025',
     title: params.title.trim(),
     description: params.description.trim(),
     linkUrl: linkCheck.normalizedUrl,
     linkCategory: params.linkCategory || 'projects',
     linkDomain: params.linkDomain || '',
     coverImageUrl: params.coverImageUrl || '',
-    status: 'pending',
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-
-  await setDoc(subRef, submission, { merge: true });
-
-  // Update the message metadata in messages collection if exists
-  try {
-    const msgRef = doc(db, 'messages', params.messageId);
-    await updateDoc(msgRef, {
-      showcaseStatus: 'pending',
-      showcaseRequestedAt: nowIso,
-    });
-  } catch {
-    // If message is in subchannel or different path, non-fatal
-  }
-
-  return submission;
+  });
 }
 
 /**
@@ -2982,41 +2869,65 @@ export function normalizeRegisteredSchoolsList(
 }
 
 /**
- * Subscribes in real-time to the Admin-configured Registered Schools list in `community_settings/schools`.
+ * Subscribes in real-time to Official Jaystarbliss Affiliated Schools (`officialSchools`) merged cleanly
+ * with Admin-configured Registered Schools (`community_settings/schools`), deduplicated case-insensitively.
  */
 export function subscribeToRegisteredSchools(
   callback: (schools: string[]) => void
 ): () => void {
+  let officialActiveNames: string[] = [];
+  let localConfiguredNames: string[] = [...DEFAULT_REGISTERED_SCHOOLS];
+
+  const emitMerged = () => {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of [...officialActiveNames, ...localConfiguredNames]) {
+      const clean = String(raw || '').trim().replace(/\s+/g, ' ');
+      if (!clean || clean.length < 2 || isPlaceholderSchoolName(clean)) continue;
+      const lower = clean.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        merged.push(clean);
+      }
+    }
+    callback(merged.length > 0 ? merged : [...DEFAULT_REGISTERED_SCHOOLS]);
+  };
+
+  const unsubOfficial = subscribeToOfficialAffiliatedSchools((records) => {
+    officialActiveNames = records
+      .filter((r) => r.affiliationStatus === 'active')
+      .map((r) => r.name);
+    emitMerged();
+  });
+
   const docRef = doc(db, 'community_settings', 'schools');
-  return onSnapshot(
+  const unsubLocal = onSnapshot(
     docRef,
     (snap) => {
       if (snap.exists()) {
         const data = snap.data() as Partial<RegisteredSchoolsDoc>;
         if (Array.isArray(data.schools)) {
-          // Even if an admin removed some defaults, preserve their exact non-empty list
           const cleaned = data.schools
             .map((s) => String(s || '').trim().replace(/\s+/g, ' '))
             .filter((s) => s.length >= 2 && !isPlaceholderSchoolName(s));
-          const deduped: string[] = [];
-          const seen = new Set<string>();
-          for (const item of cleaned) {
-            const lower = item.toLowerCase();
-            if (!seen.has(lower)) {
-              seen.add(lower);
-              deduped.push(item);
-            }
-          }
-          callback(deduped.length > 0 ? deduped : [...DEFAULT_REGISTERED_SCHOOLS]);
+          localConfiguredNames = cleaned.length > 0 ? cleaned : [...DEFAULT_REGISTERED_SCHOOLS];
+          emitMerged();
           return;
         }
       }
-      callback([...DEFAULT_REGISTERED_SCHOOLS]);
+      localConfiguredNames = [...DEFAULT_REGISTERED_SCHOOLS];
+      emitMerged();
     },
     () => {
-      callback([...DEFAULT_REGISTERED_SCHOOLS]);
+      localConfiguredNames = [...DEFAULT_REGISTERED_SCHOOLS];
+      emitMerged();
     }
   );
+
+  return () => {
+    unsubOfficial();
+    unsubLocal();
+  };
 }
 
 /**

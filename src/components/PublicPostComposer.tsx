@@ -34,6 +34,8 @@ import {
 import { validatePublicShowcaseUrl } from '../utils/moderation.ts';
 import { MentionAutocompletePopover, useMentionableUsers } from './MentionAndEmotes.tsx';
 import { useTheme } from '../utils/themeContext.tsx';
+import { fetchLiveStudentEntitlementStatus } from '../utils/ecosystemClient.ts';
+import type { StudentEntitlementCheckResponse } from '../types/ecosystem.ts';
 
 interface PublicPostComposerProps {
   isOpen: boolean;
@@ -78,6 +80,10 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [entitlementState, setEntitlementState] = useState<StudentEntitlementCheckResponse | null>(
+    null
+  );
+  const [isCheckingEntitlement, setIsCheckingEntitlement] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const directoryUsers = useMentionableUsers();
@@ -96,6 +102,33 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
     });
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setErrorMessage(null);
+    setStatusBanner(null);
+
+    if (authorProfile.role === 'admin') {
+      setEntitlementState(null);
+      setIsCheckingEntitlement(false);
+    } else {
+      let active = true;
+      setIsCheckingEntitlement(true);
+      fetchLiveStudentEntitlementStatus()
+        .then((res) => {
+          if (active) setEntitlementState(res);
+        })
+        .catch(() => {
+          if (active) setEntitlementState(null);
+        })
+        .finally(() => {
+          if (active) setIsCheckingEntitlement(false);
+        });
+      return () => {
+        active = false;
+      };
+    }
+  }, [isOpen, authorProfile.role, authorProfile.uid]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -197,11 +230,15 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       try {
-        const uploadedItem = await uploadImageToCloudinarySigned(file, (pct) => {
-          setUploadingFiles((prev) =>
-            prev.map((item, idx) => (idx === i ? { ...item, progress: pct } : item))
-          );
-        });
+        const uploadedItem = await uploadImageToCloudinarySigned(
+          file,
+          (pct) => {
+            setUploadingFiles((prev) =>
+              prev.map((item, idx) => (idx === i ? { ...item, progress: pct } : item))
+            );
+          },
+          'student_project'
+        );
         setMedia((prev) => [...prev, uploadedItem]);
         setUploadingFiles((prev) =>
           prev.map((item, idx) => (idx === i ? { ...item, progress: 100 } : item))
@@ -356,6 +393,40 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
             <span>{errorMessage}</span>
           </div>
         )}
+
+        {!isCheckingEntitlement &&
+          entitlementState &&
+          !entitlementState.canPublishStudentContent && (
+            <div className="mb-5 p-5 rounded-2xl border-2 border-black bg-[#FFFDF5] text-black space-y-3">
+              <div className="inline-block px-2.5 py-0.5 rounded-lg bg-[#B11469] text-white text-[10px] font-black uppercase tracking-wider">
+                Private Hub Access Required
+              </div>
+              <h3 className="font-chewy text-2xl">Student Publishing Is Restricted</h3>
+              <p className="text-xs font-semibold text-slate-700 leading-relaxed">
+                {entitlementState.message ||
+                  'Only verified Jaystarbliss Studios students with active Private Hub access can publish projects or upload student showcase media.'}
+              </p>
+              <p className="text-[11px] text-slate-600">
+                You can continue exploring creations, reacting, commenting, and bookmarking across
+                Build Buds Community while your Private Hub status is activated.
+              </p>
+              <div className="flex flex-wrap gap-2 pt-1">
+                <a
+                  href="/student-access"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border-2 border-black bg-[#FFF025] text-black text-xs font-black"
+                >
+                  Check Student Hub Access
+                </a>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl border-2 border-black/20 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  Return to Community
+                </button>
+              </div>
+            </div>
+          )}
 
         <div className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

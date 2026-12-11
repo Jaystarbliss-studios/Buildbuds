@@ -2414,7 +2414,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     setIsCompressingImage(true);
     setComposerError(null);
     try {
-      const uploaded = await uploadImageToCloudinarySigned(file);
+      const uploaded = await uploadImageToCloudinarySigned(file, undefined, 'hub_cover');
       setCustomCoverDataUrl(uploaded.secureUrl);
       setShowAttachmentDrawer(true);
       setComposerNotice('Cover image uploaded to Cloudinary.');

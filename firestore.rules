@@ -307,8 +307,9 @@ service cloud.firestore {
 
     // ===============================================================
     // Public Community Posts (/publicPosts/{postId})
-    // Only Verified & Approved Student Hub Members (isApprovedStudent) or Admins/Moderators can publish!
-    // Non-admin/mod posts require Moderator approval (`pending_review` -> `published`).
+    // PHASE 4 NON-NEGOTIABLE: Direct client creation or content-editing of student posts is DENIED.
+    // All student publishing MUST pass through the trusted Build Buds backend (/api/posts/publish),
+    // which performs a fresh live Jaystarbliss Studios Private Hub entitlement verification.
     // ===============================================================
     match /publicPosts/{postId} {
       allow read: if resource.data.status == 'published' ||
@@ -316,42 +317,12 @@ service cloud.firestore {
         isAdmin() ||
         isGlobalModeratorUser();
 
-      allow create: if isAuthenticated() &&
-        isNotBanned() &&
-        isPublishingEnabled() &&
-        (
-          (isApprovedStudent() &&
-            request.resource.data.authorId == request.auth.uid &&
-            request.resource.data.title is string && request.resource.data.title.size() >= 1 && request.resource.data.title.size() <= 200 &&
-            request.resource.data.body is string && request.resource.data.body.size() >= 1 && request.resource.data.body.size() <= 20000 &&
-            (request.resource.data.status in ['draft', 'pending_review'] ||
-              (request.resource.data.status == 'published' && (isAdmin() || isGlobalModeratorUser()))) &&
-            (request.resource.data.status == 'draft' ||
-              (
-                (!('websiteUrl' in request.resource.data) || isValidOptionalPublicShowcaseUrl(request.resource.data.websiteUrl)) &&
-                (!('gameUrl' in request.resource.data) || isValidOptionalPublicShowcaseUrl(request.resource.data.gameUrl)) &&
-                (request.resource.data.categoryId != 'games' || isValidPublicShowcaseUrl(request.resource.data.get('gameUrl', '')))
-              )) &&
-            (request.resource.data.get('isFeatured', false) == false || isAdmin() || isGlobalModeratorUser())) ||
-          // Allow first-time transaction initialization of official seed posts when reacting/commenting
-          (postId.matches('^seed-.*') && request.resource.data.status == 'published') ||
-          isAdmin()
-        );
+      allow create: if
+        // Allow first-time transaction initialization of official seed posts when reacting/commenting
+        (isAuthenticated() && isNotBanned() && postId.matches('^seed-.*') && request.resource.data.status == 'published') ||
+        isAdmin();
 
-      allow update: if (isAuthenticated() &&
-        isNotBanned() &&
-        isApprovedStudent() &&
-        resource.data.authorId == request.auth.uid &&
-        request.resource.data.authorId == resource.data.authorId &&
-        (request.resource.data.status in ['draft', 'pending_review'] ||
-          (request.resource.data.status == 'published' && (isAdmin() || isGlobalModeratorUser()))) &&
-        (request.resource.data.status == 'draft' ||
-          (
-            (!('websiteUrl' in request.resource.data) || isValidOptionalPublicShowcaseUrl(request.resource.data.websiteUrl)) &&
-            (!('gameUrl' in request.resource.data) || isValidOptionalPublicShowcaseUrl(request.resource.data.gameUrl)) &&
-            (request.resource.data.categoryId != 'games' || isValidPublicShowcaseUrl(request.resource.data.get('gameUrl', '')))
-          )) &&
-        (request.resource.data.get('isFeatured', false) == resource.data.get('isFeatured', false) || isAdmin() || isGlobalModeratorUser())) ||
+      allow update: if
         // Allow Moderators & Admins to review, approve, hide, remove, or feature any post
         (isGlobalModeratorUser() &&
           request.resource.data.authorId == resource.data.authorId) ||
@@ -361,7 +332,7 @@ service cloud.firestore {
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactionCounts', 'totalReactions', 'commentCount', 'updatedAt'])) ||
         isAdmin();
 
-      allow delete: if (isAuthenticated() && isApprovedStudent() && resource.data.authorId == request.auth.uid) ||
+      allow delete: if (isAuthenticated() && isNotBanned() && resource.data.authorId == request.auth.uid) ||
         isAdmin() ||
         isGlobalModeratorUser();
 
@@ -433,21 +404,12 @@ service cloud.firestore {
 
     // ===============================================================
     // Showcase Submissions (/showcaseSubmissions/{submissionId})
+    // PHASE 4 NON-NEGOTIABLE: Direct client student creation is DENIED.
+    // Student showcase submissions MUST pass through /api/showcase/submit after live Private Hub check.
     // ===============================================================
     match /showcaseSubmissions/{submissionId} {
       allow read: if (isAuthenticated() && resource.data.creatorId == request.auth.uid) || isAdmin();
-      allow create: if (isApprovedStudent() &&
-        isNotBanned() &&
-        request.resource.data.creatorId == request.auth.uid &&
-        request.resource.data.title is string &&
-        request.resource.data.title.size() >= 1 &&
-        request.resource.data.title.size() <= 200 &&
-        request.resource.data.linkUrl is string &&
-        request.resource.data.linkUrl.size() <= 1000 &&
-        isValidPublicShowcaseUrl(request.resource.data.linkUrl) &&
-        request.resource.data.status == 'pending') ||
-        isAdmin();
-      allow update, delete: if isAdmin();
+      allow create, update, delete: if isAdmin();
     }
 
     // ===============================================================
@@ -707,6 +669,63 @@ service cloud.firestore {
     // ===============================================================
     match /feedbackAdminNotes/{submissionId} {
       allow read, write: if isAdmin() || isGlobalModeratorUser();
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Student Identity Links (/jaystarblissIdentityLinks/{userId})
+    // Owner or Admin read-only; STRICTLY server-written via Admin REST after SSO/live checks.
+    // ===============================================================
+    match /jaystarblissIdentityLinks/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Stable Student ID Reverse Index (/jaystarblissStudentIndex/{studentId})
+    // Strictly server-only (never readable or writable from clients).
+    // ===============================================================
+    match /jaystarblissStudentIndex/{studentId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Official Affiliated Schools (/officialSchools/{schoolId})
+    // Public directory read; STRICTLY server-written from Jaystarbliss sync / signed webhooks.
+    // ===============================================================
+    match /officialSchools/{schoolId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Forwarded Showcase Submissions (/jaystarblissShowcaseForwards/{forwardId})
+    // Admin read-only; STRICTLY server-written from Jaystarbliss API/webhooks (admins cannot tamper with status).
+    // ===============================================================
+    match /jaystarblissShowcaseForwards/{forwardId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Integration Status & Diagnostics
+    // Admin read-only; STRICTLY server-written.
+    // ===============================================================
+    match /integrationStatus/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /integrationDiagnostics/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Single-Use SSO Challenges (/ssoChallenges/{nonceId})
+    // Strictly server-only.
+    // ===============================================================
+    match /ssoChallenges/{nonceId} {
+      allow read, write: if false;
     }
   }
 }

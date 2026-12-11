@@ -4,6 +4,7 @@ import {
   GoogleAuthProvider,
   EmailAuthProvider,
   signInWithPopup,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   updateProfile,
@@ -122,6 +123,7 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 export {
   EmailAuthProvider,
   signInWithPopup,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   updateProfile,

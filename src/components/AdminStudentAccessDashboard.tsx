@@ -21,6 +21,8 @@ import {
   Trash2,
   Star,
   Plus,
+  Send,
+  Globe,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -85,6 +87,21 @@ import {
 } from '../utils/communityService.ts';
 import { VerifiedAvatarFrame } from './MentionAndEmotes.tsx';
 import { resolveBuilderAvatarUrl } from '../utils/avatars.ts';
+import { ForwardToJaystarblissModal } from './ForwardToJaystarblissModal.tsx';
+import { AdminEcosystemPanel } from './AdminEcosystemPanel.tsx';
+import {
+  adminFetchEcosystemStatus,
+  adminRefreshForwardStatuses,
+  adminSyncOfficialSchools,
+  subscribeToOfficialAffiliatedSchools,
+} from '../utils/ecosystemClient.ts';
+import {
+  SHOWCASE_FORWARD_STATUS_LABELS,
+  type IntegrationConnectionSummary,
+  type IntegrationDiagnosticEvent,
+  type JaystarblissShowcaseForward,
+  type OfficialAffiliatedSchool,
+} from '../types/ecosystem.ts';
 
 interface AdminStudentAccessDashboardProps {
   currentUser: User | null;
@@ -97,6 +114,7 @@ type AdminDashboardTab =
   | 'posts'
   | 'requests'
   | 'schools'
+  | 'ecosystem'
   | 'reports'
   | 'migration'
   | 'audit';
@@ -151,6 +169,19 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
 
   // Schools state
   const [newSchoolInput, setNewSchoolInput] = useState('');
+  const [officialSchools, setOfficialSchools] = useState<OfficialAffiliatedSchool[]>([]);
+
+  // Jaystarbliss Ecosystem Integration state (Phases 5, 7, 8, 12)
+  const [ecosystemConnection, setEcosystemConnection] =
+    useState<IntegrationConnectionSummary | null>(null);
+  const [showcaseForwards, setShowcaseForwards] = useState<JaystarblissShowcaseForward[]>([]);
+  const [ecosystemDiagnostics, setEcosystemDiagnostics] = useState<IntegrationDiagnosticEvent[]>(
+    []
+  );
+  const [isLoadingEcosystem, setIsLoadingEcosystem] = useState(false);
+  const [isSyncingSchools, setIsSyncingSchools] = useState(false);
+  const [isRefreshingForwards, setIsRefreshingForwards] = useState(false);
+  const [forwardingPost, setForwardingPost] = useState<PublicPost | null>(null);
 
   // Reports filter
   const [reportFilter, setReportFilter] = useState<'open' | 'resolved' | 'all'>('open');
@@ -258,6 +289,27 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       setRegisteredSchools(schools);
     });
 
+    const unsubOfficialSchools = subscribeToOfficialAffiliatedSchools((official) => {
+      setOfficialSchools(official);
+    });
+
+    const unsubForwards = onSnapshot(
+      collection(db, 'jaystarblissShowcaseForwards'),
+      (snap) => {
+        const list: JaystarblissShowcaseForward[] = [];
+        snap.forEach((d) =>
+          list.push({ ...(d.data() as JaystarblissShowcaseForward), id: d.id })
+        );
+        list.sort(
+          (a, b) =>
+            new Date(b.updatedAt || b.submittedAt).getTime() -
+            new Date(a.updatedAt || a.submittedAt).getTime()
+        );
+        setShowcaseForwards(list);
+      },
+      () => {}
+    );
+
     const unsubReports = onSnapshot(
       collection(db, 'reports'),
       (snap) => {
@@ -278,6 +330,8 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       unsubAudits();
       unsubPosts();
       unsubSchools();
+      unsubOfficialSchools();
+      unsubForwards();
       unsubReports();
     };
   }, [isAdmin]);
@@ -849,6 +903,88 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     }
   };
 
+  const loadEcosystemStatus = async () => {
+    if (!isAdmin) return;
+    setIsLoadingEcosystem(true);
+    try {
+      const data = await adminFetchEcosystemStatus();
+      setEcosystemConnection(data.connection);
+      if (data.officialSchools.length > 0) setOfficialSchools(data.officialSchools);
+      if (data.showcaseForwards.length > 0) setShowcaseForwards(data.showcaseForwards);
+      setEcosystemDiagnostics(data.diagnostics);
+    } catch {
+      // Non-blocking in preview environments without server admin credentials
+    } finally {
+      setIsLoadingEcosystem(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isAdmin && (activeTab === 'ecosystem' || activeTab === 'schools' || activeTab === 'posts')) {
+      void loadEcosystemStatus();
+    }
+  }, [isAdmin, activeTab]);
+
+  const handleSyncOfficialSchools = async (mode: 'full' | 'incremental' = 'full') => {
+    setIsSyncingSchools(true);
+    setFeedbackBanner(null);
+    try {
+      const result = await adminSyncOfficialSchools(mode);
+      setFeedbackBanner({
+        type: 'success',
+        message: `Synchronized ${result.synced} official Jaystarbliss school(s) (${result.activeOfficialSchools} active).`,
+      });
+      await loadEcosystemStatus();
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Could not sync official schools from Jaystarbliss Studios.',
+      });
+    } finally {
+      setIsSyncingSchools(false);
+    }
+  };
+
+  const handleRefreshForwardStatuses = async (forwardId?: string) => {
+    setIsRefreshingForwards(true);
+    setFeedbackBanner(null);
+    try {
+      const result = await adminRefreshForwardStatuses(forwardId);
+      setFeedbackBanner({
+        type: 'success',
+        message: `Refreshed ${result.refreshed} forwarded showcase status record(s) from Jaystarbliss Studios.`,
+      });
+      await loadEcosystemStatus();
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : 'Could not refresh showcase statuses.',
+      });
+    } finally {
+      setIsRefreshingForwards(false);
+    }
+  };
+
+  const forwardByProjectId = useMemo(() => {
+    const map: Record<string, JaystarblissShowcaseForward> = {};
+    for (const fwd of showcaseForwards) {
+      map[fwd.projectId] = fwd;
+    }
+    return map;
+  }, [showcaseForwards]);
+
+  const officialSchoolNamesLower = useMemo(() => {
+    return new Set(
+      officialSchools
+        .filter((s) => s.affiliationStatus === 'active')
+        .map((s) => s.name.trim().toLowerCase())
+    );
+  }, [officialSchools]);
+
   const navItems: Array<{
     id: AdminDashboardTab;
     label: string;
@@ -876,6 +1012,12 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       label: 'Registered Schools',
       icon: GraduationCap,
       badge: registeredSchools.length,
+    },
+    {
+      id: 'ecosystem',
+      label: 'Jaystarbliss Ecosystem',
+      icon: Globe,
+      badge: showcaseForwards.length > 0 ? showcaseForwards.length : undefined,
     },
     {
       id: 'reports',
@@ -1380,6 +1522,32 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
 
                         {/* Moderation Actions */}
                         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {post.status === 'published' && (() => {
+                            const existingFwd = forwardByProjectId[post.id];
+                            if (existingFwd && existingFwd.status !== 'rejected' && existingFwd.status !== 'changes_requested') {
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveTab('ecosystem')}
+                                  className="px-2.5 py-1.5 rounded border border-[#B11469] bg-[#B11469]/20 text-pink-200 text-[11px] font-bold cursor-pointer"
+                                  title="View Jaystarbliss Showcase editorial status"
+                                >
+                                  JBS: {SHOWCASE_FORWARD_STATUS_LABELS[existingFwd.status] || existingFwd.status}
+                                </button>
+                              );
+                            }
+                            return (
+                              <button
+                                type="button"
+                                disabled={busyActionId !== null}
+                                onClick={() => setForwardingPost(post)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#B11469] hover:bg-[#9c115b] text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                <Send className="w-3 h-3" />
+                                <span>FORWARD TO JAYSTARBLISS SHOWCASE</span>
+                              </button>
+                            );
+                          })()}
                           {post.status !== 'published' && (
                             <button
                               type="button"
@@ -1835,14 +2003,94 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
           {/* 4. REGISTERED SCHOOLS CONFIGURATION */}
           {activeTab === 'schools' && (
             <div className="space-y-5">
-              <div>
-                <h1 className="text-base font-bold text-white">
-                  Registered Partner Schools Configuration
-                </h1>
-                <p className="text-xs text-white/55 mt-0.5">
-                  Configure the official list of schools displayed in the student registration,
-                  profile settings, and Private Student Hub access request dropdowns.
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h1 className="text-base font-bold text-white">
+                    Official &amp; Registered Partner Schools
+                  </h1>
+                  <p className="text-xs text-white/55 mt-0.5">
+                    Official Jaystarbliss-affiliated schools are synchronized from Jaystarbliss
+                    Studios and visually distinguished from locally managed community records.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isSyncingSchools}
+                    onClick={() => handleSyncOfficialSchools('full')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#B11469] hover:bg-[#9c115b] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isSyncingSchools ? 'animate-spin' : ''}`}
+                    />
+                    <span>Sync Official Schools</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Official Jaystarbliss Affiliated Schools Directory */}
+              <div className="rounded-lg border border-[#B11469]/40 bg-[#13161E] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded bg-[#B11469] text-white text-[10px] font-bold uppercase tracking-wider">
+                      Jaystarbliss Official
+                    </span>
+                    <span className="text-xs font-bold text-white">
+                      Affiliated Schools ({officialSchools.length})
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-white/45">
+                    Last Sync:{' '}
+                    {ecosystemConnection?.lastSchoolSyncAt
+                      ? new Date(ecosystemConnection.lastSchoolSyncAt).toLocaleString()
+                      : 'Awaiting Jaystarbliss API sync'}
+                  </span>
+                </div>
+                {officialSchools.length === 0 ? (
+                  <p className="text-xs text-white/55">
+                    No official Jaystarbliss schools have been synchronized yet. Click{' '}
+                    <strong>Sync Official Schools</strong> once the Jaystarbliss Integration API is
+                    configured.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-white/10">
+                    {officialSchools.map((sch) => (
+                      <div
+                        key={sch.id}
+                        className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {sch.logoUrl ? (
+                            <img
+                              src={sch.logoUrl}
+                              alt={sch.name}
+                              className="w-7 h-7 rounded object-cover border border-white/15 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-7 h-7 rounded bg-[#B11469]/20 border border-[#B11469]/40 flex items-center justify-center text-[10px] font-black text-pink-200 shrink-0">
+                              JS
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-bold text-white truncate">{sch.name}</div>
+                            <div className="text-[11px] text-white/45 truncate">
+                              {sch.location || 'Jaystarbliss Partner Network'} • ID: {sch.id}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            sch.affiliationStatus === 'active'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-white/10 text-white/55'
+                          }`}
+                        >
+                          {sch.affiliationStatus}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <form
@@ -1853,7 +2101,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                   type="text"
                   value={newSchoolInput}
                   onChange={(e) => setNewSchoolInput(e.target.value)}
-                  placeholder="Enter official school or academy name to add to student dropdown..."
+                  placeholder="Enter locally managed community school name to add to student dropdown..."
                   className="flex-1 px-3.5 py-2 rounded-lg border border-white/15 bg-[#0D0F14] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FFF025]"
                 />
                 <button
@@ -1862,12 +2110,13 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                   className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#FFF025] text-black text-xs font-bold hover:bg-[#ffe500] disabled:opacity-50 cursor-pointer shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>Add School to Dropdown</span>
+                  <span>Add Local School</span>
                 </button>
               </form>
 
               <div className="rounded-lg border border-white/10 bg-[#13161E] divide-y divide-white/10">
                 {registeredSchools.map((school, idx) => {
+                  const isOfficial = officialSchoolNamesLower.has(school.trim().toLowerCase());
                   const studentCount = allUsers.filter(
                     (u) => resolveUserSchoolName(u).toLowerCase() === school.toLowerCase()
                   ).length;
@@ -1881,7 +2130,18 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                           {idx + 1}
                         </span>
                         <div className="min-w-0">
-                          <div className="text-xs font-bold text-white truncate">{school}</div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-bold text-white truncate">{school}</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                isOfficial
+                                  ? 'bg-[#B11469] text-white'
+                                  : 'bg-white/10 text-white/60'
+                              }`}
+                            >
+                              {isOfficial ? 'Jaystarbliss Official' : 'Local Community'}
+                            </span>
+                          </div>
                           <div className="text-[11px] text-white/45 tabular-nums">
                             {studentCount} registered student{studentCount === 1 ? '' : 's'}
                           </div>
@@ -1890,13 +2150,19 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                       <button
                         type="button"
                         disabled={
+                          isOfficial ||
                           registeredSchools.length <= 1 ||
                           busyActionId === `remove-school:${school}`
+                        }
+                        title={
+                          isOfficial
+                            ? 'Official schools are managed by Jaystarbliss Studios sync'
+                            : 'Remove local community school'
                         }
                         onClick={() => handleRemoveSchool(school)}
                         className="px-2.5 py-1 rounded border border-white/10 text-white/60 hover:text-white hover:border-white/30 text-[11px] font-medium disabled:opacity-30 cursor-pointer"
                       >
-                        Remove
+                        {isOfficial ? 'Synced' : 'Remove'}
                       </button>
                     </div>
                   );
@@ -2359,8 +2625,42 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
               )}
             </div>
           )}
+          {/* 8. JAYSTARBLISS ECOSYSTEM INTEGRATION */}
+          {activeTab === 'ecosystem' && (
+            <AdminEcosystemPanel
+              connection={ecosystemConnection}
+              officialSchools={officialSchools}
+              showcaseForwards={showcaseForwards}
+              diagnostics={ecosystemDiagnostics}
+              isLoading={isLoadingEcosystem}
+              isSyncingSchools={isSyncingSchools}
+              isRefreshingStatuses={isRefreshingForwards}
+              onReload={() => void loadEcosystemStatus()}
+              onSyncSchools={(mode) => void handleSyncOfficialSchools(mode)}
+              onRefreshForwardStatuses={(id) => void handleRefreshForwardStatuses(id)}
+              onOpenPostsTab={() => {
+                setPostFilter('published');
+                setActiveTab('posts');
+              }}
+            />
+          )}
         </main>
       </div>
+
+      <ForwardToJaystarblissModal
+        post={forwardingPost}
+        schoolName={
+          forwardingPost ? membershipsMap[forwardingPost.authorId]?.schoolName : undefined
+        }
+        onClose={() => setForwardingPost(null)}
+        onForwarded={(forward, msg) => {
+          setShowcaseForwards((prev) => [
+            forward,
+            ...prev.filter((item) => item.id !== forward.id),
+          ]);
+          setFeedbackBanner({ type: 'success', message: msg });
+        }}
+      />
     </div>
   );
 };

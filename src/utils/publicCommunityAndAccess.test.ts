@@ -227,7 +227,8 @@ test('Hardened firestore.rules separates Public Community from Private Student H
   assert.ok(rulesText.includes('match /channelActivity/{channelId}'));
   assert.ok(rulesText.includes('isChannelModerator(resource.data.channelId)'));
   assert.ok(rulesText.includes('isGlobalModeratorUser()'));
-  assert.ok(rulesText.includes("'pending_review'"));
+  assert.ok(rulesText.includes('match /showcaseSubmissions/{submissionId}'));
+  assert.ok(rulesText.includes('match /jaystarblissIdentityLinks/{userId}'));
   assert.ok(rulesText.includes("'moderation_report'"));
   // Ensure newly registered accounts with a schoolName are NOT automatically granted Student Hub access without Admin approval
   assert.ok(!rulesText.includes("get('schoolName', '') != ''"));

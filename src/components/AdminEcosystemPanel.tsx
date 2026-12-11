@@ -1,0 +1,404 @@
+import React from 'react';
+import {
+  RefreshCw,
+  CheckCircle2,
+  AlertTriangle,
+  ExternalLink,
+  Activity,
+  Link2,
+  Send,
+  ShieldCheck,
+  Database,
+  Image as ImageIcon,
+} from 'lucide-react';
+import {
+  SHOWCASE_FORWARD_STATUS_LABELS,
+  type IntegrationConnectionSummary,
+  type IntegrationDiagnosticEvent,
+  type JaystarblissShowcaseForward,
+  type OfficialAffiliatedSchool,
+  type ShowcaseForwardStatus,
+} from '../types/ecosystem.ts';
+
+interface AdminEcosystemPanelProps {
+  connection: IntegrationConnectionSummary | null;
+  officialSchools: OfficialAffiliatedSchool[];
+  showcaseForwards: JaystarblissShowcaseForward[];
+  diagnostics: IntegrationDiagnosticEvent[];
+  isLoading: boolean;
+  isSyncingSchools: boolean;
+  isRefreshingStatuses: boolean;
+  onReload: () => void;
+  onSyncSchools: (mode: 'full' | 'incremental') => void;
+  onRefreshForwardStatuses: (forwardId?: string) => void;
+  onOpenPostsTab: () => void;
+}
+
+const STATUS_BADGE_STYLES: Record<ShowcaseForwardStatus, string> = {
+  pending_review: 'bg-[#FFF025] text-black border-[#FFF025]',
+  under_review: 'bg-sky-500/20 text-sky-300 border-sky-400/30',
+  changes_requested: 'bg-amber-500/20 text-amber-300 border-amber-400/30',
+  approved: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30',
+  published: 'bg-[#B11469] text-white border-[#B11469]',
+  rejected: 'bg-white/10 text-white/60 border-white/15',
+};
+
+function formatShortTime(iso?: string | null): string {
+  if (!iso) return 'Not yet';
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return iso;
+  }
+}
+
+export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
+  connection,
+  officialSchools,
+  showcaseForwards,
+  diagnostics,
+  isLoading,
+  isSyncingSchools,
+  isRefreshingStatuses,
+  onReload,
+  onSyncSchools,
+  onRefreshForwardStatuses,
+  onOpenPostsTab,
+}) => {
+  const statusCounts: Record<ShowcaseForwardStatus, number> = {
+    pending_review: 0,
+    under_review: 0,
+    changes_requested: 0,
+    approved: 0,
+    published: 0,
+    rejected: 0,
+  };
+  for (const fwd of showcaseForwards) {
+    if (fwd.status in statusCounts) {
+      statusCounts[fwd.status] += 1;
+    }
+  }
+
+  const activeOfficialSchools = officialSchools.filter((s) => s.affiliationStatus === 'active');
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-base font-bold text-white flex items-center gap-2">
+            <span>Jaystarbliss Studios Ecosystem Integration</span>
+            <span className="px-2 py-0.5 rounded bg-[#B11469] text-white text-[10px] font-bold uppercase tracking-wider">
+              API v1
+            </span>
+          </h1>
+          <p className="text-xs text-white/55 mt-0.5">
+            Monitor Jaystarbliss SSO, live Private Hub verification, official school directory sync,
+            and Showcase forwarding status.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onReload}
+          disabled={isLoading}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+          <span>Refresh Panel</span>
+        </button>
+      </div>
+
+      {/* SUBSECTION 1: JAYSTARBLISS CONNECTION */}
+      <section className="rounded-xl border border-white/10 bg-[#13161E] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
+          <div className="flex items-center gap-2">
+            <Link2 className="w-4 h-4 text-[#FFF025]" />
+            <h2 className="text-sm font-bold text-white">1. Jaystarbliss Connection</h2>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded text-[11px] font-bold uppercase tracking-wider ${
+              connection?.healthStatus === 'healthy'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                : connection?.healthStatus === 'degraded'
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
+                  : 'bg-white/10 text-white/75 border border-white/15'
+            }`}
+          >
+            {connection?.healthStatus === 'healthy'
+              ? 'Connected & Ready'
+              : connection?.healthStatus === 'degraded'
+                ? 'Partially Configured'
+                : 'Awaiting External Configuration'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="p-3.5 rounded-lg border border-white/10 bg-[#0D0F14] space-y-1">
+            <div className="text-[11px] text-white/50 flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#FFF025]" />
+              <span>SSO & HMAC Signing</span>
+            </div>
+            <div className="text-xs font-bold text-white">
+              {connection?.ssoConfigured
+                ? 'Configured (HTTPS + HMAC)'
+                : 'Waiting for JBS API URL & Secret'}
+            </div>
+            <div className="text-[11px] text-white/45">
+              Host: {connection?.jaystarblissApiBaseHost || 'Not configured'}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-lg border border-white/10 bg-[#0D0F14] space-y-1">
+            <div className="text-[11px] text-white/50 flex items-center gap-1.5">
+              <Database className="w-3.5 h-3.5 text-[#B11469]" />
+              <span>Private Hub Auth Gate</span>
+            </div>
+            <div className="text-xs font-bold text-white">
+              {connection?.firebaseAdminConfigured
+                ? 'Fail-Closed Server Enforcement'
+                : 'Admin Key Required'}
+            </div>
+            <div className="text-[11px] text-white/45">
+              Last check: {formatShortTime(connection?.lastEntitlementCheckAt)}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-lg border border-white/10 bg-[#0D0F14] space-y-1">
+            <div className="text-[11px] text-white/50 flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Official School Directory</span>
+            </div>
+            <div className="text-xs font-bold text-white tabular-nums">
+              {activeOfficialSchools.length} active official school
+              {activeOfficialSchools.length === 1 ? '' : 's'}
+            </div>
+            <div className="text-[11px] text-white/45">
+              Last sync: {formatShortTime(connection?.lastSchoolSyncAt)}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-lg border border-white/10 bg-[#0D0F14] space-y-1">
+            <div className="text-[11px] text-white/50 flex items-center gap-1.5">
+              <ImageIcon className="w-3.5 h-3.5 text-[#C15D00]" />
+              <span>Shared Cloudinary Presets</span>
+            </div>
+            <div className="text-xs font-bold text-white">
+              {connection?.cloudinaryConfigured ? 'Signed Uploads Active' : 'Credentials Needed'}
+            </div>
+            <div className="text-[11px] text-white/45 truncate">
+              {connection?.cloudinaryProjectPreset || 'bb-student-projects-signed'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            disabled={isSyncingSchools}
+            onClick={() => onSyncSchools('full')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#FFF025] hover:bg-[#ffe500] text-black text-xs font-bold cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isSyncingSchools ? 'animate-spin' : ''}`} />
+            <span>Sync Official Schools (Full)</span>
+          </button>
+          <button
+            type="button"
+            disabled={isSyncingSchools}
+            onClick={() => onSyncSchools('incremental')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+          >
+            <span>Incremental Sync</span>
+          </button>
+          <span className="text-[11px] text-white/45 ml-auto">
+            Last Webhook: {formatShortTime(connection?.lastWebhookReceivedAt)}
+          </span>
+        </div>
+      </section>
+
+      {/* SUBSECTION 2: SHOWCASE FORWARDING */}
+      <section className="rounded-xl border border-white/10 bg-[#13161E] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
+          <div className="flex items-center gap-2">
+            <Send className="w-4 h-4 text-[#B11469]" />
+            <h2 className="text-sm font-bold text-white">
+              2. Showcase Forwarding (Editorial Review Queue)
+            </h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenPostsTab}
+              className="px-3 py-1.5 rounded-lg bg-[#FFF025] text-black text-xs font-bold hover:bg-[#ffe500] cursor-pointer"
+            >
+              Forward a Published Project
+            </button>
+            <button
+              type="button"
+              disabled={isRefreshingStatuses || showcaseForwards.length === 0}
+              onClick={() => onRefreshForwardStatuses()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-white text-xs font-semibold cursor-pointer disabled:opacity-40"
+            >
+              <RefreshCw className={`w-3 h-3 ${isRefreshingStatuses ? 'animate-spin' : ''}`} />
+              <span>Sync Statuses</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Counts by Jaystarbliss editorial status */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          {(Object.keys(statusCounts) as ShowcaseForwardStatus[]).map((st) => (
+            <div
+              key={st}
+              className="p-3 rounded-lg border border-white/10 bg-[#0D0F14] text-center"
+            >
+              <div className="text-lg font-black text-white tabular-nums">{statusCounts[st]}</div>
+              <div className="text-[10px] font-semibold text-white/55 uppercase tracking-wide mt-0.5">
+                {SHOWCASE_FORWARD_STATUS_LABELS[st]}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <p className="text-[11px] text-white/50">
+          Submission statuses are strictly read-only in Build Buds and updated exclusively by
+          authenticated Jaystarbliss Studios API responses or signed webhooks.
+        </p>
+
+        {showcaseForwards.length === 0 ? (
+          <div className="p-6 rounded-lg border border-white/10 bg-[#0D0F14] text-center text-xs text-white/50">
+            No Build Buds student projects have been forwarded to Jaystarbliss Showcase yet. Open
+            the <strong>Posts &amp; Moderation</strong> tab and click{' '}
+            <strong>Forward to Jaystarbliss Showcase</strong> on any published project.
+          </div>
+        ) : (
+          <div className="rounded-lg border border-white/10 bg-[#0D0F14] divide-y divide-white/10">
+            {showcaseForwards.map((fwd) => (
+              <div
+                key={fwd.id}
+                className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-white truncate">
+                      {fwd.projectTitle}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase ${
+                        STATUS_BADGE_STYLES[fwd.status] || STATUS_BADGE_STYLES.pending_review
+                      }`}
+                    >
+                      {SHOWCASE_FORWARD_STATUS_LABELS[fwd.status] || fwd.status}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-white/60 flex flex-wrap gap-x-2 gap-y-0.5">
+                    <span>Creator: {fwd.approvedDisplayName}</span>
+                    {fwd.schoolName && <span>• {fwd.schoolName}</span>}
+                    <span>• Submitted: {formatShortTime(fwd.submittedAt)}</span>
+                    <span>• Updated: {formatShortTime(fwd.lastStatusSyncAt)}</span>
+                  </div>
+                  {fwd.reviewerResponse && (
+                    <div className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-400/20 rounded px-2.5 py-1.5 mt-1">
+                      Jaystarbliss Reviewer Note: {fwd.reviewerResponse}
+                    </div>
+                  )}
+                  {fwd.publishedUrl && (
+                    <a
+                      href={fwd.publishedUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#FFF025] hover:underline pt-0.5"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>
+                        View Published Feature{' '}
+                        {fwd.publishedAt ? `(${formatShortTime(fwd.publishedAt)})` : ''}
+                      </span>
+                    </a>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isRefreshingStatuses}
+                    onClick={() => onRefreshForwardStatuses(fwd.id)}
+                    className="px-2.5 py-1.5 rounded border border-white/15 bg-white/5 hover:bg-white/10 text-[11px] font-semibold text-white/80 cursor-pointer disabled:opacity-40"
+                  >
+                    Refresh
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* SUBSECTION 3: INTEGRATION DIAGNOSTICS */}
+      <section className="rounded-xl border border-white/10 bg-[#13161E] p-5 space-y-4">
+        <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-3">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-[#C15D00]" />
+            <h2 className="text-sm font-bold text-white">3. Integration Diagnostics</h2>
+          </div>
+          <span className="text-[11px] text-white/50 tabular-nums">
+            Showing {diagnostics.length} recent event{diagnostics.length === 1 ? '' : 's'}
+          </span>
+        </div>
+
+        {diagnostics.length === 0 ? (
+          <div className="p-6 rounded-lg border border-white/10 bg-[#0D0F14] text-center text-xs text-white/50">
+            No integration diagnostic events recorded yet. Sync events, SSO exchanges, entitlement
+            checks, webhooks, and signed Cloudinary diagnostics will appear here automatically.
+          </div>
+        ) : (
+          <div className="rounded-lg border border-white/10 bg-[#0D0F14] divide-y divide-white/10 max-h-96 overflow-y-auto">
+            {diagnostics.map((evt) => (
+              <div
+                key={evt.id}
+                className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                        evt.status === 'success'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : evt.status === 'denied'
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : evt.status === 'not_configured'
+                              ? 'bg-white/10 text-white/70'
+                              : 'bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      {evt.status}
+                    </span>
+                    <span className="font-mono text-[11px] text-[#FFF025]">
+                      {evt.category}:{evt.action}
+                    </span>
+                    {evt.httpStatus && (
+                      <span className="text-[10px] text-white/45 font-mono">
+                        HTTP {evt.httpStatus}
+                      </span>
+                    )}
+                    {typeof evt.retryCount === 'number' && evt.retryCount > 0 && (
+                      <span className="text-[10px] text-amber-300 font-mono">
+                        retries: {evt.retryCount}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-white/75">{evt.message}</div>
+                </div>
+                <div className="text-[10px] text-white/45 tabular-nums shrink-0 flex items-center gap-1">
+                  {evt.status === 'failed' && (
+                    <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
+                  )}
+                  <span>{formatShortTime(evt.createdAt)}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

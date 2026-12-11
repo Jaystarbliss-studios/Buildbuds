@@ -25,6 +25,7 @@ import { PublicCommunityPage, PublicCommunityTab } from './components/PublicComm
 import { StudentAccessPage } from './components/StudentAccessPage.tsx';
 import { AdminStudentAccessDashboard } from './components/AdminStudentAccessDashboard.tsx';
 import { PublicAuthModal } from './components/PublicAuthModal.tsx';
+import { JaystarblissSSOCallbackPage } from './components/JaystarblissSSOCallbackPage.tsx';
 
 // Interactive Modals
 import { ProjectDetailModal } from './components/ProjectDetailModal.tsx';
@@ -842,6 +843,23 @@ function BuildBudsApp() {
 
   const cleanPathname = currentPath.split('?')[0];
   const queryString = currentPath.includes('?') ? currentPath.split('?')[1] : '';
+
+  // ROUTE 0: JAYSTARBLISS STUDIOS SSO CALLBACK (/auth/jaystarbliss/callback)
+  if (cleanPathname === '/auth/jaystarbliss/callback') {
+    return (
+      <>
+        <JaystarblissSSOCallbackPage
+          onSuccess={(profile, user, returnTo) => {
+            setCurrentUser(user);
+            setBuilderProfile(profile);
+            navigateTo(returnTo || '/community');
+          }}
+          onNavigate={navigateTo}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
 
   // ROUTE 1: GENERALIZED ADMIN CONTROL CENTER (/admin, /admin/student-access)
   if (cleanPathname === '/admin' || cleanPathname.startsWith('/admin/')) {

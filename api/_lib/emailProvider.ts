@@ -11,7 +11,7 @@ function getAppUrl(): string {
     process.env.BUILDBUDS_APP_URL ||
     process.env.APP_URL ||
     process.env.URL ||
-    'https://buildbuds.netlify.app'
+    'https://buildbuds.jaystarblissstudios.com'
   ).replace(/\/+$/, '');
 }
 

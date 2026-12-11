@@ -6,7 +6,7 @@ import {
   adminBatchGetDocs,
   adminBeginTransaction,
   adminCommitTransaction,
-  adminGetDoc,
+  adminGetDocData,
   buildAutoFirestoreId,
   isFirestoreAdminConfigured,
   type FirestoreTransactionWrite,
@@ -58,11 +58,11 @@ async function isModeratorOrAdmin(
   verifiedUser: VerifiedAuthUser
 ): Promise<boolean> {
   if (verifiedUser.isAdmin) return true;
-  const userDoc = await adminGetDoc<{ role?: string }>(`users/${verifiedUser.uid}`);
+  const userDoc = await adminGetDocData<{ role?: string }>(`users/${verifiedUser.uid}`);
   if (userDoc?.role === 'admin' || userDoc?.role === 'moderator') {
     return true;
   }
-  const adminDoc = await adminGetDoc(`admins/${verifiedUser.uid}`);
+  const adminDoc = await adminGetDocData(`admins/${verifiedUser.uid}`);
   return Boolean(adminDoc);
 }
 
@@ -395,7 +395,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       });
       const eventPath = `communityContributionEvents/${eventId}`;
 
-      const postDoc = await adminGetDoc<Record<string, unknown>>(postPath);
+      const postDoc = await adminGetDocData<Record<string, unknown>>(postPath);
       if (!postDoc) {
         return res.status(404).json({ awarded: false, error: 'Public post not found.' });
       }
@@ -638,7 +638,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       }
 
       const subPath = `feedbackSubmissions/${body.submissionId}`;
-      const subDoc = await adminGetDoc<Record<string, unknown>>(subPath);
+      const subDoc = await adminGetDocData<Record<string, unknown>>(subPath);
       if (!subDoc || !subDoc.authorId) {
         return res.status(404).json({ awarded: false, error: 'Feedback submission not found.' });
       }
@@ -750,7 +750,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       }
 
       const eventPath = `communityContributionEvents/${body.eventId}`;
-      const eventDoc = await adminGetDoc<ContributionEvent>(eventPath);
+      const eventDoc = await adminGetDocData<ContributionEvent>(eventPath);
       if (!eventDoc) {
         return res.status(404).json({ error: 'Contribution event not found.' });
       }

@@ -1,0 +1,470 @@
+import crypto from 'node:crypto';
+import {
+  isSecureHttpsUrl,
+  signServiceRequest,
+  ECOSYSTEM_API_VERSION,
+} from './ecosystemSecurity.ts';
+import {
+  adminSetDoc,
+  isFirestoreAdminConfigured,
+} from './firestoreAdmin.ts';
+import type {
+  IntegrationDiagnosticCategory,
+  IntegrationDiagnosticEvent,
+  IntegrationDiagnosticOutcome,
+  OfficialAffiliatedSchool,
+  PublicityPermissionStatus,
+  ShowcaseForwardMediaRef,
+  ShowcaseForwardStatus,
+  StudentEntitlementState,
+} from '../../src/types/ecosystem.ts';
+
+// In-memory diagnostics ring buffer (fallback & fast read alongside Firestore)
+const recentDiagnosticsBuffer: IntegrationDiagnosticEvent[] = [];
+const MAX_BUFFER_EVENTS = 100;
+
+export function getRecentInMemoryDiagnostics(): IntegrationDiagnosticEvent[] {
+  return [...recentDiagnosticsBuffer];
+}
+
+export async function recordIntegrationDiagnostic(params: {
+  category: IntegrationDiagnosticCategory;
+  action: string;
+  status: IntegrationDiagnosticOutcome;
+  httpStatus?: number;
+  retryCount?: number;
+  message: string;
+  actorUid?: string;
+  correlationId?: string;
+}): Promise<IntegrationDiagnosticEvent> {
+  const nowIso = new Date().toISOString();
+  const id = `diag_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const event: IntegrationDiagnosticEvent = {
+    id,
+    category: params.category,
+    action: params.action,
+    status: params.status,
+    ...(typeof params.httpStatus === 'number' ? { httpStatus: params.httpStatus } : {}),
+    ...(typeof params.retryCount === 'number' ? { retryCount: params.retryCount } : {}),
+    message: params.message.slice(0, 500),
+    ...(params.actorUid ? { actorUid: params.actorUid } : {}),
+    ...(params.correlationId ? { correlationId: params.correlationId } : {}),
+    createdAt: nowIso,
+  };
+
+  recentDiagnosticsBuffer.unshift(event);
+  if (recentDiagnosticsBuffer.length > MAX_BUFFER_EVENTS) {
+    recentDiagnosticsBuffer.length = MAX_BUFFER_EVENTS;
+  }
+
+  if (isFirestoreAdminConfigured()) {
+    try {
+      await adminSetDoc(`integrationDiagnostics/${id}`, event as unknown as Record<string, unknown>);
+    } catch {
+      // Never fail primary flow due to diagnostic logging failure
+    }
+  }
+
+  return event;
+}
+
+export interface JaystarblissConfigState {
+  configured: boolean;
+  baseUrl: string;
+  baseHost: string | null;
+  hmacSecretConfigured: boolean;
+  rotationSecretConfigured: boolean;
+  ssoAuthorizeUrl: string;
+  ssoConfigured: boolean;
+}
+
+export function getJaystarblissConfigState(): JaystarblissConfigState {
+  const rawBaseUrl = (process.env.JBS_INTEGRATION_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const hmacSecret = (process.env.JBS_INTEGRATION_HMAC_SECRET || '').trim();
+  const prevSecret = (process.env.JBS_INTEGRATION_HMAC_SECRET_PREVIOUS || '').trim();
+  const ssoAuthorizeUrl = (
+    process.env.JBS_SSO_AUTHORIZE_URL ||
+    (rawBaseUrl ? `${rawBaseUrl}/api/v1/integrations/build-buds/sso/start` : '')
+  ).trim();
+
+  const validBaseUrl = Boolean(rawBaseUrl && isSecureHttpsUrl(rawBaseUrl, true));
+  let baseHost: string | null = null;
+  if (validBaseUrl) {
+    try {
+      baseHost = new URL(rawBaseUrl).host;
+    } catch {
+      baseHost = null;
+    }
+  }
+
+  const configured = validBaseUrl && Boolean(hmacSecret);
+  const ssoConfigured = configured && Boolean(ssoAuthorizeUrl && isSecureHttpsUrl(ssoAuthorizeUrl, true));
+
+  return {
+    configured,
+    baseUrl: validBaseUrl ? rawBaseUrl : '',
+    baseHost,
+    hmacSecretConfigured: Boolean(hmacSecret),
+    rotationSecretConfigured: Boolean(prevSecret),
+    ssoAuthorizeUrl,
+    ssoConfigured,
+  };
+}
+
+export interface JaystarblissApiResult<T> {
+  ok: boolean;
+  status: number;
+  data?: T;
+  error?: string;
+  notConfigured?: boolean;
+  retriesUsed: number;
+}
+
+function shouldRetryStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function jaystarblissSignedRequest<T>(params: {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH';
+  path: string;
+  body?: Record<string, unknown>;
+  idempotencyKey?: string;
+  maxRetries?: number;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<T>> {
+  const cfg = getJaystarblissConfigState();
+  if (!cfg.configured) {
+    return {
+      ok: false,
+      status: 503,
+      notConfigured: true,
+      retriesUsed: 0,
+      error:
+        'Jaystarbliss Studios Integration API is not yet configured (missing JBS_INTEGRATION_API_BASE_URL or JBS_INTEGRATION_HMAC_SECRET).',
+    };
+  }
+
+  const secret = (process.env.JBS_INTEGRATION_HMAC_SECRET || '').trim();
+  const maxRetries = Math.min(Math.max(params.maxRetries ?? 2, 0), 3);
+  const timeoutMs = params.timeoutMs ?? 10_000;
+  const fetcher = params.fetchImpl || fetch;
+  const serializedBody = params.body ? JSON.stringify(params.body) : '';
+  const targetUrl = `${cfg.baseUrl}${params.path}`;
+
+  if (!isSecureHttpsUrl(targetUrl, true)) {
+    return {
+      ok: false,
+      status: 400,
+      retriesUsed: 0,
+      error: 'Integration API calls must use HTTPS.',
+    };
+  }
+
+  let retriesUsed = 0;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const signedHeaders = signServiceRequest({
+      method: params.method,
+      path: params.path,
+      body: serializedBody,
+      secret,
+    });
+
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...signedHeaders,
+    };
+    if (serializedBody) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (params.idempotencyKey) {
+      headers['Idempotency-Key'] = params.idempotencyKey;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const response = await fetcher(targetUrl, {
+        method: params.method,
+        headers,
+        body: serializedBody || undefined,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      const parsed = (await response.json().catch(() => ({}))) as T & {
+        error?: string;
+        message?: string;
+      };
+
+      if (response.ok) {
+        return {
+          ok: true,
+          status: response.status,
+          data: parsed,
+          retriesUsed,
+        };
+      }
+
+      if (attempt < maxRetries && shouldRetryStatus(response.status)) {
+        retriesUsed += 1;
+        await sleep(250 * Math.pow(3, attempt));
+        continue;
+      }
+
+      return {
+        ok: false,
+        status: response.status,
+        data: parsed,
+        retriesUsed,
+        error:
+          parsed?.error ||
+          parsed?.message ||
+          `Jaystarbliss API returned HTTP ${response.status}`,
+      };
+    } catch (err) {
+      clearTimeout(timer);
+      if (attempt < maxRetries) {
+        retriesUsed += 1;
+        await sleep(250 * Math.pow(3, attempt));
+        continue;
+      }
+      return {
+        ok: false,
+        status: 502,
+        retriesUsed,
+        error:
+          err instanceof Error
+            ? `Unable to reach Jaystarbliss Integration API: ${err.message}`
+            : 'Unable to reach Jaystarbliss Integration API.',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    status: 502,
+    retriesUsed,
+    error: 'Jaystarbliss Integration API request failed after retries.',
+  };
+}
+
+export interface JaystarblissSsoExchangeResponse {
+  jaystarblissStudentId: string;
+  displayName?: string;
+  email?: string;
+  schoolId?: string;
+  schoolName?: string;
+  identityStatus: StudentEntitlementState;
+  privateHubAccess: boolean;
+  publicityPermission?: PublicityPermissionStatus;
+  verifiedAt?: string;
+  entitlementLastUpdatedAt?: string;
+}
+
+export async function exchangeJaystarblissSsoCode(params: {
+  code: string;
+  redirectUri: string;
+  nonce: string;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissSsoExchangeResponse>> {
+  return jaystarblissSignedRequest<JaystarblissSsoExchangeResponse>({
+    method: 'POST',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/sso/exchange`,
+    body: {
+      code: params.code,
+      redirectUri: params.redirectUri,
+      nonce: params.nonce,
+    },
+    maxRetries: 0, // Authorization codes are single-use; never retry code exchange
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export interface JaystarblissAuthorizePostResponse {
+  authorized: boolean;
+  jaystarblissStudentId: string;
+  identityStatus: StudentEntitlementState;
+  privateHubAccess: boolean;
+  schoolId?: string;
+  schoolName?: string;
+  publicityPermission?: PublicityPermissionStatus;
+  entitlementLastUpdatedAt?: string;
+  reason?: string;
+}
+
+/**
+ * Performs a fresh, authoritative Private Hub posting eligibility check with Jaystarbliss Studios.
+ * Strictly requires `authorized === true`, `privateHubAccess === true`, and
+ * `identityStatus === 'active_private_hub'` before permitting student publishing.
+ */
+export async function authorizeStudentPostWithJaystarbliss(params: {
+  jaystarblissStudentId: string;
+  buildBudsUid: string;
+  action: 'publish_post' | 'submit_showcase' | 'upload_student_media';
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissAuthorizePostResponse>> {
+  const res = await jaystarblissSignedRequest<JaystarblissAuthorizePostResponse>({
+    method: 'POST',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/students/authorize-post`,
+    body: {
+      jaystarblissStudentId: params.jaystarblissStudentId,
+      buildBudsUid: params.buildBudsUid,
+      action: params.action,
+    },
+    maxRetries: 1,
+    fetchImpl: params.fetchImpl,
+  });
+
+  if (res.ok && res.data) {
+    // Enforce strict 4-state entitlement rule even if upstream sends ambiguous booleans
+    const strictlyAuthorized =
+      res.data.authorized === true &&
+      res.data.privateHubAccess === true &&
+      res.data.identityStatus === 'active_private_hub';
+    res.data = {
+      ...res.data,
+      authorized: strictlyAuthorized,
+      privateHubAccess: strictlyAuthorized,
+    };
+  }
+
+  return res;
+}
+
+export interface JaystarblissSchoolsSyncResponse {
+  schools: Array<{
+    id: string;
+    name: string;
+    logoUrl?: string;
+    location?: string;
+    affiliationStatus: 'active' | 'suspended' | 'deaffiliated';
+    updatedAt?: string;
+  }>;
+  syncedAt?: string;
+  hasMore?: boolean;
+  nextCursor?: string;
+}
+
+export async function fetchOfficialSchoolsFromJaystarbliss(params?: {
+  since?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissSchoolsSyncResponse>> {
+  const query = params?.since ? `?since=${encodeURIComponent(params.since)}` : '';
+  return jaystarblissSignedRequest<JaystarblissSchoolsSyncResponse>({
+    method: 'GET',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/schools${query}`,
+    maxRetries: 2,
+    fetchImpl: params?.fetchImpl,
+  });
+}
+
+export function normalizeOfficialSchoolRecord(raw: {
+  id: string;
+  name: string;
+  logoUrl?: string;
+  location?: string;
+  affiliationStatus?: string;
+  updatedAt?: string;
+}): OfficialAffiliatedSchool | null {
+  const id = String(raw.id || '').trim();
+  const name = String(raw.name || '').trim().replace(/\s+/g, ' ');
+  if (!id || !name) return null;
+
+  const statusRaw = String(raw.affiliationStatus || 'active').toLowerCase();
+  const affiliationStatus: OfficialAffiliatedSchool['affiliationStatus'] =
+    statusRaw === 'suspended'
+      ? 'suspended'
+      : statusRaw === 'deaffiliated' || statusRaw === 'de-affiliated' || statusRaw === 'revoked'
+        ? 'deaffiliated'
+        : 'active';
+
+  const nowIso = new Date().toISOString();
+  return {
+    id,
+    name,
+    logoUrl: raw.logoUrl ? String(raw.logoUrl).trim() : '',
+    location: raw.location ? String(raw.location).trim() : '',
+    affiliationStatus,
+    source: 'jaystarbliss_official',
+    syncedAt: nowIso,
+    updatedAt: raw.updatedAt || nowIso,
+  };
+}
+
+export interface JaystarblissShowcaseForwardRequestPayload {
+  sourceApplication: 'build-buds';
+  buildBudsProjectId: string;
+  title: string;
+  summary: string;
+  description: string;
+  category: string;
+  tags: string[];
+  student: {
+    jaystarblissStudentId: string;
+    buildBudsUid: string;
+    approvedDisplayName: string;
+    schoolId?: string;
+    schoolName?: string;
+    publicityPermission: PublicityPermissionStatus;
+  };
+  mediaAssets: ShowcaseForwardMediaRef[];
+  links: {
+    buildBudsUrl: string;
+    websiteUrl?: string;
+    gameUrl?: string;
+    githubUrl?: string;
+  };
+  editorialNote?: string;
+  forwardedBy: {
+    adminUid: string;
+    adminEmail: string;
+  };
+  autoPublish: false; // Strictly NEVER auto-publish on main website
+}
+
+export interface JaystarblissShowcaseForwardResponse {
+  submissionId: string;
+  status: ShowcaseForwardStatus;
+  reviewerResponse?: string;
+  publishedUrl?: string;
+  publishedAt?: string;
+  updatedAt?: string;
+}
+
+export async function submitProjectToJaystarblissShowcase(params: {
+  payload: JaystarblissShowcaseForwardRequestPayload;
+  idempotencyKey: string;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissShowcaseForwardResponse>> {
+  return jaystarblissSignedRequest<JaystarblissShowcaseForwardResponse>({
+    method: 'POST',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/showcase-submissions`,
+    body: {
+      ...params.payload,
+      autoPublish: false,
+    },
+    idempotencyKey: params.idempotencyKey,
+    maxRetries: 2,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export async function fetchShowcaseStatusFromJaystarbliss(params: {
+  externalSubmissionId: string;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissShowcaseForwardResponse>> {
+  const safeId = encodeURIComponent(params.externalSubmissionId.trim());
+  return jaystarblissSignedRequest<JaystarblissShowcaseForwardResponse>({
+    method: 'GET',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/showcase-submissions/${safeId}`,
+    maxRetries: 1,
+    fetchImpl: params.fetchImpl,
+  });
+}

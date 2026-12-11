@@ -6,6 +6,18 @@ import studentRejectHandler from '../../api/student-access/reject.ts';
 import studentNotifyHandler from '../../api/student-access/notify.ts';
 import contributionsAwardHandler from '../../api/contributions/award.ts';
 import linkPreviewHandler from '../../api/link-preview.ts';
+import ssoStartHandler from '../../api/sso/jaystarbliss/start.ts';
+import ssoExchangeHandler from '../../api/sso/jaystarbliss/exchange.ts';
+import entitlementStatusHandler from '../../api/entitlement/status.ts';
+import postsPublishHandler from '../../api/posts/publish.ts';
+import showcaseSubmitHandler from '../../api/showcase/submit.ts';
+import schoolsSyncHandler from '../../api/schools/sync.ts';
+import adminForwardShowcaseHandler from '../../api/admin/forward-showcase.ts';
+import adminSyncForwardStatusHandler from '../../api/admin/sync-forward-status.ts';
+import adminEcosystemStatusHandler from '../../api/admin/ecosystem-status.ts';
+import communityStatisticsHandler from '../../api/v1/integrations/jaystarbliss/community-statistics.ts';
+import webhooksHandler from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
+import healthHandler from '../../api/v1/integrations/jaystarbliss/health.ts';
 
 interface NetlifyEvent {
   httpMethod: string;
@@ -22,17 +34,22 @@ interface NetlifyResponse {
   body: string;
 }
 
+type ApiResponseLike = {
+  status: (code: number) => ApiResponseLike;
+  json: (payload: unknown) => void;
+  setHeader: (name: string, value: string) => void;
+  end: (data?: string) => void;
+};
+
 type ApiHandler = (
   req: {
     method?: string;
+    url?: string;
     headers: Record<string, string | string[] | undefined>;
     body?: unknown;
     query?: Record<string, string | undefined>;
   },
-  res: {
-    status: (code: number) => { json: (payload: unknown) => void };
-    json: (payload: unknown) => void;
-  }
+  res: ApiResponseLike
 ) => Promise<unknown> | unknown;
 
 const ROUTES: Record<string, ApiHandler> = {
@@ -44,7 +61,21 @@ const ROUTES: Record<string, ApiHandler> = {
   'student-access/notify': studentNotifyHandler as ApiHandler,
   'contributions/award': contributionsAwardHandler as ApiHandler,
   'link-preview': linkPreviewHandler as ApiHandler,
+  'sso/jaystarbliss/start': ssoStartHandler as ApiHandler,
+  'sso/jaystarbliss/exchange': ssoExchangeHandler as ApiHandler,
+  'entitlement/status': entitlementStatusHandler as ApiHandler,
+  'posts/publish': postsPublishHandler as ApiHandler,
+  'showcase/submit': showcaseSubmitHandler as ApiHandler,
+  'schools/sync': schoolsSyncHandler as ApiHandler,
+  'admin/forward-showcase': adminForwardShowcaseHandler as ApiHandler,
+  'admin/sync-forward-status': adminSyncForwardStatusHandler as ApiHandler,
+  'admin/ecosystem-status': adminEcosystemStatusHandler as ApiHandler,
+  'v1/integrations/jaystarbliss/community-statistics': communityStatisticsHandler as ApiHandler,
+  'v1/integrations/jaystarbliss/webhooks': webhooksHandler as ApiHandler,
+  'v1/integrations/jaystarbliss/health': healthHandler as ApiHandler,
 };
+
+const RAW_BODY_ROUTES = new Set<string>(['v1/integrations/jaystarbliss/webhooks']);
 
 function resolveApiRouteKey(eventPath: string): string {
   const normalized = (eventPath || '')
@@ -64,39 +95,60 @@ export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => 
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
       },
       body: JSON.stringify({ error: `API route not found: /api/${routeKey}` }),
     };
   }
 
-  let parsedBody: unknown = {};
+  let parsedBody: unknown = RAW_BODY_ROUTES.has(routeKey) ? '' : {};
   if (event.body) {
     const rawBody = event.isBase64Encoded
       ? Buffer.from(event.body, 'base64').toString('utf8')
       : event.body;
-    try {
-      parsedBody = JSON.parse(rawBody);
-    } catch {
+    if (RAW_BODY_ROUTES.has(routeKey)) {
       parsedBody = rawBody;
+    } else {
+      try {
+        parsedBody = JSON.parse(rawBody);
+      } catch {
+        parsedBody = rawBody;
+      }
     }
   }
 
-  // Normalize headers to lowercase for consistent handler lookups (e.g. `authorization`)
+  // Normalize headers to lowercase for consistent handler lookups (e.g. `authorization`, `x-jbs-*`)
   const normalizedHeaders: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(event.headers || {})) {
     normalizedHeaders[key.toLowerCase()] = value;
   }
 
   let statusCode = 200;
-  let responseBody: unknown = { ok: true };
+  let responseBodyStr = '';
+  let hasEnded = false;
+  const responseHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  };
 
-  const resAdapter = {
+  const resAdapter: ApiResponseLike = {
     status(code: number) {
       statusCode = code;
       return resAdapter;
     },
+    setHeader(name: string, value: string) {
+      responseHeaders[name] = value;
+    },
     json(payload: unknown) {
-      responseBody = payload;
+      responseBodyStr = JSON.stringify(payload);
+      hasEnded = true;
+    },
+    end(data?: string) {
+      if (data !== undefined) {
+        responseBodyStr = data;
+      }
+      hasEnded = true;
     },
   };
 
@@ -104,6 +156,7 @@ export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => 
     await routeHandler(
       {
         method: event.httpMethod,
+        url: event.path,
         headers: normalizedHeaders,
         body: parsedBody,
         query: event.queryStringParameters || {},
@@ -112,17 +165,18 @@ export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => 
     );
   } catch (err) {
     statusCode = 500;
-    responseBody = {
+    responseBodyStr = JSON.stringify({
       error: err instanceof Error ? err.message : 'Internal server error',
-    };
+    });
+  }
+
+  if (!hasEnded && !responseBodyStr) {
+    responseBodyStr = JSON.stringify({ ok: true });
   }
 
   return {
     statusCode,
-    headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'no-store',
-    },
-    body: JSON.stringify(responseBody),
+    headers: responseHeaders,
+    body: responseBodyStr,
   };
 };

@@ -13,6 +13,7 @@ import {
   User,
 } from '../firebase.ts';
 import { useTheme } from '../utils/themeContext.tsx';
+import { startJaystarblissSso } from '../utils/ecosystemClient.ts';
 
 interface PublicAuthModalProps {
   isOpen: boolean;
@@ -47,6 +48,23 @@ export const PublicAuthModal: React.FC<PublicAuthModalProps> = ({
   }, [isOpen, initialMode]);
 
   if (!isOpen) return null;
+
+  const handleJaystarblissSso = async () => {
+    setError(null);
+    setIsLoading(true);
+    try {
+      const returnTo = window.location.pathname || '/community';
+      const { authorizeUrl } = await startJaystarblissSso(returnTo);
+      window.location.assign(authorizeUrl);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Jaystarbliss Studios SSO is unavailable right now.'
+      );
+      setIsLoading(false);
+    }
+  };
 
   const handleGoogleContinue = async () => {
     setError(null);
@@ -338,6 +356,20 @@ export const PublicAuthModal: React.FC<PublicAuthModalProps> = ({
                     ? 'Continue with Google & Explore Community'
                     : 'Sign In with Google'}
               </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={handleJaystarblissSso}
+              className={`w-full mt-2.5 py-3 px-4 rounded-2xl font-black text-xs sm:text-sm border-2 flex items-center justify-center gap-2.5 cursor-pointer transition-all disabled:opacity-60 ${
+                isDark
+                  ? 'bg-[#B11469] hover:bg-[#9c115b] text-white border-white/25'
+                  : 'bg-[#B11469] hover:bg-[#9c115b] text-white border-black brand-shadow-sm'
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>Sign In with Jaystarbliss Studios Account (SSO)</span>
             </button>
           </div>
 

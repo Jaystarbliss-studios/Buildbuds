@@ -13,18 +13,35 @@ import studentRejectHandler from './api/student-access/reject.ts';
 import studentNotifyHandler from './api/student-access/notify.ts';
 import contributionsAwardHandler from './api/contributions/award.ts';
 import linkPreviewHandler from './api/link-preview.ts';
+import ssoStartHandler from './api/sso/jaystarbliss/start.ts';
+import ssoExchangeHandler from './api/sso/jaystarbliss/exchange.ts';
+import entitlementStatusHandler from './api/entitlement/status.ts';
+import postsPublishHandler from './api/posts/publish.ts';
+import showcaseSubmitHandler from './api/showcase/submit.ts';
+import schoolsSyncHandler from './api/schools/sync.ts';
+import adminForwardShowcaseHandler from './api/admin/forward-showcase.ts';
+import adminSyncForwardStatusHandler from './api/admin/sync-forward-status.ts';
+import adminEcosystemStatusHandler from './api/admin/ecosystem-status.ts';
+import communityStatisticsHandler from './api/v1/integrations/jaystarbliss/community-statistics.ts';
+import webhooksHandler from './api/v1/integrations/jaystarbliss/webhooks.ts';
+import healthHandler from './api/v1/integrations/jaystarbliss/health.ts';
+
+type LocalApiRes = {
+  status: (code: number) => LocalApiRes;
+  json: (payload: unknown) => void;
+  setHeader: (name: string, value: string) => void;
+  end: (data?: string) => void;
+};
 
 type LocalApiHandler = (
   req: {
     method?: string;
+    url?: string;
     headers: Record<string, string | string[] | undefined>;
     body?: unknown;
     query?: Record<string, string | undefined>;
   },
-  res: {
-    status: (code: number) => { json: (payload: unknown) => void };
-    json: (payload: unknown) => void;
-  }
+  res: LocalApiRes
 ) => Promise<unknown> | unknown;
 
 function localApiPlugin(): Plugin {
@@ -37,7 +54,22 @@ function localApiPlugin(): Plugin {
     '/api/student-access/notify': studentNotifyHandler as LocalApiHandler,
     '/api/contributions/award': contributionsAwardHandler as LocalApiHandler,
     '/api/link-preview': linkPreviewHandler as LocalApiHandler,
+    '/api/sso/jaystarbliss/start': ssoStartHandler as LocalApiHandler,
+    '/api/sso/jaystarbliss/exchange': ssoExchangeHandler as LocalApiHandler,
+    '/api/entitlement/status': entitlementStatusHandler as LocalApiHandler,
+    '/api/posts/publish': postsPublishHandler as LocalApiHandler,
+    '/api/showcase/submit': showcaseSubmitHandler as LocalApiHandler,
+    '/api/schools/sync': schoolsSyncHandler as LocalApiHandler,
+    '/api/admin/forward-showcase': adminForwardShowcaseHandler as LocalApiHandler,
+    '/api/admin/sync-forward-status': adminSyncForwardStatusHandler as LocalApiHandler,
+    '/api/admin/ecosystem-status': adminEcosystemStatusHandler as LocalApiHandler,
+    '/api/v1/integrations/jaystarbliss/community-statistics':
+      communityStatisticsHandler as LocalApiHandler,
+    '/api/v1/integrations/jaystarbliss/webhooks': webhooksHandler as LocalApiHandler,
+    '/api/v1/integrations/jaystarbliss/health': healthHandler as LocalApiHandler,
   };
+
+  const rawBodyRoutes = new Set<string>(['/api/v1/integrations/jaystarbliss/webhooks']);
 
   return {
     name: 'buildbuds-local-api',
@@ -62,8 +94,8 @@ function localApiPlugin(): Plugin {
         req.on('data', (chunk: Buffer) => chunks.push(chunk));
         req.on('end', async () => {
           const rawBody = Buffer.concat(chunks).toString('utf8');
-          let parsedBody: unknown = {};
-          if (rawBody) {
+          let parsedBody: unknown = rawBodyRoutes.has(cleanUrl) ? rawBody : {};
+          if (rawBody && !rawBodyRoutes.has(cleanUrl)) {
             try {
               parsedBody = JSON.parse(rawBody);
             } catch {
@@ -72,15 +104,26 @@ function localApiPlugin(): Plugin {
           }
 
           let statusCode = 200;
-          const apiRes = {
+          const apiRes: LocalApiRes = {
             status(code: number) {
               statusCode = code;
               return apiRes;
             },
+            setHeader(name: string, value: string) {
+              if (!res.headersSent) {
+                res.setHeader(name, value);
+              }
+            },
             json(payload: unknown) {
+              if (res.writableEnded) return;
               res.statusCode = statusCode;
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify(payload));
+            },
+            end(data?: string) {
+              if (res.writableEnded) return;
+              res.statusCode = statusCode;
+              res.end(data || '');
             },
           };
 
@@ -88,6 +131,7 @@ function localApiPlugin(): Plugin {
             await routeHandler(
               {
                 method: req.method,
+                url: rawUrl,
                 headers: req.headers as Record<string, string | string[] | undefined>,
                 body: parsedBody,
                 query: queryParams,
@@ -95,13 +139,15 @@ function localApiPlugin(): Plugin {
               apiRes
             );
           } catch (err) {
-            res.statusCode = 500;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(
-              JSON.stringify({
-                error: err instanceof Error ? err.message : 'Internal API error',
-              })
-            );
+            if (!res.writableEnded) {
+              res.statusCode = 500;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(
+                JSON.stringify({
+                  error: err instanceof Error ? err.message : 'Internal API error',
+                })
+              );
+            }
           }
         });
       });

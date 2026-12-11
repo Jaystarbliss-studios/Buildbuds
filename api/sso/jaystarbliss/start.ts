@@ -1,0 +1,124 @@
+import crypto from 'node:crypto';
+import type { ApiRequest, ApiResponse } from '../../cloudinary/signature.ts';
+import {
+  applyStrictCorsHeaders,
+  checkRateLimit,
+  createSignedSsoStateToken,
+  DEFAULT_PRODUCTION_ORIGIN,
+  validateStrictSsoRedirectUri,
+} from '../../_lib/ecosystemSecurity.ts';
+import {
+  getJaystarblissConfigState,
+  recordIntegrationDiagnostic,
+} from '../../_lib/jaystarblissClient.ts';
+import { adminSetDoc, isFirestoreAdminConfigured } from '../../_lib/firestoreAdmin.ts';
+
+function parseBody(body: unknown): Record<string, unknown> {
+  if (!body) return {};
+  if (typeof body === 'string') {
+    try {
+      return JSON.parse(body) as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+  return typeof body === 'object' ? (body as Record<string, unknown>) : {};
+}
+
+export default async function handler(req: ApiRequest, res: ApiResponse) {
+  if (!applyStrictCorsHeaders(req, res, 'POST, OPTIONS')) {
+    return res.status(403).json({ error: 'Origin not permitted.' });
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed. Use POST.' });
+  }
+
+  const rl = checkRateLimit('sso_start_global', 60, 60_000);
+  if (!rl.allowed) {
+    return res.status(429).json({ error: 'Too many sign-in attempts. Please wait a moment.' });
+  }
+
+  const cfg = getJaystarblissConfigState();
+  if (!cfg.ssoConfigured) {
+    await recordIntegrationDiagnostic({
+      category: 'sso',
+      action: 'sso_start',
+      status: 'not_configured',
+      httpStatus: 503,
+      message: 'Jaystarbliss SSO requested before JBS_SSO_AUTHORIZE_URL / HMAC secret configured.',
+    });
+    return res.status(503).json({
+      error:
+        'Jaystarbliss Studios SSO is awaiting external configuration (JBS_INTEGRATION_API_BASE_URL and JBS_INTEGRATION_HMAC_SECRET).',
+      configured: false,
+    });
+  }
+
+  const body = parseBody(req.body);
+  const rawReturnTo = typeof body.returnTo === 'string' ? body.returnTo.trim() : '/community';
+  const safeReturnTo =
+    rawReturnTo.startsWith('/') && !rawReturnTo.startsWith('//') ? rawReturnTo : '/community';
+
+  const baseOrigin = (
+    (typeof body.origin === 'string' && body.origin.trim()) ||
+    process.env.BUILDBUDS_APP_URL ||
+    process.env.APP_URL ||
+    DEFAULT_PRODUCTION_ORIGIN
+  ).replace(/\/+$/, '');
+
+  const candidateRedirectUri = `${baseOrigin}/auth/jaystarbliss/callback`;
+  const redirectCheck = validateStrictSsoRedirectUri(candidateRedirectUri);
+  if (!redirectCheck.valid || !redirectCheck.normalized) {
+    return res.status(400).json({ error: redirectCheck.error || 'Invalid SSO redirect URI.' });
+  }
+
+  const nonce = crypto.randomBytes(20).toString('hex');
+  const stateToken = createSignedSsoStateToken({
+    nonce,
+    returnTo: safeReturnTo,
+    redirectUri: redirectCheck.normalized,
+    ttlSeconds: 300,
+  });
+
+  // Defense-in-depth: also persist short-lived single-use challenge in Firestore if Admin is configured
+  if (isFirestoreAdminConfigured()) {
+    const nowIso = new Date().toISOString();
+    const expiresAtIso = new Date(Date.now() + 300_000).toISOString();
+    try {
+      await adminSetDoc(`ssoChallenges/${nonce}`, {
+        nonce,
+        redirectUri: redirectCheck.normalized,
+        returnTo: safeReturnTo,
+        used: false,
+        createdAt: nowIso,
+        expiresAt: expiresAtIso,
+      });
+    } catch {
+      // Signed state + replay cache still protects the handoff
+    }
+  }
+
+  const authorizeUrl = new URL(cfg.ssoAuthorizeUrl);
+  authorizeUrl.searchParams.set('client_id', 'build-buds');
+  authorizeUrl.searchParams.set('response_type', 'code');
+  authorizeUrl.searchParams.set('redirect_uri', redirectCheck.normalized);
+  authorizeUrl.searchParams.set('state', stateToken);
+  authorizeUrl.searchParams.set('nonce', nonce);
+
+  await recordIntegrationDiagnostic({
+    category: 'sso',
+    action: 'sso_start',
+    status: 'success',
+    httpStatus: 200,
+    message: `Initiated Jaystarbliss SSO challenge targeting ${redirectCheck.normalized}.`,
+  });
+
+  return res.status(200).json({
+    authorizeUrl: authorizeUrl.toString(),
+    redirectUri: redirectCheck.normalized,
+    expiresInSeconds: 300,
+  });
+}

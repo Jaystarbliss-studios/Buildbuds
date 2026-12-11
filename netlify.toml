@@ -1,3 +1,9 @@
+# ============================================================================
+# BUILD BUDS — NETLIFY DEPLOYMENT CONFIGURATION (Phase 14)
+# Independent Build Buds site under Jaystarbliss Studios Netlify account
+# Production Domain: https://buildbuds.jaystarblissstudios.com
+# ============================================================================
+
 [build]
   command = "npm run build"
   publish = "dist"
@@ -6,20 +12,35 @@
 [functions]
   node_bundler = "esbuild"
 
+# Route all versioned integration, SSO, posting, Cloudinary, and admin endpoints
+# through the Netlify serverless API router without exposing secrets to the browser.
 [[redirects]]
   from = "/api/*"
   to = "/.netlify/functions/api/:splat"
   status = 200
   force = true
 
+# SPA client-side routes (/community, /hub, /auth/jaystarbliss/callback, /admin/student-access, etc.)
 [[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200
 
+# Strict HTTP security headers for the Build Buds production domain
 [[headers]]
   for = "/*"
   [headers.values]
+    Strict-Transport-Security = "max-age=31536000; includeSubDomains; preload"
     Cross-Origin-Opener-Policy = "same-origin-allow-popups"
     X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "SAMEORIGIN"
     Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+
+# Prevent caching of authenticated API responses and SSO exchange endpoints
+[[headers]]
+  for = "/api/*"
+  [headers.values]
+    Cache-Control = "no-store, no-cache, must-revalidate, private"
+    Pragma = "no-cache"
+

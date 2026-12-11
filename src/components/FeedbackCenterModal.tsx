@@ -109,7 +109,7 @@ export const FeedbackCenterModal: React.FC<FeedbackCenterModalProps> = ({
     }
     setIsUploadingImage(true);
     try {
-      const uploaded = await uploadImageToCloudinarySigned(file);
+      const uploaded = await uploadImageToCloudinarySigned(file, undefined, 'profile_media');
       setAttachmentUrl(uploaded.secureUrl);
       setAttachmentPublicId(uploaded.publicId);
     } catch (err) {

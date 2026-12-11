@@ -424,6 +424,85 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["submissionId", "internalNotes", "updatedBy", "updatedAt"]
+    },
+    "JaystarblissIdentityLink": {
+      "title": "JaystarblissIdentityLink",
+      "description": "Server-managed local mapping linking a Build Buds UID to an authoritative Jaystarbliss student ID and Private Hub entitlement state",
+      "type": "object",
+      "properties": {
+        "buildBudsUid": { "type": "string" },
+        "jaystarblissStudentId": { "type": "string" },
+        "verifiedAt": { "type": "string", "format": "date-time" },
+        "identityStatus": { "type": "string", "enum": ["registered_student", "identity_verified", "active_private_hub", "suspended_or_revoked"] },
+        "privateHubAccess": { "type": "boolean" },
+        "entitlementCheckedAt": { "type": "string", "format": "date-time" },
+        "entitlementLastUpdatedAt": { "type": "string", "format": "date-time" },
+        "schoolId": { "type": "string" },
+        "schoolName": { "type": "string" },
+        "publicityPermission": { "type": "string", "enum": ["approved", "parent_consent_required", "private_only", "unknown"] },
+        "linkedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["buildBudsUid", "jaystarblissStudentId", "identityStatus", "privateHubAccess", "entitlementCheckedAt", "linkedAt", "updatedAt"]
+    },
+    "OfficialAffiliatedSchool": {
+      "title": "OfficialAffiliatedSchool",
+      "description": "Official Jaystarbliss-affiliated school record synchronized from Jaystarbliss Studios API",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "logoUrl": { "type": "string" },
+        "location": { "type": "string" },
+        "affiliationStatus": { "type": "string", "enum": ["active", "suspended", "deaffiliated"] },
+        "source": { "type": "string", "enum": ["jaystarbliss_official"] },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "affiliationStatus", "source", "syncedAt", "updatedAt"]
+    },
+    "JaystarblissShowcaseForward": {
+      "title": "JaystarblissShowcaseForward",
+      "description": "Server-tracked showcase forwarding submission to Jaystarbliss Studios editorial review queue",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "projectId": { "type": "string" },
+        "projectTitle": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "jaystarblissStudentId": { "type": "string" },
+        "approvedDisplayName": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "schoolName": { "type": "string" },
+        "externalSubmissionId": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending_review", "under_review", "changes_requested", "approved", "published", "rejected"] },
+        "reviewerResponse": { "type": "string" },
+        "publishedUrl": { "type": "string" },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "forwardedByUid": { "type": "string" },
+        "forwardedByEmail": { "type": "string" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "lastStatusSyncAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "idempotencyKey", "projectId", "projectTitle", "authorUid", "status", "forwardedByUid", "submittedAt", "updatedAt"]
+    },
+    "IntegrationDiagnosticEvent": {
+      "title": "IntegrationDiagnosticEvent",
+      "description": "Server-written structured diagnostic log for ecosystem API, SSO, webhook, and Cloudinary operations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "category": { "type": "string" },
+        "action": { "type": "string" },
+        "status": { "type": "string" },
+        "httpStatus": { "type": "integer" },
+        "retryCount": { "type": "integer" },
+        "message": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "category", "action", "status", "message", "createdAt"]
     }
   },
   "firestore": {
@@ -516,6 +595,31 @@
     "/feedbackAdminNotes/{submissionId}": {
       "schema": { "$ref": "#/entities/FeedbackAdminNote" },
       "description": "Internal moderator and admin notes on feedback submissions"
+    },
+    "/jaystarblissIdentityLinks/{userId}": {
+      "schema": { "$ref": "#/entities/JaystarblissIdentityLink" },
+      "description": "Server-managed Jaystarbliss student identity and Private Hub entitlement mapping"
+    },
+    "/jaystarblissStudentIndex/{studentId}": {
+      "description": "Server-only reverse index from stable jaystarblissStudentId to Build Buds UID"
+    },
+    "/officialSchools/{schoolId}": {
+      "schema": { "$ref": "#/entities/OfficialAffiliatedSchool" },
+      "description": "Official Jaystarbliss-affiliated schools synchronized from Jaystarbliss Studios"
+    },
+    "/jaystarblissShowcaseForwards/{forwardId}": {
+      "schema": { "$ref": "#/entities/JaystarblissShowcaseForward" },
+      "description": "Forwarded Build Buds projects awaiting or tracking Jaystarbliss editorial review"
+    },
+    "/integrationStatus/{docId}": {
+      "description": "Server-written synchronization timestamps and status indicators"
+    },
+    "/integrationDiagnostics/{eventId}": {
+      "schema": { "$ref": "#/entities/IntegrationDiagnosticEvent" },
+      "description": "Server-written ecosystem integration diagnostics log"
+    },
+    "/ssoChallenges/{nonceId}": {
+      "description": "Server-only short-lived single-use SSO challenges for replay protection"
     }
   }
 }
