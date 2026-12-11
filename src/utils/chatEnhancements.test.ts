@@ -27,6 +27,9 @@ import {
   resolveReportTargetUserId,
   groupOpenReportCountByUserId,
   buildModerationReportJumpUrl,
+  resolveActiveStreamId,
+  evaluateOnlinePresenceEntries,
+  PRESENCE_ONLINE_TTL_MS,
   INITIAL_VISIBLE_MESSAGES_COUNT,
   SCROLL_UP_LOAD_BATCH_SIZE,
   GROUPING_TIME_WINDOW_MS,
@@ -41,6 +44,7 @@ import {
 } from './avatars';
 import {
   DEFAULT_COVERS,
+  isDefaultStockCover,
   cleanExtractedUrl,
   extractFirstUrl,
   generateLinkPreview,
@@ -53,6 +57,11 @@ import {
   validateVercelGameUrl,
   type DeduplicatableSharedLinkMessage,
 } from './moderation';
+import {
+  isPrivateOrReservedIp,
+  validatePublicFetchUrlSyntax,
+  extractPreviewMetadataFromHtml,
+} from '../../api/link-preview.ts';
 
 test('Discord-style consecutive message grouping combines same-user messages within 5 minutes', () => {
   const baseTime = 1_700_000_000_000;
@@ -973,4 +982,209 @@ test('Moderation report helpers resolve flagged member messages, sort newest-fir
     '/community/posts/post-123?reportId=rep-pub'
   );
 });
+
+test('resolveActiveStreamId derives stable sub-group stream IDs without collapsing to main channel', () => {
+  assert.equal(resolveActiveStreamId('general-chat', null), 'general-chat');
+  assert.equal(resolveActiveStreamId('general-chat', '   '), 'general-chat');
+  assert.equal(
+    resolveActiveStreamId('games', 'grp_team_alpha'),
+    'games__group__grp_team_alpha'
+  );
+  assert.equal(
+    resolveActiveStreamId('  websites ', ' sub-123 '),
+    'websites__group__sub-123'
+  );
+  // Clamps very long sub-group IDs cleanly to 128 characters
+  const longId = 'a'.repeat(150);
+  const resolvedLong = resolveActiveStreamId('general-chat', longId);
+  assert.equal(resolvedLong.length, 128);
+  assert.ok(resolvedLong.startsWith('general-chat__group__'));
+});
+
+test('evaluateOnlinePresenceEntries strictly excludes stale historical docs, offline users, and invalid timestamps', () => {
+  const now = 1_765_000_000_000;
+  const entries = [
+    // Stale historical presence doc from 10 minutes ago (e.g., loaded during cache -> server hydration)
+    {
+      uid: 'stale-user',
+      displayName: 'Stale Builder',
+      avatarColor: '#FFF025',
+      activeChannelId: 'general-chat',
+      serverLastSeenMillis: now - 10 * 60_000,
+      rawIsTyping: false,
+      lastTypingObservedMillis: 0,
+      isOnline: true,
+    },
+    // User just past 65s TTL
+    {
+      uid: 'just-expired',
+      displayName: 'Expired Builder',
+      avatarColor: '#38BDF8',
+      activeChannelId: 'general-chat',
+      serverLastSeenMillis: now - (PRESENCE_ONLINE_TTL_MS + 5_000),
+      rawIsTyping: false,
+      lastTypingObservedMillis: 0,
+      isOnline: true,
+    },
+    // User explicitly marked offline even with a fresh timestamp
+    {
+      uid: 'explicit-offline',
+      displayName: 'Signed Out Builder',
+      avatarColor: '#B11469',
+      activeChannelId: 'general-chat',
+      serverLastSeenMillis: now - 2_000,
+      rawIsTyping: true,
+      lastTypingObservedMillis: now - 1_000,
+      isOnline: false,
+    },
+    // Missing server timestamp (0)
+    {
+      uid: 'no-ts',
+      displayName: 'No Timestamp',
+      avatarColor: '#10B981',
+      activeChannelId: 'general-chat',
+      serverLastSeenMillis: 0,
+      rawIsTyping: false,
+      lastTypingObservedMillis: 0,
+      isOnline: true,
+    },
+    // Corrupt far-future timestamp (> 2 minutes ahead)
+    {
+      uid: 'future-corrupt',
+      displayName: 'Corrupt Clock',
+      avatarColor: '#A855F7',
+      activeChannelId: 'general-chat',
+      serverLastSeenMillis: now + 300_000,
+      rawIsTyping: false,
+      lastTypingObservedMillis: 0,
+      isOnline: true,
+    },
+    // Genuinely active user within 65s TTL whose typing observation expired (>7s ago)
+    {
+      uid: 'active-user',
+      displayName: 'Active Builder',
+      avatarColor: '#FFF025',
+      activeChannelId: 'games',
+      serverLastSeenMillis: now - 12_000,
+      rawIsTyping: true,
+      lastTypingObservedMillis: now - 12_000,
+      isOnline: true,
+    },
+  ];
+
+  const live = evaluateOnlinePresenceEntries({
+    entries,
+    localNow: now,
+    serverClockOffsetMs: 0,
+  });
+
+  assert.equal(live.length, 1);
+  assert.equal(live[0].uid, 'active-user');
+  assert.equal(live[0].isTyping, false);
+
+  // With server clock 40s behind client (serverClockOffsetMs = -40_000), a server timestamp 4s before server-now is online and typing
+  const skewedNow = now;
+  const serverNow = skewedNow - 40_000;
+  const skewedLive = evaluateOnlinePresenceEntries({
+    entries: [
+      {
+        uid: 'skewed-online',
+        displayName: 'Skewed Builder',
+        avatarColor: '#FFF025',
+        activeChannelId: 'general-chat',
+        serverLastSeenMillis: serverNow - 4_000,
+        rawIsTyping: true,
+        lastTypingObservedMillis: skewedNow - 2_000,
+        isOnline: true,
+      },
+    ],
+    localNow: skewedNow,
+    serverClockOffsetMs: -40_000,
+  });
+  assert.equal(skewedLive.length, 1);
+  assert.equal(skewedLive[0].isTyping, true);
+});
+
+test('resolveMessageLinkPreview preserves real external og:image URLs and flags stock covers accurately', () => {
+  const realOgUrl = 'https://res.cloudinary.com/demo/image/upload/v1/my-game-og.jpg';
+  const withRealOg = resolveMessageLinkPreview(
+    {
+      text: 'Play my game https://my-awesome-game.netlify.app',
+      linkUrl: 'https://my-awesome-game.netlify.app',
+      coverImageUrl: realOgUrl,
+    },
+    'game'
+  );
+  assert.ok(withRealOg);
+  assert.equal(withRealOg.coverImageUrl, realOgUrl);
+  assert.equal(withRealOg.hasRealPreviewImage, true);
+  assert.equal(isDefaultStockCover(realOgUrl), false);
+
+  const withoutCover = resolveMessageLinkPreview(
+    {
+      text: 'Check https://plain-site.netlify.app',
+      linkUrl: 'https://plain-site.netlify.app',
+    },
+    'website'
+  );
+  assert.ok(withoutCover);
+  assert.equal(withoutCover.hasRealPreviewImage, false);
+  assert.equal(isDefaultStockCover(DEFAULT_COVERS.website), true);
+});
+
+test('Link preview endpoint helpers block private/internal targets and extract real OG/Twitter/YouTube preview images', () => {
+  // Blocked private & unsafe URLs
+  assert.equal(validatePublicFetchUrlSyntax('http://localhost:3000/secret').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('http://127.0.0.1/admin').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('http://169.254.169.254/latest/meta-data/').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('http://10.0.0.1/internal').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('http://metadata.google.internal/').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('javascript:alert(1)').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('https://user:pass@example.com').valid, false);
+
+  // Blocked IP ranges
+  assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('10.24.0.8'), true);
+  assert.equal(isPrivateOrReservedIp('169.254.169.254'), true);
+  assert.equal(isPrivateOrReservedIp('192.168.1.5'), true);
+  assert.equal(isPrivateOrReservedIp('::1'), true);
+  assert.equal(isPrivateOrReservedIp('::ffff:127.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('1.1.1.1'), false);
+
+  // Valid public URL syntax
+  assert.equal(validatePublicFetchUrlSyntax('https://my-build.netlify.app/play').valid, true);
+
+  // Extracts relative og:image and decodes HTML entities
+  const ogResult = extractPreviewMetadataFromHtml(
+    `<html><head>
+      <title>Fallback Title</title>
+      <meta property="og:title" content="Space Runner &amp; Friends" />
+      <meta property="og:description" content="Built with Canvas &amp; TypeScript." />
+      <meta property="og:image" content="/images/preview-card.png" />
+    </head></html>`,
+    'https://space-runner.netlify.app/game'
+  );
+  assert.equal(ogResult.title, 'Space Runner & Friends');
+  assert.equal(ogResult.description, 'Built with Canvas & TypeScript.');
+  assert.equal(ogResult.image, 'https://space-runner.netlify.app/images/preview-card.png');
+
+  // Falls back cleanly to twitter:image
+  const twitterResult = extractPreviewMetadataFromHtml(
+    `<html><head>
+      <meta name="twitter:image" content="https://cdn.example.com/card.webp" />
+      <title>Demo Site</title>
+    </head></html>`,
+    'https://demo.example.com'
+  );
+  assert.equal(twitterResult.image, 'https://cdn.example.com/card.webp');
+  assert.equal(twitterResult.title, 'Demo Site');
+
+  // YouTube thumbnail fallback when page HTML has no og:image
+  const ytResult = extractPreviewMetadataFromHtml(
+    '<html><head><title>Build Buds Devlog</title></head></html>',
+    'https://youtu.be/dQw4w9WgXcQ'
+  );
+  assert.equal(ytResult.image, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+});
+
 

@@ -141,6 +141,96 @@ export function computeAccurateOnlineMembers(
   return Array.from(byNormalizedName.values());
 }
 
+export const PRESENCE_HEARTBEAT_INTERVAL_MS = 25_000;
+export const PRESENCE_ONLINE_TTL_MS = 65_000;
+export const PRESENCE_MAX_CLOCK_SKEW_MS = 120_000;
+
+export interface PresenceEntryMeta {
+  uid: string;
+  displayName: string;
+  avatarColor: string;
+  avatarUrl?: string;
+  activeChannelId: string;
+  rawIsTyping: boolean;
+  isOnline?: boolean;
+  serverLastSeenMillis: number;
+  lastTypingObservedMillis: number;
+}
+
+/**
+ * Resolves the canonical Firestore message stream ID for either a base channel
+ * or a channel sub-group. Always derives directly from `activeSubGroupId` so
+ * messages in a newly created or deep-linked sub-group are NEVER misrouted to
+ * the parent main channel while sub-group metadata is still loading.
+ */
+export function resolveActiveStreamId(
+  activeChannelId: string | null | undefined,
+  activeSubGroupId: string | null | undefined
+): string {
+  const baseChannel = (activeChannelId || 'general-chat').trim() || 'general-chat';
+  const cleanSubGroup = (activeSubGroupId || '').trim();
+  if (cleanSubGroup) {
+    return `${baseChannel}__group__${cleanSubGroup}`.slice(0, 128);
+  }
+  return baseChannel.slice(0, 128);
+}
+
+/**
+ * Evaluates `/presence` records strictly against live server timestamps so
+ * cache-to-server hydration snapshots NEVER falsely mark offline historical
+ * users as online.
+ */
+export function evaluateOnlinePresenceEntries(params: {
+  entries: Iterable<PresenceEntryMeta>;
+  localNow: number;
+  serverClockOffsetMs?: number;
+  ttlMs?: number;
+  typingTtlMs?: number;
+}): RawPresenceRecord[] {
+  const ttlMs = params.ttlMs ?? PRESENCE_ONLINE_TTL_MS;
+  const typingTtlMs = params.typingTtlMs ?? 7_000;
+  const rawOffset = Number(params.serverClockOffsetMs || 0);
+  const clampedOffset = Number.isFinite(rawOffset)
+    ? Math.max(-PRESENCE_MAX_CLOCK_SKEW_MS, Math.min(PRESENCE_MAX_CLOCK_SKEW_MS, rawOffset))
+    : 0;
+  const adjustedServerNow = params.localNow + clampedOffset;
+
+  const online: RawPresenceRecord[] = [];
+  for (const entry of params.entries) {
+    if (!entry.uid) continue;
+    // Explicit offline flag immediately excludes the user
+    if (entry.isOnline === false) continue;
+    // Without a confirmed server timestamp, never treat a stale/unknown record as online
+    if (!Number.isFinite(entry.serverLastSeenMillis) || entry.serverLastSeenMillis <= 0) {
+      continue;
+    }
+
+    const ageMs = adjustedServerNow - entry.serverLastSeenMillis;
+    // Allow tiny clock jitter (-30s) for slightly ahead clocks, reject stale (> ttlMs) or corrupted future timestamps
+    if (ageMs < -30_000 || ageMs > ttlMs) {
+      continue;
+    }
+
+    const isTypingActive =
+      entry.rawIsTyping &&
+      ageMs <= 15_000 &&
+      entry.lastTypingObservedMillis > 0 &&
+      params.localNow - entry.lastTypingObservedMillis < typingTtlMs;
+
+    online.push({
+      uid: entry.uid,
+      displayName: entry.displayName || 'Builder',
+      avatarColor: entry.avatarColor || '#FFF025',
+      avatarUrl: entry.avatarUrl,
+      activeChannelId: entry.activeChannelId || 'general-chat',
+      isTyping: isTypingActive,
+      lastSeenMillis: entry.serverLastSeenMillis,
+    });
+  }
+
+  return online;
+}
+
 /**
  * Computes the accurate next `threadCount` when a reply is added (+1) or deleted (-1),
  * preventing stale component state from freezing the counter at 1 when a user posts multiple replies.

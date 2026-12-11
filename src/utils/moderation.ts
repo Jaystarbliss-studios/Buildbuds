@@ -74,6 +74,14 @@ const BROKEN_LEGACY_COVER_PATHS: Record<string, CreationCategory> = {
   '/assets/aistudio/extracted/card-pixel.png': 'other',
 };
 
+export function isDefaultStockCover(rawCoverUrl: string | undefined | null): boolean {
+  const trimmed = (rawCoverUrl || '').trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower in BROKEN_LEGACY_COVER_PATHS) return true;
+  return Object.values(DEFAULT_COVERS).some((stock) => stock.toLowerCase() === lower);
+}
+
 /**
  * Ensures any legacy or missing cover image URL resolves to a guaranteed valid image asset
  * so broken image icons never render in the chat or shared links directory.
@@ -246,6 +254,7 @@ export function validateHubUrl(rawUrl: string): VercelGameUrlValidation {
 /**
  * Enforces strict Public Showcase publishing URL policy using URL hostname parsing:
  * Accepts ONLY HTTPS URLs ending in:
+ * - `.netlify.app` (e.g. `https://my-game.netlify.app`)
  * - `.vercel.app` (e.g. `https://my-game.vercel.app`)
  * - `.com` (regular live websites)
  * - `.name.ng` (regular `.name.ng` websites)
@@ -266,7 +275,7 @@ export function validatePublicShowcaseUrl(
     return {
       valid: false,
       normalizedUrl: '',
-      error: `${label} is required for this showcase post. Use a live https:// link on .vercel.app, .com, or .name.ng.`,
+      error: `${label} is required for this showcase post. Use a live https:// link on .netlify.app, .vercel.app, .com, or .name.ng.`,
     };
   }
 
@@ -274,7 +283,7 @@ export function validatePublicShowcaseUrl(
     return {
       valid: false,
       normalizedUrl: trimmed,
-      error: `${label} must start with https:// and point to a live .vercel.app, .com, or .name.ng website.`,
+      error: `${label} must start with https:// and point to a live .netlify.app, .vercel.app, .com, or .name.ng website.`,
     };
   }
 
@@ -300,19 +309,25 @@ export function validatePublicShowcaseUrl(
       return {
         valid: false,
         normalizedUrl: trimmed,
-        error: `Cloud storage and document links (${host}) are allowed in the Private Student Hub, but Public Showcase projects require a live hosted website on .vercel.app, .com, or .name.ng.`,
+        error: `Cloud storage and document links (${host}) are allowed in the Private Student Hub, but Public Showcase projects require a live hosted website on .netlify.app, .vercel.app, .com, or .name.ng.`,
       };
     }
 
-    if (host.includes('.vercel.app.') || host.includes('.name.ng.')) {
+    if (
+      host.includes('.vercel.app.') ||
+      host.includes('.netlify.app.') ||
+      host.includes('.name.ng.')
+    ) {
       return {
         valid: false,
         normalizedUrl: trimmed,
-        error: `${label} appears to use a deceptive subdomain (${host}). Please use your real .vercel.app, .com, or .name.ng domain.`,
+        error: `${label} appears to use a deceptive subdomain (${host}). Please use your real .netlify.app, .vercel.app, .com, or .name.ng domain.`,
       };
     }
 
     const labelPart = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+    const isNetlifyDomain =
+      host !== 'netlify.app' && new RegExp(`^(?:${labelPart}\\.)+netlify\\.app$`).test(host);
     const isVercelDomain =
       host !== 'vercel.app' && new RegExp(`^(?:${labelPart}\\.)+vercel\\.app$`).test(host);
     const isComDomain =
@@ -320,11 +335,11 @@ export function validatePublicShowcaseUrl(
     const isNameNgDomain =
       host !== 'name.ng' && new RegExp(`^(?:${labelPart}\\.)+name\\.ng$`).test(host);
 
-    if (!isVercelDomain && !isComDomain && !isNameNgDomain) {
+    if (!isNetlifyDomain && !isVercelDomain && !isComDomain && !isNameNgDomain) {
       return {
         valid: false,
         normalizedUrl: trimmed,
-        error: `${label} must use an approved live website domain: .vercel.app (e.g. https://my-app.vercel.app), .com, or .name.ng. File-sharing/storage hosts are only allowed in the Private Hub.`,
+        error: `${label} must use an approved live website domain: .netlify.app, .vercel.app, .com, or .name.ng. File-sharing/storage hosts are only allowed in the Private Hub.`,
       };
     }
 
@@ -337,7 +352,7 @@ export function validatePublicShowcaseUrl(
     return {
       valid: false,
       normalizedUrl: trimmed,
-      error: `Please enter a valid https:// ${label.toLowerCase()} on .vercel.app, .com, or .name.ng.`,
+      error: `Please enter a valid https:// ${label.toLowerCase()} on .netlify.app, .vercel.app, .com, or .name.ng.`,
     };
   }
 }
@@ -708,13 +723,14 @@ export interface ResolvedMessageLinkPreview {
   linkCategory: CreationCategory;
   linkDomain: string;
   coverImageUrl: string;
+  /** True when coverImageUrl is a real link preview image or user-uploaded Cloudinary cover (not a fallback stock graphic). */
+  hasRealPreviewImage: boolean;
 }
 
 /**
  * Resolves a complete link preview for ANY message that either has `linkUrl` set
- * OR contains a URL inside `text` — ensuring that links sent previously, repeated links,
- * or edited links ALWAYS display a complete link preview card with valid cover art
- * and accurate category separation (Games vs Websites vs Videos vs Novels).
+ * OR contains a URL inside `text` — ensuring real link preview images (OG/Twitter)
+ * and user-uploaded Cloudinary covers are ALWAYS preserved instead of overwritten by stock art.
  */
 export function resolveMessageLinkPreview(
   msg: MessageWithOptionalLink,
@@ -777,16 +793,12 @@ export function resolveMessageLinkPreview(
     { isExplicitOverride }
   );
 
-  // If the resolved category differs from a previously misclassified default cover, pick the category cover;
-  // otherwise keep any user-uploaded custom cover artwork.
-  const defaultCoverSet = new Set(Object.values(DEFAULT_COVERS));
-  const rawSafeCover = normalizeCoverImageUrl(msg.coverImageUrl, generated.category);
-  const isLegacyDefaultCover = defaultCoverSet.has(rawSafeCover);
-
-  const safeCover =
-    urlChangedInText || isLegacyDefaultCover
-      ? generated.defaultCoverUrl
-      : rawSafeCover;
+  // Preserve real fetched OG preview images and Cloudinary uploaded covers; never overwrite them with defaults.
+  const rawCover = (msg.coverImageUrl || '').trim();
+  const hasRealCover = !urlChangedInText && Boolean(rawCover) && !isDefaultStockCover(rawCover);
+  const safeCover = hasRealCover
+    ? rawCover
+    : generated.defaultCoverUrl;
 
   return {
     linkUrl: generated.url,
@@ -795,6 +807,7 @@ export function resolveMessageLinkPreview(
     linkCategory: generated.category,
     linkDomain: msg.linkDomain && !urlChangedInText ? msg.linkDomain : generated.domain,
     coverImageUrl: safeCover,
+    hasRealPreviewImage: hasRealCover,
   };
 }
 
@@ -887,6 +900,7 @@ export function deduplicateSharedLinks<T extends DeduplicatableSharedLinkMessage
       linkCategory: bestResolved.linkCategory,
       linkDomain: bestResolved.linkDomain,
       coverImageUrl: preferredCover,
+      hasRealPreviewImage: Boolean(preferredCover) && !isDefaultStockCover(preferredCover),
       threadCount: Math.max(Number(existing.threadCount || 0), Number(item.threadCount || 0)),
       showcaseStatus:
         existing.showcaseStatus === 'approved' || item.showcaseStatus === 'approved'

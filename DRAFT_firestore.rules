@@ -138,8 +138,8 @@ service cloud.firestore {
     function isValidPublicShowcaseUrl(url) {
       return url is string &&
         url.size() <= 2000 &&
-        url.lower().matches('^https://([a-z0-9-]+\\.)+((vercel\\.app)|com|(name\\.ng))([/?#].*)?$') &&
-        !url.lower().matches('^https://[^/?#]*(\\.vercel\\.app\\.|\\.name\\.ng\\.)') &&
+        url.lower().matches('^https://([a-z0-9-]+\\.)+((netlify\\.app)|(vercel\\.app)|com|(name\\.ng))([/?#].*)?$') &&
+        !url.lower().matches('^https://[^/?#]*(\\.netlify\\.app\\.|\\.vercel\\.app\\.|\\.name\\.ng\\.)') &&
         !url.lower().matches('^https://([a-z0-9-]+\\.)?(drive|docs|sheets|slides|forms)\\.google\\.com([/?#].*)?$') &&
         !url.lower().matches('^https://([a-z0-9-]+\\.)?(dropbox\\.com|dropboxusercontent\\.com|onedrive\\.live\\.com|1drv\\.ms|sharepoint\\.com|box\\.com|mega\\.nz|mediafire\\.com|wetransfer\\.com|icloud\\.com|terabox\\.com)([/?#].*)?$');
     }
@@ -462,8 +462,9 @@ service cloud.firestore {
         request.resource.data.displayName is string &&
         request.resource.data.displayName.size() <= 80 &&
         request.resource.data.activeChannelId is string &&
-        request.resource.data.activeChannelId.size() <= 120 &&
+        request.resource.data.activeChannelId.size() <= 160 &&
         request.resource.data.isTyping is bool &&
+        (!('isOnline' in request.resource.data) || request.resource.data.isOnline is bool) &&
         (!('avatarUrl' in request.resource.data) || (request.resource.data.avatarUrl is string && request.resource.data.avatarUrl.size() <= 350000));
       allow delete: if isOwner(userId) || isAdmin();
     }
@@ -497,6 +498,7 @@ service cloud.firestore {
         (
           !resource.data.isPrivate ||
           request.auth.uid in resource.data.memberIds ||
+          isGlobalModeratorUser() ||
           isAdmin()
         );
 
@@ -513,12 +515,14 @@ service cloud.firestore {
         isActiveUser() &&
         (
           isAdmin() ||
+          isGlobalModeratorUser() ||
           isChannelModerator(resource.data.channelId) ||
           resource.data.createdBy == request.auth.uid ||
           request.auth.uid in resource.data.memberIds
         );
 
       allow delete: if isAdmin() ||
+        isGlobalModeratorUser() ||
         (isApprovedStudent() && isChannelModerator(resource.data.channelId)) ||
         (isApprovedStudent() && resource.data.createdBy == request.auth.uid);
     }

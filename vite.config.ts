@@ -12,26 +12,50 @@ import studentApproveHandler from './api/student-access/approve.ts';
 import studentRejectHandler from './api/student-access/reject.ts';
 import studentNotifyHandler from './api/student-access/notify.ts';
 import contributionsAwardHandler from './api/contributions/award.ts';
+import linkPreviewHandler from './api/link-preview.ts';
 
-function localVercelApiPlugin(): Plugin {
-  const routes: Record<string, typeof cloudinarySignatureHandler> = {
-    '/api/cloudinary/signature': cloudinarySignatureHandler,
-    '/api/cloudinary/delete': cloudinaryDeleteHandler,
-    '/api/student-access/submit': studentSubmitHandler,
-    '/api/student-access/approve': studentApproveHandler,
-    '/api/student-access/reject': studentRejectHandler,
-    '/api/student-access/notify': studentNotifyHandler,
-    '/api/contributions/award': contributionsAwardHandler,
+type LocalApiHandler = (
+  req: {
+    method?: string;
+    headers: Record<string, string | string[] | undefined>;
+    body?: unknown;
+    query?: Record<string, string | undefined>;
+  },
+  res: {
+    status: (code: number) => { json: (payload: unknown) => void };
+    json: (payload: unknown) => void;
+  }
+) => Promise<unknown> | unknown;
+
+function localApiPlugin(): Plugin {
+  const routes: Record<string, LocalApiHandler> = {
+    '/api/cloudinary/signature': cloudinarySignatureHandler as LocalApiHandler,
+    '/api/cloudinary/delete': cloudinaryDeleteHandler as LocalApiHandler,
+    '/api/student-access/submit': studentSubmitHandler as LocalApiHandler,
+    '/api/student-access/approve': studentApproveHandler as LocalApiHandler,
+    '/api/student-access/reject': studentRejectHandler as LocalApiHandler,
+    '/api/student-access/notify': studentNotifyHandler as LocalApiHandler,
+    '/api/contributions/award': contributionsAwardHandler as LocalApiHandler,
+    '/api/link-preview': linkPreviewHandler as LocalApiHandler,
   };
 
   return {
-    name: 'buildbuds-local-vercel-api',
+    name: 'buildbuds-local-api',
     configureServer(server) {
       server.middlewares.use(async (req: IncomingMessage, res: ServerResponse, next) => {
-        const cleanUrl = (req.url || '').split('?')[0];
+        const rawUrl = req.url || '';
+        const [cleanUrl, queryString = ''] = rawUrl.split('?');
         const routeHandler = routes[cleanUrl];
         if (!routeHandler) {
           return next();
+        }
+
+        const queryParams: Record<string, string | undefined> = {};
+        if (queryString) {
+          const searchParams = new URLSearchParams(queryString);
+          searchParams.forEach((value, key) => {
+            queryParams[key] = value;
+          });
         }
 
         const chunks: Buffer[] = [];
@@ -66,6 +90,7 @@ function localVercelApiPlugin(): Plugin {
                 method: req.method,
                 headers: req.headers as Record<string, string | string[] | undefined>,
                 body: parsedBody,
+                query: queryParams,
               },
               apiRes
             );
@@ -90,7 +115,7 @@ export default defineConfig(() => {
     // Server secrets (FB_ADMIN_SERVICE_ACCOUNT_JSON, CLOUDINARY_API_SECRET, RESEND_API_KEY) remain strictly server-only.
     envPrefix: ['VITE_', 'FIREBASE_'],
     plugins: [
-      localVercelApiPlugin(),
+      localApiPlugin(),
       react(),
       tailwindcss(),
       VitePWA({

@@ -247,7 +247,7 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
           required: categoryId === 'games',
         });
         if (!check.valid) {
-          setErrorMessage(check.error || 'Please enter a valid live https:// game link on .vercel.app, .com, or .name.ng.');
+          setErrorMessage(check.error || 'Please enter a valid live https:// game link on .netlify.app, .vercel.app, .com, or .name.ng.');
           return;
         }
       }
@@ -257,7 +257,7 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
           required: false,
         });
         if (!webCheck.valid) {
-          setErrorMessage(webCheck.error || 'Please enter a valid live https:// website link on .vercel.app, .com, or .name.ng.');
+          setErrorMessage(webCheck.error || 'Please enter a valid live https:// website link on .netlify.app, .vercel.app, .com, or .name.ng.');
           return;
         }
       }
@@ -477,7 +477,7 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
                   type="url"
                   value={websiteUrl}
                   onChange={(e) => setWebsiteUrl(e.target.value)}
-                  placeholder="https://my-project.vercel.app or https://mysite.com"
+                  placeholder="https://my-project.netlify.app or https://mysite.com"
                   className={`w-full px-2.5 py-1.5 text-xs rounded-lg border-2 ${
                     websiteUrlCheck && !websiteUrlCheck.valid ? 'border-rose-500' : 'border-black'
                   } ${isDark ? 'bg-[#121222] text-white' : 'bg-white text-black'}`}
@@ -502,7 +502,7 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
                   type="url"
                   value={gameUrl}
                   onChange={(e) => setGameUrl(e.target.value)}
-                  placeholder="https://game-name.vercel.app or .com / .name.ng"
+                  placeholder="https://game-name.netlify.app or .com / .name.ng"
                   className={`w-full px-2.5 py-1.5 text-xs rounded-lg border-2 ${
                     gameUrlCheck && !gameUrlCheck.valid
                       ? 'border-rose-500'
@@ -521,7 +521,7 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
                   >
                     {gameUrlCheck && !gameUrlCheck.valid
                       ? gameUrlCheck.error
-                      : 'Live https:// website required (.vercel.app, .com, or .name.ng). File-sharing links belong in Private Hub.'}
+                      : 'Live https:// website required (.netlify.app, .vercel.app, .com, or .name.ng). File-sharing links belong in Private Hub.'}
                   </p>
                 )}
               </div>

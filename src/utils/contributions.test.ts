@@ -48,7 +48,9 @@ test('Private Hub URL policy allows Drive, Docs, Dropbox, OneDrive, GitHub, and 
   assert.equal(validateHubUrl('not-a-domain').valid, false);
 });
 
-test('Public Showcase URL policy accepts .vercel.app, .com, and .name.ng HTTPS links and rejects file storage hosts & deceptive subdomains', () => {
+test('Public Showcase URL policy accepts .netlify.app, .vercel.app, .com, and .name.ng HTTPS links and rejects file storage hosts & deceptive subdomains', () => {
+  assert.equal(validatePublicShowcaseUrl('https://space-dodge.netlify.app').valid, true);
+  assert.equal(validatePublicShowcaseUrl('https://preview.studio.netlify.app/play').valid, true);
   assert.equal(validatePublicShowcaseUrl('https://space-dodge.vercel.app').valid, true);
   assert.equal(validatePublicShowcaseUrl('https://preview.studio.vercel.app/play').valid, true);
   assert.equal(validatePublicShowcaseUrl('https://jaystarbliss.com/portfolio').valid, true);
@@ -89,11 +91,14 @@ test('Public Showcase URL policy accepts .vercel.app, .com, and .name.ng HTTPS l
   }
 
   // Deceptive domains, bare apexes, non-HTTPS, custom ports, and embedded credentials
+  assert.equal(validatePublicShowcaseUrl('https://my-app.netlify.app.evil.net').valid, false);
   assert.equal(validatePublicShowcaseUrl('https://my-app.vercel.app.evil.net').valid, false);
   assert.equal(validatePublicShowcaseUrl('https://my-app.name.ng.evil.org').valid, false);
+  assert.equal(validatePublicShowcaseUrl('https://netlify.app').valid, false);
   assert.equal(validatePublicShowcaseUrl('https://vercel.app').valid, false);
   assert.equal(validatePublicShowcaseUrl('https://name.ng').valid, false);
   assert.equal(validatePublicShowcaseUrl('https://com').valid, false);
+  assert.equal(validatePublicShowcaseUrl('http://my-app.netlify.app').valid, false);
   assert.equal(validatePublicShowcaseUrl('http://my-app.vercel.app').valid, false);
   assert.equal(validatePublicShowcaseUrl('https://my-app.vercel.app:8080').valid, false);
   assert.equal(validatePublicShowcaseUrl('https://user:pass@my-app.vercel.app').valid, false);
@@ -361,5 +366,6 @@ test('firestore.rules locks contribution ledger/stats to server-only writes, sec
   assert.ok(rulesText.includes('(drive|docs|sheets|slides|forms)\\\\.google\\\\.com'));
   assert.ok(rulesText.includes('dropbox\\\\.com'));
   assert.ok(rulesText.includes('name\\\\.ng'));
+  assert.ok(rulesText.includes('netlify\\\\.app'));
   assert.ok(rulesText.includes('vercel\\\\.app'));
 });

@@ -10,7 +10,8 @@ function getAppUrl(): string {
   return (
     process.env.BUILDBUDS_APP_URL ||
     process.env.APP_URL ||
-    'https://buildbuds.vercel.app'
+    process.env.URL ||
+    'https://buildbuds.netlify.app'
   ).replace(/\/+$/, '');
 }
 
