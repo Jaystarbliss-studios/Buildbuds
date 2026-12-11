@@ -10,7 +10,7 @@
 ## 1. Architecture Summary
 
 - **Independent Firebase Project:** Build Buds runs on its own Firebase project and Firestore database (`firebase-applet-config.json` / `FIREBASE_*`). Never share Jaystarbliss Studios' Firebase project or service account with Build Buds.
-- **Versioned HMAC-SHA256 API (`v1.1`):** All server-to-server communication between Build Buds (`X-JBS-Service-Id: build-buds`) and Jaystarbliss Studios (`X-JBS-Service-Id: jaystarbliss-studios`) is authenticated with canonical 8-field newline-delimited HMAC-SHA256 signatures, `±300s` timestamp windows, secret rotation support, and persistent Firestore cross-instance replay protection (`integrationReplayNonces`).
+- **Versioned HMAC-SHA256 API (`v1.1`):** All server-to-server requests between Build Buds (`X-JBS-Service-Id: build-buds`) and Jaystarbliss Studios (`X-JBS-Service-Id: jaystarbliss-studios`) use canonical 7-line service-request signing and dedicated 6-line webhook signing with `X-JBS-Signature: v1=<hex>`, `±300s` timestamp windows, secret rotation support, and persistent Firestore cross-instance replay protection (`integrationReplayNonces`).
 - **Netlify Serverless Function Bridge:** `netlify.toml` routes `/api/*` with `status = 200` to `/.netlify/functions/api` (`netlify/functions/api.ts`), preserving the exact raw request body string for webhook HMAC signature verification before any JSON parsing.
 - **Shared Cloudinary Governance:** Media is uploaded directly from the browser to Cloudinary using server-signed parameters from `POST /api/cloudinary/signature` (never stored on Netlify).
 
@@ -53,7 +53,8 @@
 |---|---|---|
 | `JBS_INTEGRATION_API_BASE_URL` | `https://jaystarblissstudios.com` | Must be HTTPS in production |
 | `JBS_INTEGRATION_SERVICE_ID` | `build-buds` | Sent in `X-JBS-Service-Id` |
-| `JBS_INTEGRATION_KEY_ID` | `bb-v1` | Sent in `X-JBS-Key-Id` |
+| `JBS_OUTBOUND_KEY_ID` | `bb-v1` | Sent by Build Buds in outbound `X-JBS-Key-Id` (falls back to `JBS_INTEGRATION_KEY_ID`) |
+| `JBS_INBOUND_KEY_ID` | `jbs-v1` | Expected `X-JBS-Key-Id` on inbound Jaystarbliss requests/webhooks |
 | `JBS_INTEGRATION_HMAC_SECRET` | *(32+ byte random hex)* | Shared with Jaystarbliss Studios |
 | `JBS_INTEGRATION_HMAC_SECRET_PREVIOUS` | *(optional)* | Zero-downtime rotation secret |
 | `JBS_SSO_AUTHORIZE_URL` | `https://jaystarblissstudios.com/sso/build-buds` | Jaystarbliss SSO portal handoff page |

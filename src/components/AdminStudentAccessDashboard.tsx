@@ -65,10 +65,10 @@ import {
   AdminAuditLog,
   StudentAccessStatus,
   PublicPost,
-  DEFAULT_REGISTERED_SCHOOLS,
   SUPPORT_CONTACT_EMAIL,
   SUPPORT_WHATSAPP_DISPLAY,
   SUPPORT_WHATSAPP_URL,
+  type SchoolReviewRequest,
 } from '../types/community.ts';
 import {
   adminApproveStudentAccess,
@@ -77,11 +77,11 @@ import {
   adminMigrateLegacyBuilderToStudent,
   adminRevokeStudentHubAccess,
   subscribeToRegisteredSchools,
+  subscribeToSchoolReviewRequests,
+  adminUpdateSchoolReviewRequestStatus,
   moderatePublicPostStatus,
   adminToggleFeaturedPost,
   adminDeletePublicPostPermanently,
-  adminAddRegisteredSchool,
-  adminRemoveRegisteredSchool,
   ensureValidExternalHref,
   isPlaceholderSchoolName,
 } from '../utils/communityService.ts';
@@ -153,7 +153,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
   const [allUsers, setAllUsers] = useState<BuilderProfile[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
   const [publicPosts, setPublicPosts] = useState<PublicPost[]>([]);
-  const [registeredSchools, setRegisteredSchools] = useState<string[]>(DEFAULT_REGISTERED_SCHOOLS);
+  const [registeredSchools, setRegisteredSchools] = useState<string[]>([]);
   const [moderationReports, setModerationReports] = useState<ModerationReportRecord[]>([]);
 
   // Verification filters
@@ -167,9 +167,9 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
   >('all');
   const [postSearch, setPostSearch] = useState('');
 
-  // Schools state
-  const [newSchoolInput, setNewSchoolInput] = useState('');
+  // Schools state (synchronized officialSchools + missing school review queue)
   const [officialSchools, setOfficialSchools] = useState<OfficialAffiliatedSchool[]>([]);
+  const [schoolReviewRequests, setSchoolReviewRequests] = useState<SchoolReviewRequest[]>([]);
 
   // Jaystarbliss Ecosystem Integration state (Phases 5, 7, 8, 12)
   const [ecosystemConnection, setEcosystemConnection] =
@@ -293,6 +293,10 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       setOfficialSchools(official);
     });
 
+    const unsubSchoolReviews = subscribeToSchoolReviewRequests((reqs) => {
+      setSchoolReviewRequests(reqs);
+    });
+
     const unsubForwards = onSnapshot(
       collection(db, 'jaystarblissShowcaseForwards'),
       (snap) => {
@@ -331,6 +335,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       unsubPosts();
       unsubSchools();
       unsubOfficialSchools();
+      unsubSchoolReviews();
       unsubForwards();
       unsubReports();
     };
@@ -840,41 +845,22 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     }
   };
 
-  const handleAddSchool = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newSchoolInput.trim()) return;
+  const handleReviewMissingSchoolRequest = async (
+    requestId: string,
+    status: 'approved' | 'rejected'
+  ) => {
     setFeedbackBanner(null);
-    setBusyActionId('add-school');
+    setBusyActionId(`school-review:${requestId}`);
     try {
-      await adminAddRegisteredSchool(newSchoolInput.trim(), registeredSchools);
+      await adminUpdateSchoolReviewRequestStatus({ requestId, status });
       setFeedbackBanner({
         type: 'success',
-        message: `Added "${newSchoolInput.trim()}" to the Registered Schools dropdown.`,
-      });
-      setNewSchoolInput('');
-    } catch (err) {
-      setFeedbackBanner({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Could not add school.',
-      });
-    } finally {
-      setBusyActionId(null);
-    }
-  };
-
-  const handleRemoveSchool = async (schoolName: string) => {
-    setFeedbackBanner(null);
-    setBusyActionId(`remove-school:${schoolName}`);
-    try {
-      await adminRemoveRegisteredSchool(schoolName, registeredSchools);
-      setFeedbackBanner({
-        type: 'success',
-        message: `Removed "${schoolName}" from the Registered Schools dropdown.`,
+        message: `Updated missing school review request to ${status}.`,
       });
     } catch (err) {
       setFeedbackBanner({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Could not remove school.',
+        message: err instanceof Error ? err.message : 'Could not update school review request.',
       });
     } finally {
       setBusyActionId(null);
@@ -976,14 +962,6 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     }
     return map;
   }, [showcaseForwards]);
-
-  const officialSchoolNamesLower = useMemo(() => {
-    return new Set(
-      officialSchools
-        .filter((s) => s.affiliationStatus === 'active')
-        .map((s) => s.name.trim().toLowerCase())
-    );
-  }, [officialSchools]);
 
   const navItems: Array<{
     id: AdminDashboardTab;
@@ -2000,17 +1978,18 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
             </div>
           )}
 
-          {/* 4. REGISTERED SCHOOLS CONFIGURATION */}
+          {/* 4. OFFICIAL JAYSTARBLISS SCHOOL DIRECTORY */}
           {activeTab === 'schools' && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <h1 className="text-base font-bold text-white">
-                    Official &amp; Registered Partner Schools
+                    Official Jaystarbliss School Directory
                   </h1>
                   <p className="text-xs text-white/55 mt-0.5">
-                    Official Jaystarbliss-affiliated schools are synchronized from Jaystarbliss
-                    Studios and visually distinguished from locally managed community records.
+                    Build Buds dropdowns strictly mirror active official schools synced from
+                    Jaystarbliss Studios. Suspended or de-affiliated schools remain archived safely
+                    without deleting historical member or project references.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -2028,7 +2007,20 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                 </div>
               </div>
 
-              {/* Official Jaystarbliss Affiliated Schools Directory */}
+              {ecosystemConnection?.lastSchoolSyncError && (
+                <div className="p-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-200 flex items-center justify-between gap-3">
+                  <span>
+                    Last Sync Error: {ecosystemConnection.lastSchoolSyncError}
+                  </span>
+                  {ecosystemConnection.lastSchoolSyncErrorAt && (
+                    <span className="text-[11px] text-rose-300/80 shrink-0">
+                      {new Date(ecosystemConnection.lastSchoolSyncErrorAt).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Official Jaystarbliss Affiliated Schools Directory (Read-Only Sync) */}
               <div className="rounded-lg border border-[#B11469]/40 bg-[#13161E] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -2036,7 +2028,9 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                       Jaystarbliss Official
                     </span>
                     <span className="text-xs font-bold text-white">
-                      Affiliated Schools ({officialSchools.length})
+                      Synced Schools ({officialSchools.length} total •{' '}
+                      {officialSchools.filter((s) => s.affiliationStatus === 'active').length}{' '}
+                      active)
                     </span>
                   </div>
                   <span className="text-[11px] text-white/45">
@@ -2054,119 +2048,118 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                   </p>
                 ) : (
                   <div className="divide-y divide-white/10">
-                    {officialSchools.map((sch) => (
-                      <div
-                        key={sch.id}
-                        className="py-2.5 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          {sch.logoUrl ? (
-                            <img
-                              src={sch.logoUrl}
-                              alt={sch.name}
-                              className="w-7 h-7 rounded object-cover border border-white/15 shrink-0"
-                            />
-                          ) : (
-                            <div className="w-7 h-7 rounded bg-[#B11469]/20 border border-[#B11469]/40 flex items-center justify-center text-[10px] font-black text-pink-200 shrink-0">
-                              JS
-                            </div>
-                          )}
-                          <div className="min-w-0">
-                            <div className="font-bold text-white truncate">{sch.name}</div>
-                            <div className="text-[11px] text-white/45 truncate">
-                              {sch.location || 'Jaystarbliss Partner Network'} • ID: {sch.id}
+                    {officialSchools.map((sch) => {
+                      const studentCount = allUsers.filter(
+                        (u) => resolveUserSchoolName(u).toLowerCase() === sch.name.toLowerCase()
+                      ).length;
+                      return (
+                        <div
+                          key={sch.id}
+                          className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {sch.logoUrl ? (
+                              <img
+                                src={sch.logoUrl}
+                                alt={sch.name}
+                                className="w-7 h-7 rounded object-cover border border-white/15 shrink-0"
+                              />
+                            ) : (
+                              <div className="w-7 h-7 rounded bg-[#B11469]/20 border border-[#B11469]/40 flex items-center justify-center text-[10px] font-black text-pink-200 shrink-0">
+                                JS
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <div className="font-bold text-white truncate">{sch.name}</div>
+                              <div className="text-[11px] text-white/45 truncate">
+                                {sch.location || 'Jaystarbliss Partner Network'} • {studentCount}{' '}
+                                member{studentCount === 1 ? '' : 's'} • ID: {sch.id}
+                              </div>
                             </div>
                           </div>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              sch.affiliationStatus === 'active'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : sch.affiliationStatus === 'suspended'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-rose-500/20 text-rose-300'
+                            }`}
+                          >
+                            {sch.affiliationStatus}
+                          </span>
                         </div>
-                        <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                            sch.affiliationStatus === 'active'
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-white/10 text-white/55'
-                          }`}
-                        >
-                          {sch.affiliationStatus}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
 
-              <form
-                onSubmit={handleAddSchool}
-                className="p-4 rounded-lg border border-white/10 bg-[#13161E] flex flex-col sm:flex-row gap-2.5"
-              >
-                <input
-                  type="text"
-                  value={newSchoolInput}
-                  onChange={(e) => setNewSchoolInput(e.target.value)}
-                  placeholder="Enter locally managed community school name to add to student dropdown..."
-                  className="flex-1 px-3.5 py-2 rounded-lg border border-white/15 bg-[#0D0F14] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FFF025]"
-                />
-                <button
-                  type="submit"
-                  disabled={!newSchoolInput.trim() || busyActionId === 'add-school'}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#FFF025] text-black text-xs font-bold hover:bg-[#ffe500] disabled:opacity-50 cursor-pointer shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Local School</span>
-                </button>
-              </form>
-
-              <div className="rounded-lg border border-white/10 bg-[#13161E] divide-y divide-white/10">
-                {registeredSchools.map((school, idx) => {
-                  const isOfficial = officialSchoolNamesLower.has(school.trim().toLowerCase());
-                  const studentCount = allUsers.filter(
-                    (u) => resolveUserSchoolName(u).toLowerCase() === school.toLowerCase()
-                  ).length;
-                  return (
-                    <div
-                      key={school}
-                      className="p-3.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span className="w-6 h-6 rounded bg-white/5 border border-white/10 flex items-center justify-center text-[11px] font-bold text-white/60 tabular-nums shrink-0">
-                          {idx + 1}
-                        </span>
+              {/* Missing School Review Requests Queue */}
+              <div className="rounded-lg border border-white/10 bg-[#13161E] p-4 space-y-3">
+                <div>
+                  <h2 className="text-xs font-bold text-white">
+                    Missing School Review Requests ({schoolReviewRequests.length})
+                  </h2>
+                  <p className="text-[11px] text-white/50 mt-0.5">
+                    Requests from builders whose school is not yet synced. New schools must be
+                    onboarded in Jaystarbliss Studios and propagated via sync/webhook.
+                  </p>
+                </div>
+                {schoolReviewRequests.length === 0 ? (
+                  <p className="text-xs text-white/45">No missing school review requests yet.</p>
+                ) : (
+                  <div className="divide-y divide-white/10">
+                    {schoolReviewRequests.map((reqItem) => (
+                      <div
+                        key={reqItem.id}
+                        className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      >
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-bold text-white truncate">{school}</span>
+                            <span className="font-bold text-white">
+                              {reqItem.requestedSchoolName}
+                            </span>
                             <span
-                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
-                                isOfficial
-                                  ? 'bg-[#B11469] text-white'
-                                  : 'bg-white/10 text-white/60'
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                reqItem.status === 'approved'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : reqItem.status === 'rejected'
+                                    ? 'bg-rose-500/20 text-rose-300'
+                                    : 'bg-[#FFF025]/20 text-[#FFF025]'
                               }`}
                             >
-                              {isOfficial ? 'Jaystarbliss Official' : 'Local Community'}
+                              {reqItem.status}
                             </span>
                           </div>
-                          <div className="text-[11px] text-white/45 tabular-nums">
-                            {studentCount} registered student{studentCount === 1 ? '' : 's'}
+                          <div className="text-[11px] text-white/50 mt-0.5">
+                            {reqItem.studentFullName || reqItem.requesterEmail}
+                            {reqItem.cityOrLocation ? ` • ${reqItem.cityOrLocation}` : ''}
+                            {reqItem.notes ? ` — "${reqItem.notes}"` : ''}
                           </div>
                         </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busyActionId === `school-review:${reqItem.id}`}
+                            onClick={() => handleReviewMissingSchoolRequest(reqItem.id, 'approved')}
+                            className="px-2.5 py-1 rounded border border-white/15 text-[11px] font-semibold text-emerald-300 hover:bg-white/5 cursor-pointer disabled:opacity-40"
+                          >
+                            Mark Reviewed
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyActionId === `school-review:${reqItem.id}`}
+                            onClick={() => handleReviewMissingSchoolRequest(reqItem.id, 'rejected')}
+                            className="px-2.5 py-1 rounded border border-white/15 text-[11px] font-semibold text-white/60 hover:bg-white/5 cursor-pointer disabled:opacity-40"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        disabled={
-                          isOfficial ||
-                          registeredSchools.length <= 1 ||
-                          busyActionId === `remove-school:${school}`
-                        }
-                        title={
-                          isOfficial
-                            ? 'Official schools are managed by Jaystarbliss Studios sync'
-                            : 'Remove local community school'
-                        }
-                        onClick={() => handleRemoveSchool(school)}
-                        className="px-2.5 py-1 rounded border border-white/10 text-white/60 hover:text-white hover:border-white/30 text-[11px] font-medium disabled:opacity-30 cursor-pointer"
-                      >
-                        {isOfficial ? 'Synced' : 'Remove'}
-                      </button>
-                    </div>
-                  );
-                })}
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="p-4 rounded-lg border border-white/10 bg-[#13161E] text-xs text-white/65 space-y-1">
@@ -2174,8 +2167,8 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                   Student Support Notice Shown on Forms:
                 </div>
                 <p>
-                  Students whose school is not listed in the dropdown are instructed to contact
-                  support at{' '}
+                  Students whose school is not listed in the dropdown can submit an onboarding
+                  review request or contact support at{' '}
                   <a
                     href={`mailto:${SUPPORT_CONTACT_EMAIL}`}
                     className="text-[#FFF025] underline font-semibold"

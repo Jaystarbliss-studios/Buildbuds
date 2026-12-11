@@ -506,6 +506,24 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "category", "action", "status", "message", "createdAt"]
+    },
+    "SchoolReviewRequest": {
+      "title": "SchoolReviewRequest",
+      "description": "Member-submitted request for administrators to verify an unlisted school with Jaystarbliss Studios without modifying the official school directory",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "requesterUid": { "type": "string" },
+        "requesterName": { "type": "string" },
+        "requesterEmail": { "type": "string" },
+        "requestedSchoolName": { "type": "string" },
+        "locationHint": { "type": "string" },
+        "notes": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "verified_upstream", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "requesterUid", "requesterName", "requestedSchoolName", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -632,6 +650,10 @@
     },
     "/cloudinaryAssetRegistry/{assetId}": {
       "description": "Server-only Cloudinary asset ownership registry for showcase forwarding verification"
+    },
+    "/schoolReviewRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/SchoolReviewRequest" },
+      "description": "Unlisted school review requests submitted by members (never directly modifies officialSchools)"
     }
   }
 }

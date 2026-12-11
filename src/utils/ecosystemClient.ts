@@ -332,6 +332,36 @@ export async function adminFetchEcosystemStatus(): Promise<{
 }
 
 /**
+ * Submits a Missing School Review Request to Build Buds backend (`/api/schools/request-review`).
+ * Does NOT alter `officialSchools`; queues request in `schoolReviewRequests` for administrator review.
+ */
+export async function submitMissingSchoolReviewRequest(params: {
+  requestedSchoolName: string;
+  cityOrLocation?: string;
+  studentFullName?: string;
+  notes?: string;
+}): Promise<{ message: string }> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/schools/request-review', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'Could not submit missing school review request.');
+  }
+  return {
+    message:
+      data.message ||
+      'Your missing school review request has been sent to administrators.',
+  };
+}
+
+/**
  * Subscribes in real-time to official Jaystarbliss-affiliated schools stored in `officialSchools`.
  */
 export function subscribeToOfficialAffiliatedSchools(

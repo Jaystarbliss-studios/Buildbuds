@@ -210,11 +210,12 @@ test('Category filter helper accurately matches posts by categoryId, slug, and c
   assert.equal(doesPostMatchCategoryFilter(seedAnnouncementPost, 'announcements'), true);
 });
 
-test('Hardened firestore.rules separates Public Community from Private Student Hub, supports serverTimestamp on messages/threadReplies, and gates publicPosts creation via isApprovedStudent()', () => {
+test('Hardened firestore.rules separates Public Community from Private Student Hub, supports serverTimestamp on messages/threadReplies, and locks client privilege fields', () => {
   const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
   const rulesText = fs.readFileSync(rulesPath, 'utf8');
 
   assert.ok(rulesText.includes('function isApprovedStudent()'));
+  assert.ok(rulesText.includes('function hasActiveJaystarblissPrivateHubLink()'));
   assert.ok(rulesText.includes('data.createdAt is timestamp'));
   assert.ok(rulesText.includes('request.resource.data.createdAt is timestamp'));
   assert.ok(rulesText.includes('match /publicPosts/{postId}'));
@@ -229,6 +230,7 @@ test('Hardened firestore.rules separates Public Community from Private Student H
   assert.ok(rulesText.includes('isGlobalModeratorUser()'));
   assert.ok(rulesText.includes('match /showcaseSubmissions/{submissionId}'));
   assert.ok(rulesText.includes('match /jaystarblissIdentityLinks/{userId}'));
+  assert.ok(rulesText.includes('match /schoolReviewRequests/{requestId}'));
   assert.ok(rulesText.includes("'moderation_report'"));
   // Ensure newly registered accounts with a schoolName are NOT automatically granted Student Hub access without Admin approval
   assert.ok(!rulesText.includes("get('schoolName', '') != ''"));
@@ -267,11 +269,11 @@ test('computeSinglePostReactionTransition enforces strictly 1 reaction per user 
   assert.equal(step3.totalReactions, 3);
 });
 
-test('Registered Schools list normalization, placeholder detection, external URL safety, and support contacts work accurately', () => {
+test('Official Schools directory normalization enforces zero local fallback, placeholder detection, external URL safety, and support contacts', () => {
   assert.equal(SUPPORT_CONTACT_EMAIL, 'jaystarblissstudios@gmail.com');
   assert.equal(SUPPORT_WHATSAPP_DISPLAY, '+2347077638925');
   assert.equal(SUPPORT_WHATSAPP_URL, 'https://wa.me/2347077638925');
-  assert.ok(DEFAULT_REGISTERED_SCHOOLS.length >= 5);
+  assert.deepEqual(DEFAULT_REGISTERED_SCHOOLS, []);
 
   assert.equal(isPlaceholderSchoolName('School or Academy'), true);
   assert.equal(isPlaceholderSchoolName('School or Club'), true);
@@ -284,6 +286,7 @@ test('Registered Schools list normalization, placeholder detection, external URL
     'Lagoon School',
   ]);
   assert.deepEqual(deduped, ['Greenwood High', 'Lagoon School']);
+  assert.deepEqual(normalizeRegisteredSchoolsList(), []);
 
   assert.equal(ensureValidExternalHref('https://my-game.vercel.app'), 'https://my-game.vercel.app');
   assert.equal(ensureValidExternalHref('my-game.vercel.app'), 'https://my-game.vercel.app');

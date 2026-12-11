@@ -9,12 +9,14 @@ import {
 import {
   exchangeJaystarblissSsoCode,
   getJaystarblissConfigState,
+  markVerifiedJaystarblissCommunication,
   recordIntegrationDiagnostic,
 } from '../../_lib/jaystarblissClient.ts';
 import {
   adminConsumeSsoChallengeAtomically,
   adminEnsureFirebaseAuthUser,
   adminGetDoc,
+  adminLookupFirebaseAuthUserByEmail,
   adminMintFirebaseCustomToken,
   adminSetDoc,
   isFirestoreAdminConfigured,
@@ -44,6 +46,89 @@ export function deriveStableBuildBudsUidForStudent(jaystarblissStudentId: string
     .digest('hex')
     .slice(0, 28);
   return `jbs_${hash}`;
+}
+
+export interface ResolveBuildBudsUidResult {
+  ok: boolean;
+  buildBudsUid?: string;
+  resolutionSource?: 'existing_index' | 'existing_verified_email' | 'derived_student_uid';
+  conflictError?: string;
+}
+
+/**
+ * Resolves the authoritative Build Buds UID for a verified Jaystarbliss student without creating
+ * duplicate Auth or Firestore profile records:
+ * 1. Check `jaystarblissStudentIndex/{studentId}` first.
+ * 2. Otherwise, if Jaystarbliss provides a verified email matching an existing Build Buds Auth
+ *    account (whose identity link is not bound to a different `jaystarblissStudentId`), adopt that UID.
+ * 3. Otherwise derive a deterministic `jbs_<hash>` UID from the immutable `jaystarblissStudentId`.
+ */
+export async function resolveBuildBudsUidForSso(params: {
+  jaystarblissStudentId: string;
+  email?: string;
+  emailVerified?: boolean;
+  deps?: {
+    getStudentIndex?: (studentId: string) => Promise<{ buildBudsUid?: string } | null>;
+    lookupAuthUserByEmail?: (
+      email: string
+    ) => Promise<{ uid: string; email: string; emailVerified: boolean } | null>;
+    getIdentityLink?: (uid: string) => Promise<{ jaystarblissStudentId?: string } | null>;
+  };
+}): Promise<ResolveBuildBudsUidResult> {
+  const cleanStudentId = params.jaystarblissStudentId.trim();
+  const getStudentIndex =
+    params.deps?.getStudentIndex ||
+    (async (studentId: string) => {
+      const snap = await adminGetDoc(`jaystarblissStudentIndex/${studentId}`);
+      return snap.exists && snap.data ? (snap.data as { buildBudsUid?: string }) : null;
+    });
+
+  const existingIndex = await getStudentIndex(cleanStudentId);
+  if (existingIndex && typeof existingIndex.buildBudsUid === 'string' && existingIndex.buildBudsUid.trim()) {
+    return {
+      ok: true,
+      buildBudsUid: existingIndex.buildBudsUid.trim(),
+      resolutionSource: 'existing_index',
+    };
+  }
+
+  const cleanEmail = typeof params.email === 'string' ? params.email.trim().toLowerCase() : '';
+  if (cleanEmail && params.emailVerified !== false) {
+    const lookupByEmail =
+      params.deps?.lookupAuthUserByEmail || adminLookupFirebaseAuthUserByEmail;
+    const existingAuthUser = await lookupByEmail(cleanEmail);
+    if (existingAuthUser && existingAuthUser.uid && existingAuthUser.emailVerified) {
+      const getIdentityLink =
+        params.deps?.getIdentityLink ||
+        (async (uid: string) => {
+          const snap = await adminGetDoc(`jaystarblissIdentityLinks/${uid}`);
+          return snap.exists && snap.data ? (snap.data as { jaystarblissStudentId?: string }) : null;
+        });
+      const existingLink = await getIdentityLink(existingAuthUser.uid);
+      if (
+        existingLink &&
+        existingLink.jaystarblissStudentId &&
+        existingLink.jaystarblissStudentId.trim() !== cleanStudentId
+      ) {
+        return {
+          ok: false,
+          conflictError:
+            'This email address is already linked to a different Jaystarbliss Studios student identity.',
+        };
+      }
+      return {
+        ok: true,
+        buildBudsUid: existingAuthUser.uid,
+        resolutionSource: 'existing_verified_email',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    buildBudsUid: deriveStableBuildBudsUidForStudent(cleanStudentId),
+    resolutionSource: 'derived_student_uid',
+  };
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
@@ -124,7 +209,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     return res.status(400).json({ error: redirectCheck.error || 'Invalid redirect URI.' });
   }
 
-  // Atomically consume single-use Firestore SSO challenge across serverless instances
+  // Atomically consume single-use Firestore SSO challenge across serverless instances (FAIL-CLOSED)
   try {
     const consumeRes = await adminConsumeSsoChallengeAtomically(nonce);
     if (consumeRes.status === 'already_used') {
@@ -151,8 +236,54 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         error: 'This SSO sign-in link has expired. Please start sign-in again.',
       });
     }
-  } catch {
-    // Non-fatal if challenge doc wasn't created; state HMAC + Jaystarbliss single-use code enforce safety
+    if (consumeRes.status === 'not_found' || !consumeRes.challenge) {
+      await recordIntegrationDiagnostic({
+        category: 'sso',
+        action: 'sso_exchange',
+        status: 'denied',
+        httpStatus: 400,
+        message: 'Blocked unrecognized SSO challenge nonce (not found in ssoChallenges).',
+      });
+      return res.status(400).json({
+        error: 'Invalid or unrecognized SSO sign-in session. Please start sign-in again.',
+      });
+    }
+    const storedRedirect =
+      typeof consumeRes.challenge.redirectUri === 'string'
+        ? consumeRes.challenge.redirectUri
+        : '';
+    const storedStateHash =
+      typeof consumeRes.challenge.stateSha256 === 'string'
+        ? consumeRes.challenge.stateSha256
+        : '';
+    const incomingStateHash = crypto.createHash('sha256').update(state).digest('hex');
+    if (
+      (storedRedirect && storedRedirect !== redirectCheck.normalized) ||
+      (storedStateHash && storedStateHash !== incomingStateHash)
+    ) {
+      await recordIntegrationDiagnostic({
+        category: 'sso',
+        action: 'sso_exchange',
+        status: 'denied',
+        httpStatus: 400,
+        message: 'SSO state or redirectUri did not match persisted challenge binding.',
+      });
+      return res.status(400).json({
+        error: 'SSO challenge binding mismatch. Please start sign-in again.',
+      });
+    }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Failed to consume SSO challenge.';
+    await recordIntegrationDiagnostic({
+      category: 'sso',
+      action: 'sso_exchange',
+      status: 'failed',
+      httpStatus: 503,
+      message: `SSO exchange aborted (fail-closed): ${errMsg}`,
+    });
+    return res.status(503).json({
+      error: 'Unable to verify SSO sign-in challenge right now. Please try again shortly.',
+    });
   }
 
   // 2. Exchange single-use 60s code directly with Jaystarbliss Studios over V1.1 HMAC-signed HTTPS
@@ -188,14 +319,29 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const jaystarblissStudentId = String(studentPayload.jaystarblissStudentId).trim();
   const nowIso = new Date().toISOString();
 
-  // 3. Resolve existing Build Buds UID by stable jaystarblissStudentId (never mutable name/email)
-  let buildBudsUid = '';
-  const indexSnap = await adminGetDoc(`jaystarblissStudentIndex/${jaystarblissStudentId}`);
-  if (indexSnap.exists && indexSnap.data && typeof indexSnap.data.buildBudsUid === 'string') {
-    buildBudsUid = indexSnap.data.buildBudsUid;
-  } else {
-    buildBudsUid = deriveStableBuildBudsUidForStudent(jaystarblissStudentId);
+  // 3. Resolve existing Build Buds UID safely (stable index -> verified email match -> derived UID)
+  const resolution = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId,
+    email: studentPayload.email,
+    emailVerified: Boolean(studentPayload.email),
+  });
+
+  if (!resolution.ok || !resolution.buildBudsUid) {
+    await recordIntegrationDiagnostic({
+      category: 'sso',
+      action: 'sso_exchange',
+      status: 'denied',
+      httpStatus: 409,
+      message: resolution.conflictError || 'SSO account linking conflict.',
+    });
+    return res.status(409).json({
+      error:
+        resolution.conflictError ||
+        'Account linking conflict prevented SSO sign-in. Please contact support.',
+    });
   }
+
+  const buildBudsUid = resolution.buildBudsUid;
 
   // Ensure independent Build Buds Firebase Auth user exists for this UID
   await adminEnsureFirebaseAuthUser({
@@ -212,7 +358,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     studentPayload.explicitPrivateHubGrant !== false &&
     studentPayload.schoolAffiliationOnly !== true;
 
-  const existingLinkSnap = await adminGetDoc(`jaystarblissIdentityLinks/${buildBudsUid}`);
+  const [existingLinkSnap, existingUserSnap] = await Promise.all([
+    adminGetDoc(`jaystarblissIdentityLinks/${buildBudsUid}`),
+    adminGetDoc(`users/${buildBudsUid}`),
+  ]);
+
   const linkedAt =
     existingLinkSnap.exists && typeof existingLinkSnap.data?.linkedAt === 'string'
       ? existingLinkSnap.data.linkedAt
@@ -248,8 +398,43 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   await adminSetDoc(`jaystarblissStudentIndex/${jaystarblissStudentId}`, {
     jaystarblissStudentId,
     buildBudsUid,
+    resolutionSource: resolution.resolutionSource || 'derived_student_uid',
     updatedAt: nowIso,
   });
+
+  // Sync authoritative profile attributes onto `users/{buildBudsUid}` without overwriting custom nickname
+  const existingUserData = existingUserSnap.data || {};
+  const fallbackName =
+    (typeof existingUserData.displayName === 'string' && existingUserData.displayName.trim()) ||
+    studentPayload.displayName ||
+    'Builder';
+  const userProfileUpdate: Record<string, unknown> = {
+    uid: buildBudsUid,
+    displayName: fallbackName,
+    ...(!existingUserData.fullName && studentPayload.displayName
+      ? { fullName: studentPayload.displayName }
+      : {}),
+    ...(studentPayload.email ? { email: studentPayload.email } : {}),
+    ...(studentPayload.schoolId ? { schoolId: studentPayload.schoolId } : {}),
+    ...(studentPayload.schoolName
+      ? { schoolName: studentPayload.schoolName, schoolNameVerified: true }
+      : {}),
+    accountType: strictlyHasPrivateHub
+      ? 'student'
+      : existingUserData.accountType === 'student'
+        ? 'public'
+        : existingUserData.accountType || 'public',
+    isApprovedStudent: strictlyHasPrivateHub,
+    studentAccessStatus: strictlyHasPrivateHub
+      ? 'approved'
+      : studentPayload.identityStatus === 'suspended_or_revoked'
+        ? 'suspended'
+        : existingUserData.studentAccessStatus || 'not_requested',
+    lastSsoAuthAt: nowIso,
+    updatedAt: nowIso,
+    ...(existingUserSnap.exists ? {} : { createdAt: nowIso, status: 'active', role: 'member' }),
+  };
+  await adminSetDoc(`users/${buildBudsUid}`, userProfileUpdate, { merge: true });
 
   // Sync Private Hub membership document strictly according to authoritative entitlement
   if (strictlyHasPrivateHub) {
@@ -257,7 +442,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       `communityMemberships/${buildBudsUid}`,
       {
         uid: buildBudsUid,
-        displayName: studentPayload.displayName || 'Builder',
+        displayName: fallbackName,
         status: 'approved',
         approvedBy: 'jaystarbliss_sso',
         approvedAt: nowIso,
@@ -285,13 +470,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     jaystarblissStudentId,
   });
 
+  await markVerifiedJaystarblissCommunication({
+    lastVerifiedStudentAuthAt: nowIso,
+    ssoConfirmedAt: nowIso,
+  });
+
   await recordIntegrationDiagnostic({
     category: 'sso',
     action: 'sso_exchange',
     status: 'success',
     httpStatus: 200,
     actorUid: buildBudsUid,
-    message: `SSO completed for student link (status: ${identityLink.identityStatus}, privateHubAccess: ${strictlyHasPrivateHub}).`,
+    message: `SSO completed for student link (source: ${resolution.resolutionSource}, status: ${identityLink.identityStatus}, privateHubAccess: ${strictlyHasPrivateHub}).`,
   });
 
   return res.status(200).json({

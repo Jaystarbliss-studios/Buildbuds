@@ -19,6 +19,7 @@ import entitlementStatusHandler from './api/entitlement/status.ts';
 import postsPublishHandler from './api/posts/publish.ts';
 import showcaseSubmitHandler from './api/showcase/submit.ts';
 import schoolsSyncHandler from './api/schools/sync.ts';
+import schoolsRequestReviewHandler from './api/schools/request-review.ts';
 import adminForwardShowcaseHandler from './api/admin/forward-showcase.ts';
 import adminSyncForwardStatusHandler from './api/admin/sync-forward-status.ts';
 import adminEcosystemStatusHandler from './api/admin/ecosystem-status.ts';
@@ -60,6 +61,7 @@ function localApiPlugin(): Plugin {
     '/api/posts/publish': postsPublishHandler as LocalApiHandler,
     '/api/showcase/submit': showcaseSubmitHandler as LocalApiHandler,
     '/api/schools/sync': schoolsSyncHandler as LocalApiHandler,
+    '/api/schools/request-review': schoolsRequestReviewHandler as LocalApiHandler,
     '/api/admin/forward-showcase': adminForwardShowcaseHandler as LocalApiHandler,
     '/api/admin/sync-forward-status': adminSyncForwardStatusHandler as LocalApiHandler,
     '/api/admin/ecosystem-status': adminEcosystemStatusHandler as LocalApiHandler,

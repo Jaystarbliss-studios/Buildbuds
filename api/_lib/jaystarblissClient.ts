@@ -3,10 +3,14 @@ import {
   BUILD_BUDS_SERVICE_ID,
   ECOSYSTEM_API_VERSION,
   getBuildBudsServiceId,
+  getExplicitInboundExpectedKeyId,
+  getInboundKeyIdDisplay,
+  getOutboundKeyId,
   isSecureHttpsUrl,
   signServiceRequest,
 } from './ecosystemSecurity.ts';
 import {
+  adminGetDoc,
   adminSetDoc,
   isFirestoreAdminConfigured,
 } from './firestoreAdmin.ts';
@@ -76,7 +80,9 @@ export async function recordIntegrationDiagnostic(params: {
  * Records verified authenticated communication with Jaystarbliss Studios in Firestore
  * so Admin Center health status only reports `connected` after real verified traffic.
  */
-export async function markVerifiedJaystarblissCommunication(extraFields?: Record<string, unknown>): Promise<void> {
+export async function markVerifiedJaystarblissCommunication(
+  extraFields?: Record<string, unknown>
+): Promise<void> {
   if (!isFirestoreAdminConfigured()) return;
   const nowIso = new Date().toISOString();
   try {
@@ -94,9 +100,41 @@ export async function markVerifiedJaystarblissCommunication(extraFields?: Record
   }
 }
 
+/**
+ * Increments a numeric integration counter and persists optional error/status fields
+ * on `integrationStatus/jaystarbliss`. Never throws so primary handlers remain reliable.
+ */
+export async function recordIntegrationFailureCounter(params: {
+  counterField: 'failedWebhookCount' | 'failedEntitlementCount' | 'failedSchoolSyncCount';
+  extraFields?: Record<string, unknown>;
+}): Promise<void> {
+  if (!isFirestoreAdminConfigured()) return;
+  const nowIso = new Date().toISOString();
+  try {
+    const snap = await adminGetDoc('integrationStatus/jaystarbliss');
+    const prevVal = snap.exists && snap.data ? Number(snap.data[params.counterField]) || 0 : 0;
+    await adminSetDoc(
+      'integrationStatus/jaystarbliss',
+      {
+        [params.counterField]: prevVal + 1,
+        updatedAt: nowIso,
+        ...(params.extraFields || {}),
+      },
+      { merge: true }
+    );
+  } catch {
+    // Non-fatal metric update
+  }
+}
+
 export interface JaystarblissConfigState {
   configured: boolean;
   serviceId: string;
+  outboundKeyId: string;
+  inboundKeyId: string;
+  inboundKeyIdStrict: boolean;
+  outboundKeyConfigured: boolean;
+  inboundKeyConfigured: boolean;
   baseUrl: string;
   baseHost: string | null;
   hmacSecretConfigured: boolean;
@@ -109,6 +147,9 @@ export function getJaystarblissConfigState(): JaystarblissConfigState {
   const rawBaseUrl = (process.env.JBS_INTEGRATION_API_BASE_URL || '').trim().replace(/\/+$/, '');
   const hmacSecret = (process.env.JBS_INTEGRATION_HMAC_SECRET || '').trim();
   const prevSecret = (process.env.JBS_INTEGRATION_HMAC_SECRET_PREVIOUS || '').trim();
+  const outboundKeyId = getOutboundKeyId();
+  const explicitInboundKey = getExplicitInboundExpectedKeyId();
+  const inboundKeyId = getInboundKeyIdDisplay();
   // Canonical V1.1 Jaystarbliss SSO portal handoff page
   const ssoAuthorizeUrl = (
     process.env.JBS_SSO_AUTHORIZE_URL ||
@@ -131,6 +172,11 @@ export function getJaystarblissConfigState(): JaystarblissConfigState {
   return {
     configured,
     serviceId: getBuildBudsServiceId(),
+    outboundKeyId,
+    inboundKeyId,
+    inboundKeyIdStrict: Boolean(explicitInboundKey),
+    outboundKeyConfigured: Boolean(hmacSecret && outboundKeyId),
+    inboundKeyConfigured: Boolean(hmacSecret && (explicitInboundKey || inboundKeyId)),
     baseUrl: validBaseUrl ? rawBaseUrl : '',
     baseHost,
     hmacSecretConfigured: Boolean(hmacSecret),
@@ -203,6 +249,7 @@ export async function jaystarblissSignedRequest<T>(params: {
       body: serializedBody,
       secret,
       serviceId: cfg.serviceId || BUILD_BUDS_SERVICE_ID,
+      keyId: cfg.outboundKeyId,
     });
 
     const headers: Record<string, string> = {

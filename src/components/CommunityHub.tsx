@@ -170,14 +170,19 @@ import {
   unfollowCreator,
   subscribeToRegisteredSchools,
   normalizeRegisteredSchoolsList,
+  classifyUserSchoolStatus,
   isPlaceholderSchoolName,
   triggerContributionAward,
 } from '../utils/communityService.ts';
 import {
+  submitMissingSchoolReviewRequest,
+  subscribeToOfficialAffiliatedSchools,
+} from '../utils/ecosystemClient.ts';
+import type { OfficialAffiliatedSchool } from '../types/ecosystem.ts';
+import {
   StudentAccessRequest,
   UserNotificationItem,
   ChannelActivityDoc,
-  DEFAULT_REGISTERED_SCHOOLS,
   SUPPORT_CONTACT_EMAIL,
   SUPPORT_WHATSAPP_DISPLAY,
   SUPPORT_WHATSAPP_URL,
@@ -521,9 +526,18 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   const [onlineMembers, setOnlineMembers] = useState<PresenceItem[]>([]);
   const [rawPlatformUsers, setRawPlatformUsers] = useState<BuilderProfile[]>([]);
   const [membershipSchoolMap, setMembershipSchoolMap] = useState<Record<string, string>>({});
-  const [registeredSchoolsList, setRegisteredSchoolsList] = useState<string[]>(
-    DEFAULT_REGISTERED_SCHOOLS
+  const [registeredSchoolsList, setRegisteredSchoolsList] = useState<string[]>([]);
+  const [officialSchoolsRecords, setOfficialSchoolsRecords] = useState<OfficialAffiliatedSchool[]>(
+    []
   );
+  const [showHubSchoolReviewForm, setShowHubSchoolReviewForm] = useState(false);
+  const [hubReviewSchoolName, setHubReviewSchoolName] = useState('');
+  const [hubReviewCity, setHubReviewCity] = useState('');
+  const [isSubmittingHubSchoolReview, setIsSubmittingHubSchoolReview] = useState(false);
+  const [hubSchoolReviewFeedback, setHubSchoolReviewFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [approvedHubMemberIds, setApprovedHubMemberIds] = useState<Set<string>>(new Set());
   const [revokedHubMemberIds, setRevokedHubMemberIds] = useState<Set<string>>(new Set());
   const [hubAccessRequests, setHubAccessRequests] = useState<StudentAccessRequest[]>([]);
@@ -1246,11 +1260,15 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     const unsubscribeSchools = subscribeToRegisteredSchools((schools) => {
       setRegisteredSchoolsList(schools);
     });
+    const unsubscribeOfficialSchools = subscribeToOfficialAffiliatedSchools((records) => {
+      setOfficialSchoolsRecords(records);
+    });
 
     return () => {
       unsubscribeUsers();
       unsubscribeMemberships();
       unsubscribeSchools();
+      unsubscribeOfficialSchools();
     };
   }, []);
 
@@ -1272,19 +1290,21 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   }, [rawPlatformUsers, membershipSchoolMap, hubAccessRequests]);
 
   const availableRegisteredSchools = useMemo<string[]>(() => {
-    return normalizeRegisteredSchoolsList(registeredSchoolsList, [
-      builderProfile?.schoolName,
-      currentUser?.uid ? membershipSchoolMap[currentUser.uid] : undefined,
-      editProfileSchool,
-      ...allPlatformUsers.map((u) => u.schoolName),
-    ]);
+    return normalizeRegisteredSchoolsList(registeredSchoolsList);
+  }, [registeredSchoolsList]);
+
+  const currentUserSchoolStatus = useMemo(() => {
+    const rawSchool =
+      (builderProfile?.schoolName && !isPlaceholderSchoolName(builderProfile.schoolName)
+        ? builderProfile.schoolName
+        : '') ||
+      (currentUser?.uid ? membershipSchoolMap[currentUser.uid] || '' : '');
+    return classifyUserSchoolStatus(rawSchool, officialSchoolsRecords);
   }, [
-    registeredSchoolsList,
     builderProfile?.schoolName,
     currentUser?.uid,
     membershipSchoolMap,
-    editProfileSchool,
-    allPlatformUsers,
+    officialSchoolsRecords,
   ]);
 
   // Real-time listener for Student Access Requests (Super Admin only)
@@ -2225,7 +2245,8 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       editProfileName.trim() || builderProfile.displayName || 'Builder'
     ).filteredText.slice(0, 60);
     const cleanedSchool = filterProfanity(
-      editProfileSchool.trim() || builderProfile.schoolName || 'Build Buds Community'
+      editProfileSchool.trim() ||
+        (!isPlaceholderSchoolName(builderProfile.schoolName) ? builderProfile.schoolName : '')
     ).filteredText.slice(0, 100);
 
     try {
@@ -4800,7 +4821,12 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     const userRealSchool = !isPlaceholderSchoolName(builderProfile.schoolName)
       ? builderProfile.schoolName
       : membershipSchoolMap[currentUser.uid] || '';
-    setEditProfileSchool(userRealSchool);
+    const activeMatch = availableRegisteredSchools.find(
+      (s) => s.toLowerCase() === userRealSchool.trim().toLowerCase()
+    );
+    setEditProfileSchool(activeMatch || '');
+    setShowHubSchoolReviewForm(false);
+    setHubSchoolReviewFeedback(null);
     setSelectedAccentColor(builderProfile.avatarColor || '#FFF025');
     const matchedPreset = findPresetAvatar(builderProfile.avatarUrl);
     setSelectedPresetAvatarId(
@@ -8698,32 +8724,126 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                             onChange={(e) => setEditProfileSchool(e.target.value)}
                             className="w-full px-3 py-2 rounded-xl bg-[#14161f] border border-white/15 text-xs font-bold text-white focus:outline-none focus:border-[#FFF025]"
                           >
-                            <option value="">Select your registered school...</option>
+                            <option value="">
+                              {availableRegisteredSchools.length === 0
+                                ? 'Official schools syncing...'
+                                : 'Select an official Jaystarbliss school...'}
+                            </option>
                             {availableRegisteredSchools.map((school) => (
                               <option key={school} value={school}>
                                 {school}
                               </option>
                             ))}
                           </select>
-                          <p className="mt-1 text-[10px] text-white/55 leading-snug">
-                            School not listed? Contact{' '}
+                          {currentUserSchoolStatus.state !== 'none' &&
+                            currentUserSchoolStatus.state !== 'active' && (
+                              <div className="mt-1.5 p-2 rounded-lg border border-amber-400/30 bg-amber-500/10 text-[10px] text-amber-200 leading-snug">
+                                Previous recorded school:{' '}
+                                <strong className="text-white">
+                                  {currentUserSchoolStatus.cleanName}
+                                </strong>{' '}
+                                (
+                                {currentUserSchoolStatus.state === 'suspended'
+                                  ? 'suspended by Jaystarbliss Studios'
+                                  : currentUserSchoolStatus.state === 'deaffiliated'
+                                    ? 'no longer affiliated'
+                                    : 'not in active official directory'}
+                                ). Choose an active official school above or request review below.
+                              </div>
+                            )}
+                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-white/60 leading-snug">
+                            <button
+                              type="button"
+                              onClick={() => setShowHubSchoolReviewForm((prev) => !prev)}
+                              className="text-[#FFF025] font-bold underline cursor-pointer"
+                            >
+                              {showHubSchoolReviewForm
+                                ? 'Hide Review Request'
+                                : 'School not listed? Request review'}
+                            </button>
+                            <span>or contact</span>
                             <a
                               href={`mailto:${SUPPORT_CONTACT_EMAIL}`}
-                              className="text-[#FFF025] underline"
+                              className="text-white/80 underline"
                             >
                               {SUPPORT_CONTACT_EMAIL}
                             </a>{' '}
-                            or{' '}
+                            /{' '}
                             <a
                               href={SUPPORT_WHATSAPP_URL}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-[#FFF025] underline"
+                              className="text-white/80 underline"
                             >
-                              {SUPPORT_WHATSAPP_DISPLAY} on WhatsApp
+                              {SUPPORT_WHATSAPP_DISPLAY}
                             </a>
-                            .
-                          </p>
+                          </div>
+                          {showHubSchoolReviewForm && (
+                            <div className="mt-2 p-2.5 rounded-xl border border-white/15 bg-[#0e1017] space-y-2">
+                              <input
+                                type="text"
+                                value={hubReviewSchoolName}
+                                onChange={(e) => setHubReviewSchoolName(e.target.value)}
+                                placeholder="Official school name *"
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#14161f] border border-white/15 text-[11px] text-white"
+                              />
+                              <input
+                                type="text"
+                                value={hubReviewCity}
+                                onChange={(e) => setHubReviewCity(e.target.value)}
+                                placeholder="City / location (optional)"
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#14161f] border border-white/15 text-[11px] text-white"
+                              />
+                              {hubSchoolReviewFeedback && (
+                                <p
+                                  className={`text-[10px] font-semibold ${
+                                    hubSchoolReviewFeedback.type === 'success'
+                                      ? 'text-emerald-300'
+                                      : 'text-rose-300'
+                                  }`}
+                                >
+                                  {hubSchoolReviewFeedback.text}
+                                </p>
+                              )}
+                              <button
+                                type="button"
+                                disabled={
+                                  isSubmittingHubSchoolReview ||
+                                  hubReviewSchoolName.trim().length < 3
+                                }
+                                onClick={async () => {
+                                  setHubSchoolReviewFeedback(null);
+                                  setIsSubmittingHubSchoolReview(true);
+                                  try {
+                                    const res = await submitMissingSchoolReviewRequest({
+                                      requestedSchoolName: hubReviewSchoolName,
+                                      cityOrLocation: hubReviewCity,
+                                      studentFullName: editProfileName || builderProfile.displayName,
+                                    });
+                                    setHubSchoolReviewFeedback({
+                                      type: 'success',
+                                      text: res.message,
+                                    });
+                                    setHubReviewSchoolName('');
+                                    setHubReviewCity('');
+                                  } catch (err) {
+                                    setHubSchoolReviewFeedback({
+                                      type: 'error',
+                                      text:
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Could not submit school review request.',
+                                    });
+                                  } finally {
+                                    setIsSubmittingHubSchoolReview(false);
+                                  }
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-[#FFF025] text-black text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                {isSubmittingHubSchoolReview ? 'Sending...' : 'Submit School Review'}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>

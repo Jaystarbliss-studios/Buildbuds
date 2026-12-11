@@ -425,15 +425,29 @@ export const SUPPORT_CONTACT_EMAIL = 'jaystarblissstudios@gmail.com';
 export const SUPPORT_WHATSAPP_DISPLAY = '+2347077638925';
 export const SUPPORT_WHATSAPP_URL = 'https://wa.me/2347077638925';
 
-export const DEFAULT_REGISTERED_SCHOOLS: string[] = [
-  'Jaystarbliss Dynamic Academy',
-  'Jaystarbliss Studios School',
-  'Beacon Crest School',
-  'Horizon Tech Academy',
-  'Lincoln Middle School',
-  'Westfield High School',
-  'Riverdale STEM Academy',
-];
+/**
+ * @deprecated Official affiliated schools come strictly from synchronized Jaystarbliss Studios records (`officialSchools`).
+ * Static fallback schools are intentionally empty so unverified/custom schools never leak into dropdowns.
+ */
+export const DEFAULT_REGISTERED_SCHOOLS: string[] = [];
+
+export type SchoolReviewRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface SchoolReviewRequest {
+  id: string;
+  uid: string;
+  requesterEmail: string;
+  requestedSchoolName: string;
+  cityOrLocation?: string;
+  studentFullName?: string;
+  notes?: string;
+  status: SchoolReviewRequestStatus;
+  adminNote?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface RegisteredSchoolsDoc {
   schools: string[];

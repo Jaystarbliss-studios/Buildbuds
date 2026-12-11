@@ -19,7 +19,6 @@ import {
   StudentAccessRequest,
   StudentAccessStatus,
   JAYSTARBLISS_PROGRAMMES,
-  DEFAULT_REGISTERED_SCHOOLS,
   SUPPORT_CONTACT_EMAIL,
   SUPPORT_WHATSAPP_DISPLAY,
   SUPPORT_WHATSAPP_URL,
@@ -28,8 +27,14 @@ import {
   submitStudentAccessApplication,
   subscribeToRegisteredSchools,
   normalizeRegisteredSchoolsList,
+  classifyUserSchoolStatus,
   isPlaceholderSchoolName,
 } from '../utils/communityService.ts';
+import {
+  submitMissingSchoolReviewRequest,
+  subscribeToOfficialAffiliatedSchools,
+} from '../utils/ecosystemClient.ts';
+import type { OfficialAffiliatedSchool } from '../types/ecosystem.ts';
 
 interface StudentAccessPageProps {
   currentUser: User | null;
@@ -60,27 +65,50 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
   const [programme, setProgramme] = useState(JAYSTARBLISS_PROGRAMMES[0]);
   const [studentReference, setStudentReference] = useState('');
   const [confirmedDeclaration, setConfirmedDeclaration] = useState(false);
-  const [registeredSchools, setRegisteredSchools] = useState<string[]>(DEFAULT_REGISTERED_SCHOOLS);
+  const [registeredSchools, setRegisteredSchools] = useState<string[]>([]);
+  const [officialSchools, setOfficialSchools] = useState<OfficialAffiliatedSchool[]>([]);
 
   const [isEditingExisting, setIsEditingExisting] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
+  // Missing-School Review Request inline panel
+  const [showReviewReqForm, setShowReviewReqForm] = useState(false);
+  const [reviewSchoolName, setReviewSchoolName] = useState('');
+  const [reviewCity, setReviewCity] = useState('');
+  const [reviewNotes, setReviewNotes] = useState('');
+  const [isSubmittingReviewReq, setIsSubmittingReviewReq] = useState(false);
+  const [reviewReqNotice, setReviewReqNotice] = useState<string | null>(null);
+  const [reviewReqError, setReviewReqError] = useState<string | null>(null);
+
   useEffect(() => {
     const unsub = subscribeToRegisteredSchools((schools) => {
       setRegisteredSchools(schools);
     });
-    return () => unsub();
+    const unsubOfficial = subscribeToOfficialAffiliatedSchools((records) => {
+      setOfficialSchools(records);
+    });
+    return () => {
+      unsub();
+      unsubOfficial();
+    };
   }, []);
 
   const availableSchoolOptions = React.useMemo(() => {
-    return normalizeRegisteredSchoolsList(registeredSchools, [
-      existingRequest?.schoolName,
-      builderProfile?.schoolName,
-      schoolName,
-    ]);
-  }, [registeredSchools, existingRequest?.schoolName, builderProfile?.schoolName, schoolName]);
+    return normalizeRegisteredSchoolsList(registeredSchools);
+  }, [registeredSchools]);
+
+  const recordedSchoolStatus = React.useMemo(() => {
+    const raw =
+      (existingRequest?.schoolName && !isPlaceholderSchoolName(existingRequest.schoolName)
+        ? existingRequest.schoolName
+        : '') ||
+      (builderProfile?.schoolName && !isPlaceholderSchoolName(builderProfile.schoolName)
+        ? builderProfile.schoolName
+        : '');
+    return classifyUserSchoolStatus(raw, officialSchools);
+  }, [existingRequest?.schoolName, builderProfile?.schoolName, officialSchools]);
 
   useEffect(() => {
     if (existingRequest) {
@@ -88,7 +116,10 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
       const existingSchool = !isPlaceholderSchoolName(existingRequest.schoolName)
         ? existingRequest.schoolName
         : '';
-      setSchoolName(existingSchool || '');
+      const activeMatch = availableSchoolOptions.find(
+        (s) => s.toLowerCase() === existingSchool.trim().toLowerCase()
+      );
+      setSchoolName(activeMatch || '');
       setGradeLevel(existingRequest.gradeLevel || 'Grade 8 / JSS 2');
       setProgramme(existingRequest.programme || JAYSTARBLISS_PROGRAMMES[0]);
       setStudentReference(existingRequest.studentReference || '');
@@ -98,10 +129,37 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
       const profSchool = !isPlaceholderSchoolName(builderProfile?.schoolName)
         ? builderProfile?.schoolName || ''
         : '';
-      setSchoolName(profSchool);
+      const activeMatch = availableSchoolOptions.find(
+        (s) => s.toLowerCase() === profSchool.trim().toLowerCase()
+      );
+      setSchoolName(activeMatch || '');
       setGradeLevel(builderProfile?.gradeLevel || 'Grade 8 / JSS 2');
     }
-  }, [existingRequest, builderProfile, currentUser]);
+  }, [existingRequest, builderProfile, currentUser, availableSchoolOptions]);
+
+  const handleSubmitMissingSchoolReview = async () => {
+    setReviewReqError(null);
+    setReviewReqNotice(null);
+    setIsSubmittingReviewReq(true);
+    try {
+      const res = await submitMissingSchoolReviewRequest({
+        requestedSchoolName: reviewSchoolName,
+        cityOrLocation: reviewCity,
+        studentFullName: fullName,
+        notes: reviewNotes,
+      });
+      setReviewReqNotice(res.message);
+      setReviewSchoolName('');
+      setReviewCity('');
+      setReviewNotes('');
+    } catch (err) {
+      setReviewReqError(
+        err instanceof Error ? err.message : 'Could not send school review request.'
+      );
+    } finally {
+      setIsSubmittingReviewReq(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -413,32 +471,99 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
                   onChange={(e) => setSchoolName(e.target.value)}
                   className="w-full px-3.5 py-2.5 text-sm font-bold rounded-xl border-2 border-black bg-white text-black focus:outline-none focus:ring-2 focus:ring-[#FFF025]"
                 >
-                  <option value="">Select your registered school...</option>
+                  <option value="">
+                    {availableSchoolOptions.length === 0
+                      ? 'Official Jaystarbliss schools syncing...'
+                      : 'Select your official Jaystarbliss school...'}
+                  </option>
                   {availableSchoolOptions.map((school) => (
                     <option key={school} value={school}>
                       {school}
                     </option>
                   ))}
                 </select>
-                <p className="mt-1.5 text-[11px] font-medium text-slate-700 leading-relaxed">
-                  Don&apos;t see your school name listed? Contact our support at{' '}
-                  <a
-                    href={`mailto:${SUPPORT_CONTACT_EMAIL}`}
-                    className="font-bold text-black underline hover:text-[#B11469]"
+                {recordedSchoolStatus.state !== 'none' && recordedSchoolStatus.state !== 'active' && (
+                  <div className="mt-2 p-2.5 rounded-xl border-2 border-amber-600 bg-amber-50 text-[11px] text-amber-950 font-semibold">
+                    Previous recorded school: <strong>{recordedSchoolStatus.cleanName}</strong> (
+                    {recordedSchoolStatus.state === 'suspended'
+                      ? 'currently suspended by Jaystarbliss Studios'
+                      : recordedSchoolStatus.state === 'deaffiliated'
+                        ? 'no longer affiliated'
+                        : 'not yet verified in official Jaystarbliss directory'}
+                    ). Please select an active official school above or submit a school review request.
+                  </div>
+                )}
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-medium text-slate-700">
+                  <span>Don&apos;t see your school listed?</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowReviewReqForm((prev) => !prev)}
+                    className="font-black text-[#B11469] underline cursor-pointer"
                   >
-                    {SUPPORT_CONTACT_EMAIL}
-                  </a>{' '}
-                  or{' '}
-                  <a
-                    href={SUPPORT_WHATSAPP_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="font-bold text-black underline hover:text-[#B11469]"
-                  >
-                    {SUPPORT_WHATSAPP_DISPLAY} on WhatsApp
-                  </a>{' '}
-                  for more details.
-                </p>
+                    {showReviewReqForm ? 'Hide Review Request Form' : 'Request School Onboarding Review'}
+                  </button>
+                  <span>
+                    or contact{' '}
+                    <a
+                      href={`mailto:${SUPPORT_CONTACT_EMAIL}`}
+                      className="font-bold text-black underline hover:text-[#B11469]"
+                    >
+                      {SUPPORT_CONTACT_EMAIL}
+                    </a>{' '}
+                    /{' '}
+                    <a
+                      href={SUPPORT_WHATSAPP_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-bold text-black underline hover:text-[#B11469]"
+                    >
+                      WhatsApp {SUPPORT_WHATSAPP_DISPLAY}
+                    </a>
+                    .
+                  </span>
+                </div>
+                {showReviewReqForm && (
+                  <div className="mt-3 p-3.5 rounded-xl border-2 border-black bg-[#FFFDF5] space-y-2.5">
+                    <div className="text-xs font-black text-black">
+                      Request Official School Onboarding Review
+                    </div>
+                    <input
+                      type="text"
+                      value={reviewSchoolName}
+                      onChange={(e) => setReviewSchoolName(e.target.value)}
+                      placeholder="Official school name *"
+                      className="w-full px-3 py-2 text-xs font-semibold rounded-lg border-2 border-black bg-white text-black"
+                    />
+                    <input
+                      type="text"
+                      value={reviewCity}
+                      onChange={(e) => setReviewCity(e.target.value)}
+                      placeholder="City / location (optional)"
+                      className="w-full px-3 py-2 text-xs font-semibold rounded-lg border-2 border-black bg-white text-black"
+                    />
+                    <input
+                      type="text"
+                      value={reviewNotes}
+                      onChange={(e) => setReviewNotes(e.target.value)}
+                      placeholder="Notes for Jaystarbliss admin (optional)"
+                      className="w-full px-3 py-2 text-xs font-semibold rounded-lg border-2 border-black bg-white text-black"
+                    />
+                    {reviewReqError && (
+                      <p className="text-[11px] font-bold text-rose-700">{reviewReqError}</p>
+                    )}
+                    {reviewReqNotice && (
+                      <p className="text-[11px] font-bold text-emerald-800">{reviewReqNotice}</p>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isSubmittingReviewReq || reviewSchoolName.trim().length < 3}
+                      onClick={handleSubmitMissingSchoolReview}
+                      className="px-3.5 py-2 rounded-lg border-2 border-black bg-[#FFF025] text-black text-xs font-black cursor-pointer disabled:opacity-50"
+                    >
+                      {isSubmittingReviewReq ? 'Submitting...' : 'Submit School Review Request'}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div>

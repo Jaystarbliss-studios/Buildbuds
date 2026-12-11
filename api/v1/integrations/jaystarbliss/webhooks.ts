@@ -5,12 +5,13 @@ import {
   ECOSYSTEM_API_VERSION,
   extractRawBodyString,
   JAYSTARBLISS_SERVICE_ID,
-  verifyServiceRequestSignaturePersistent,
+  verifyWebhookSignaturePersistent,
 } from '../../../_lib/ecosystemSecurity.ts';
 import {
   markVerifiedJaystarblissCommunication,
   normalizeOfficialSchoolRecord,
   recordIntegrationDiagnostic,
+  recordIntegrationFailureCounter,
 } from '../../../_lib/jaystarblissClient.ts';
 import {
   adminGetDoc,
@@ -127,7 +128,8 @@ function sanitizeEventDocId(eventId: string): string {
 /**
  * Signed Webhook Receiver for Jaystarbliss Studios Ecosystem Sync Events (V1.1).
  * Route: POST /api/v1/integrations/jaystarbliss/webhooks
- * Supported canonical events:
+ * Auth: Dedicated 6-line webhook HMAC (`TIMESTAMP\nNONCE\nEVENT_ID\nSERVICE_ID\nKEY_ID\nSHA256`) + `v1=<hex>`
+ * Supported canonical events (11+):
  * - school.approved (and legacy alias school.created) | school.updated | school.suspended | school.deaffiliated | school.reactivated
  * - student.entitlement_updated | student.suspended | student.revoked | student.entitlement_restored | student.session.logout
  * - showcase.status_updated
@@ -149,22 +151,28 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   const rawBody = extractRawBodyString(req);
-  const sigCheck = await verifyServiceRequestSignaturePersistent({
+  const sigCheck = await verifyWebhookSignaturePersistent({
     headers: req.headers,
-    method: 'POST',
-    path: '/api/v1/integrations/jaystarbliss/webhooks',
     rawBody,
     expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     replayNamespace: 'jbs_webhook',
   });
 
   if (!sigCheck.valid) {
+    const errMsg = sigCheck.error || 'Rejected webhook with invalid or replayed HMAC signature.';
     await recordIntegrationDiagnostic({
       category: 'webhook',
       action: 'receive_webhook',
       status: 'denied',
       httpStatus: 401,
-      message: sigCheck.error || 'Rejected webhook with invalid or replayed HMAC signature.',
+      message: errMsg,
+    });
+    await recordIntegrationFailureCounter({
+      counterField: 'failedWebhookCount',
+      extraFields: {
+        lastWebhookError: errMsg,
+        lastWebhookErrorAt: new Date().toISOString(),
+      },
     });
     return res.status(401).json({ error: sigCheck.error || 'Invalid webhook signature.' });
   }
@@ -177,21 +185,48 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const envelopeCheck = parseCanonicalWebhookEnvelope(rawBody);
   if (!envelopeCheck.valid || !envelopeCheck.envelope) {
-    return res.status(400).json({ error: envelopeCheck.error || 'Invalid webhook envelope.' });
+    const errMsg = envelopeCheck.error || 'Invalid webhook envelope.';
+    await recordIntegrationFailureCounter({
+      counterField: 'failedWebhookCount',
+      extraFields: {
+        lastWebhookError: errMsg,
+        lastWebhookErrorAt: new Date().toISOString(),
+      },
+    });
+    return res.status(400).json({ error: errMsg });
   }
 
-  const { eventId, eventType, payload, occurredAt } = envelopeCheck.envelope;
+  const { eventId, eventType, payload, occurredAt, idempotencyKey, entityId } =
+    envelopeCheck.envelope;
+
+  if (sigCheck.eventId && sigCheck.eventId !== eventId) {
+    const mismatchErr = `Signed X-JBS-Event-Id "${sigCheck.eventId}" does not match envelope eventId "${eventId}".`;
+    await recordIntegrationFailureCounter({
+      counterField: 'failedWebhookCount',
+      extraFields: {
+        lastWebhookError: mismatchErr,
+        lastWebhookErrorAt: new Date().toISOString(),
+      },
+    });
+    return res.status(400).json({ error: mismatchErr });
+  }
+
+  const deliveryId = sigCheck.deliveryId || '';
   const safeEventDocId = sanitizeEventDocId(eventId);
   const nowIso = new Date().toISOString();
 
   // Persistent eventId deduplication check (written ONLY after critical writes succeed)
   const existingEventSnap = await adminGetDoc(`integrationProcessedEvents/${safeEventDocId}`);
   if (existingEventSnap.exists) {
-    await markVerifiedJaystarblissCommunication({ lastWebhookReceivedAt: nowIso });
+    await markVerifiedJaystarblissCommunication({
+      lastWebhookReceivedAt: nowIso,
+      lastWebhookSuccessAt: nowIso,
+    });
     return res.status(200).json({
       received: true,
       deduplicated: true,
       eventId,
+      deliveryId,
       eventType,
     });
   }
@@ -199,6 +234,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const markEventProcessed = async (summary: Record<string, unknown>) => {
     await adminSetDoc(`integrationProcessedEvents/${safeEventDocId}`, {
       eventId,
+      deliveryId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(entityId ? { envelopeEntityId: entityId } : {}),
       eventType,
       occurredAt,
       processedAt: nowIso,
@@ -221,12 +259,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           ? 'suspended'
           : eventType === 'school.deaffiliated'
             ? 'deaffiliated'
-            : eventType === 'school.reactivated' || eventType === 'school.approved'
+            : eventType === 'school.reactivated' ||
+                eventType === 'school.approved' ||
+                eventType === 'school.created'
               ? 'active'
               : String(payload.affiliationStatus || 'active');
 
       const normalized = normalizeOfficialSchoolRecord({
-        id: String(payload.id || payload.schoolId || envelopeCheck.envelope.entityId || ''),
+        id: String(payload.id || payload.schoolId || entityId || ''),
         name: String(payload.name || payload.schoolName || ''),
         logoUrl: typeof payload.logoUrl === 'string' ? payload.logoUrl : undefined,
         location: typeof payload.location === 'string' ? payload.location : undefined,
@@ -247,8 +287,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       await markEventProcessed({ entityType: 'school', entityId: normalized.id });
       await markVerifiedJaystarblissCommunication({
         lastWebhookReceivedAt: nowIso,
+        lastWebhookSuccessAt: nowIso,
         lastSchoolSyncAt: nowIso,
         lastSchoolSyncStatus: 'success',
+        lastSchoolSyncError: null,
       });
 
       await recordIntegrationDiagnostic({
@@ -256,11 +298,17 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         action: eventType,
         status: 'success',
         httpStatus: 200,
-        correlationId: eventId,
+        correlationId: deliveryId || eventId,
         message: `Processed ${eventType} for official school "${normalized.name}" (${normalized.affiliationStatus}).`,
       });
 
-      return res.status(200).json({ received: true, eventId, eventType, schoolId: normalized.id });
+      return res.status(200).json({
+        received: true,
+        eventId,
+        deliveryId,
+        eventType,
+        schoolId: normalized.id,
+      });
     }
 
     // 2. Student Entitlement, Restoration, Suspension/Revocation & Logout Events
@@ -272,7 +320,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       eventType === 'student.session.logout'
     ) {
       const jaystarblissStudentId = String(
-        payload.jaystarblissStudentId || envelopeCheck.envelope.entityId || ''
+        payload.jaystarblissStudentId || entityId || ''
       ).trim();
       if (!jaystarblissStudentId) {
         return res.status(400).json({ error: 'jaystarblissStudentId is required.' });
@@ -285,11 +333,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           entityId: jaystarblissStudentId,
           ignored: true,
         });
-        await markVerifiedJaystarblissCommunication({ lastWebhookReceivedAt: nowIso });
+        await markVerifiedJaystarblissCommunication({
+          lastWebhookReceivedAt: nowIso,
+          lastWebhookSuccessAt: nowIso,
+        });
         return res.status(200).json({
           received: true,
           ignored: true,
           eventId,
+          deliveryId,
           eventType,
           reason: 'Student is not yet linked in Build Buds.',
         });
@@ -308,17 +360,26 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           { merge: true }
         );
         await markEventProcessed({ entityType: 'student', entityId: buildBudsUid });
-        await markVerifiedJaystarblissCommunication({ lastWebhookReceivedAt: nowIso });
+        await markVerifiedJaystarblissCommunication({
+          lastWebhookReceivedAt: nowIso,
+          lastWebhookSuccessAt: nowIso,
+        });
         await recordIntegrationDiagnostic({
           category: 'webhook',
           action: eventType,
           status: 'success',
           httpStatus: 200,
           actorUid: buildBudsUid,
-          correlationId: eventId,
+          correlationId: deliveryId || eventId,
           message: `Recorded Jaystarbliss global session logout marker for linked student.`,
         });
-        return res.status(200).json({ received: true, eventId, eventType, buildBudsUid });
+        return res.status(200).json({
+          received: true,
+          eventId,
+          deliveryId,
+          eventType,
+          buildBudsUid,
+        });
       }
 
       const requestedStatus: StudentEntitlementState =
@@ -374,13 +435,27 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
       await adminSetDoc(`jaystarblissIdentityLinks/${buildBudsUid}`, linkUpdate, { merge: true });
 
-      // Reflect revocation/suspension/restoration immediately in Private Hub membership collection
+      // Reflect revocation/suspension/restoration immediately in Private Hub membership & users profile
       if (safeStatus === 'suspended_or_revoked' || !privateHubAccess) {
+        const revokedMembershipStatus =
+          eventType === 'student.suspended' || safeStatus === 'suspended_or_revoked'
+            ? 'suspended'
+            : 'revoked';
         await adminSetDoc(
           `communityMemberships/${buildBudsUid}`,
           {
             uid: buildBudsUid,
-            status: safeStatus === 'suspended_or_revoked' ? 'suspended' : 'revoked',
+            status: revokedMembershipStatus,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+        await adminSetDoc(
+          `users/${buildBudsUid}`,
+          {
+            isApprovedStudent: false,
+            studentAccessStatus:
+              eventType === 'student.suspended' ? 'suspended' : 'rejected',
             updatedAt: nowIso,
           },
           { merge: true }
@@ -393,6 +468,26 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
             status: 'approved',
             approvedBy: 'jaystarbliss_webhook',
             approvedAt: nowIso,
+            ...(typeof payload.schoolName === 'string' ? { schoolName: payload.schoolName } : {}),
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+        await adminSetDoc(
+          `users/${buildBudsUid}`,
+          {
+            accountType: 'student',
+            isApprovedStudent: true,
+            studentAccessStatus: 'approved',
+            ...(typeof payload.schoolName === 'string' && payload.schoolName.trim()
+              ? {
+                  schoolName: payload.schoolName.trim(),
+                  ...(typeof payload.schoolId === 'string' && payload.schoolId.trim()
+                    ? { schoolId: payload.schoolId.trim() }
+                    : {}),
+                  schoolNameVerified: true,
+                }
+              : {}),
             updatedAt: nowIso,
           },
           { merge: true }
@@ -400,7 +495,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       }
 
       await markEventProcessed({ entityType: 'student', entityId: buildBudsUid, status: safeStatus });
-      await markVerifiedJaystarblissCommunication({ lastWebhookReceivedAt: nowIso });
+      await markVerifiedJaystarblissCommunication({
+        lastWebhookReceivedAt: nowIso,
+        lastWebhookSuccessAt: nowIso,
+      });
 
       await recordIntegrationDiagnostic({
         category: 'webhook',
@@ -408,13 +506,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         status: 'success',
         httpStatus: 200,
         actorUid: buildBudsUid,
-        correlationId: eventId,
+        correlationId: deliveryId || eventId,
         message: `Updated entitlement for linked student (${safeStatus}, privateHubAccess: ${privateHubAccess}).`,
       });
 
       return res.status(200).json({
         received: true,
         eventId,
+        deliveryId,
         eventType,
         buildBudsUid,
         status: safeStatus,
@@ -424,9 +523,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
     // 3. Showcase Editorial Review Status Updates
     if (eventType === 'showcase.status_updated') {
-      const externalSubmissionId = String(
-        payload.submissionId || envelopeCheck.envelope.entityId || ''
-      ).trim();
+      const externalSubmissionId = String(payload.submissionId || entityId || '').trim();
       const sourceProjectId = String(
         payload.sourceProjectId || payload.buildBudsProjectId || ''
       ).trim();
@@ -476,35 +573,54 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
       await adminSetDoc(`jaystarblissShowcaseForwards/${forwardDocId}`, patch, { merge: true });
       await markEventProcessed({ entityType: 'showcase', entityId: forwardDocId, status: nextStatus });
-      await markVerifiedJaystarblissCommunication({ lastWebhookReceivedAt: nowIso });
+      await markVerifiedJaystarblissCommunication({
+        lastWebhookReceivedAt: nowIso,
+        lastWebhookSuccessAt: nowIso,
+      });
 
       await recordIntegrationDiagnostic({
         category: 'webhook',
         action: eventType,
         status: 'success',
         httpStatus: 200,
-        correlationId: eventId,
+        correlationId: deliveryId || eventId,
         message: `Updated showcase forward ${forwardDocId} to "${nextStatus}".`,
       });
 
       return res.status(200).json({
         received: true,
         eventId,
+        deliveryId,
         eventType,
         forwardDocId,
         status: nextStatus,
       });
     }
 
+    await recordIntegrationFailureCounter({
+      counterField: 'failedWebhookCount',
+      extraFields: {
+        lastWebhookError: `Unsupported webhook eventType "${eventType}".`,
+        lastWebhookErrorAt: nowIso,
+      },
+    });
     return res.status(400).json({ error: `Unsupported webhook eventType "${eventType}".` });
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Webhook processing error.';
     await recordIntegrationDiagnostic({
       category: 'webhook',
       action: eventType,
       status: 'failed',
       httpStatus: 500,
-      correlationId: eventId,
-      message: err instanceof Error ? err.message : 'Webhook processing error.',
+      correlationId: deliveryId || eventId,
+      message: errMsg,
+    });
+    await recordIntegrationFailureCounter({
+      counterField: 'failedWebhookCount',
+      extraFields: {
+        lastWebhookError: errMsg,
+        lastWebhookErrorAt: nowIso,
+      },
     });
     return res.status(500).json({ error: 'Internal error processing webhook.' });
   }

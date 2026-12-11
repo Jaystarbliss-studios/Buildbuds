@@ -76,6 +76,21 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     return res.status(400).json({ error: redirectCheck.error || 'Invalid SSO redirect URI.' });
   }
 
+  if (!isFirestoreAdminConfigured()) {
+    await recordIntegrationDiagnostic({
+      category: 'sso',
+      action: 'sso_start',
+      status: 'not_configured',
+      httpStatus: 503,
+      message: 'SSO start blocked (fail-closed): FB_ADMIN_SERVICE_ACCOUNT_JSON is not configured.',
+    });
+    return res.status(503).json({
+      error:
+        'Build Buds SSO challenge store is unavailable while Firebase Admin credentials are not configured.',
+      configured: false,
+    });
+  }
+
   const nonce = crypto.randomBytes(20).toString('hex');
   // Preserve full-length cryptographic signed state token (never truncated)
   const stateToken = createSignedSsoStateToken({
@@ -85,22 +100,30 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     ttlSeconds: 300,
   });
 
-  if (isFirestoreAdminConfigured()) {
-    const nowIso = new Date().toISOString();
-    const expiresAtIso = new Date(Date.now() + 300_000).toISOString();
-    try {
-      await adminSetDoc(`ssoChallenges/${nonce}`, {
-        nonce,
-        stateSha256: crypto.createHash('sha256').update(stateToken).digest('hex'),
-        redirectUri: redirectCheck.normalized,
-        returnTo: safeReturnTo,
-        used: false,
-        createdAt: nowIso,
-        expiresAt: expiresAtIso,
-      });
-    } catch {
-      // Signed state + replay cache still protects the handoff
-    }
+  const nowIso = new Date().toISOString();
+  const expiresAtIso = new Date(Date.now() + 300_000).toISOString();
+  try {
+    await adminSetDoc(`ssoChallenges/${nonce}`, {
+      nonce,
+      stateSha256: crypto.createHash('sha256').update(stateToken).digest('hex'),
+      redirectUri: redirectCheck.normalized,
+      returnTo: safeReturnTo,
+      used: false,
+      createdAt: nowIso,
+      expiresAt: expiresAtIso,
+    });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Failed to persist SSO challenge.';
+    await recordIntegrationDiagnostic({
+      category: 'sso',
+      action: 'sso_start',
+      status: 'failed',
+      httpStatus: 503,
+      message: `SSO start aborted (fail-closed): ${errMsg}`,
+    });
+    return res.status(503).json({
+      error: 'Unable to initialize a verifiable SSO challenge right now. Please try again shortly.',
+    });
   }
 
   const authorizeUrl = new URL(cfg.ssoAuthorizeUrl);

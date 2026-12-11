@@ -49,8 +49,6 @@ import {
   ChallengePublishStatus,
   ChallengeSkillLevel,
   ChallengeResourceLink,
-  DEFAULT_REGISTERED_SCHOOLS,
-  RegisteredSchoolsDoc,
   FeedbackCategory,
   FeedbackStatus,
   FeedbackSubmission,
@@ -58,6 +56,8 @@ import {
   FEEDBACK_STATUS_LABELS,
   CommunityContributionStats,
   ContributionEvent,
+  SchoolReviewRequest,
+  SchoolReviewRequestStatus,
 } from '../types/community.ts';
 import {
   filterProfanity,
@@ -72,7 +72,10 @@ import {
   submitShowcaseViaTrustedBackend,
   subscribeToOfficialAffiliatedSchools,
 } from './ecosystemClient.ts';
-import type { CloudinaryUploadPurpose } from '../types/ecosystem.ts';
+import type {
+  CloudinaryUploadPurpose,
+  OfficialAffiliatedSchool,
+} from '../types/ecosystem.ts';
 
 export type ContributionAwardApiPayload =
   | {
@@ -623,20 +626,34 @@ export async function togglePublicPostReaction(
   const postRef = doc(db, 'publicPosts', postId);
   const reactionRef = doc(db, 'publicPosts', postId, 'reactions', currentUser.uid);
 
+    const existingSnap = await getDoc(postRef);
+    if (!existingSnap.exists()) {
+      const seedMatch = INITIAL_PUBLIC_COMMUNITY_POSTS.find((p) => p.id === postId);
+      if (seedMatch) {
+        // Unpersisted client preview seed post: compute transition purely locally without creating publicPosts/*
+        const reactionSnap = await getDoc(reactionRef).catch(() => null);
+        const existingTypes: PublicReactionType[] =
+          reactionSnap && reactionSnap.exists()
+            ? ((reactionSnap.data() as PublicReactionDoc).types || [])
+            : [];
+        const localRes = computeSinglePostReactionTransition(
+          seedMatch.reactionCounts,
+          existingTypes,
+          reactionType
+        );
+        return { added: localRes.added, updatedTypes: localRes.updatedTypes };
+      }
+      throw new Error('Post no longer exists.');
+    }
+
   const txResult = await runTransaction(db, async (tx) => {
     const postSnap = await tx.get(postRef);
     const reactionSnap = await tx.get(reactionRef);
 
-    let postData: PublicPost;
-    if (postSnap.exists()) {
-      postData = postSnap.data() as PublicPost;
-    } else {
-      const seedMatch = INITIAL_PUBLIC_COMMUNITY_POSTS.find((p) => p.id === postId);
-      if (!seedMatch) {
-        throw new Error('Post no longer exists.');
-      }
-      postData = { ...seedMatch };
+    if (!postSnap.exists()) {
+      throw new Error('Post no longer exists.');
     }
+    const postData = postSnap.data() as PublicPost;
 
     const existingTypes: PublicReactionType[] = reactionSnap.exists()
       ? ((reactionSnap.data() as PublicReactionDoc).types || [])
@@ -662,20 +679,11 @@ export async function togglePublicPostReaction(
       updatedAt: nowIso,
     });
 
-    if (postSnap.exists()) {
-      tx.update(postRef, {
-        reactionCounts: currentCounts,
-        totalReactions,
-        updatedAt: nowIso,
-      });
-    } else {
-      tx.set(postRef, {
-        ...postData,
-        reactionCounts: currentCounts,
-        totalReactions,
-        updatedAt: nowIso,
-      });
-    }
+    tx.update(postRef, {
+      reactionCounts: currentCounts,
+      totalReactions,
+      updatedAt: nowIso,
+    });
 
     return { added, updatedTypes, authorId: postData.authorId, postTitle: postData.title };
   });
@@ -747,32 +755,23 @@ export async function addPublicPostComment(params: {
 
   await runTransaction(db, async (tx) => {
     const postSnap = await tx.get(postRef);
-    let postData: PublicPost;
-    if (postSnap.exists()) {
-      postData = postSnap.data() as PublicPost;
-    } else {
-      const seedMatch = INITIAL_PUBLIC_COMMUNITY_POSTS.find((p) => p.id === params.postId);
-      if (!seedMatch) {
-        throw new Error('Post not found.');
-      }
-      postData = { ...seedMatch };
+    if (!postSnap.exists()) {
+      const isSeed = INITIAL_PUBLIC_COMMUNITY_POSTS.some((p) => p.id === params.postId);
+      throw new Error(
+        isSeed
+          ? 'This sample showcase post is read-only until published to the community database by an administrator.'
+          : 'Post not found.'
+      );
     }
+    const postData = postSnap.data() as PublicPost;
     postAuthorId = postData.authorId;
     postTitle = postData.title;
 
     tx.set(commentRef, newComment);
-    if (postSnap.exists()) {
-      tx.update(postRef, {
-        commentCount: (postData.commentCount || 0) + 1,
-        updatedAt: nowIso,
-      });
-    } else {
-      tx.set(postRef, {
-        ...postData,
-        commentCount: (postData.commentCount || 0) + 1,
-        updatedAt: nowIso,
-      });
-    }
+    tx.update(postRef, {
+      commentCount: (postData.commentCount || 0) + 1,
+      updatedAt: nowIso,
+    });
   });
 
   if (
@@ -2804,7 +2803,7 @@ export async function deleteCommunityChallenge(challengeId: string): Promise<voi
 }
 
 // ===============================================================
-// Registered Schools Configuration (`community_settings/schools`)
+// Official Jaystarbliss School Directory (`officialSchools` only)
 // ===============================================================
 
 const PLACEHOLDER_SCHOOL_NAMES = new Set([
@@ -2830,216 +2829,131 @@ export function isPlaceholderSchoolName(name?: string | null): boolean {
 }
 
 /**
- * Pure helper that normalizes, deduplicates, and merges configured registered schools
- * with optional extra school names so no student's real school is missing from dropdowns.
+ * Normalizes and deduplicates active official schools synced from Jaystarbliss Studios.
+ * Never falls back to static demo schools and never injects arbitrary user-typed strings into dropdowns.
  */
-export function normalizeRegisteredSchoolsList(
-  configuredSchools?: string[],
-  extraSchoolNames?: Array<string | undefined | null>
-): string[] {
-  const baseList =
-    Array.isArray(configuredSchools) && configuredSchools.length > 0
-      ? configuredSchools
-      : DEFAULT_REGISTERED_SCHOOLS;
+export function normalizeRegisteredSchoolsList(officialSchools?: string[]): string[] {
+  if (!Array.isArray(officialSchools) || officialSchools.length === 0) {
+    return [];
+  }
 
   const seenLower = new Set<string>();
   const result: string[] = [];
 
-  const pushIfValid = (raw?: string | null) => {
+  for (const raw of officialSchools) {
     const clean = String(raw || '').trim().replace(/\s+/g, ' ');
     if (!clean || clean.length < 2 || isPlaceholderSchoolName(clean)) {
-      return;
+      continue;
     }
     const lower = clean.toLowerCase();
-    if (seenLower.has(lower)) return;
+    if (seenLower.has(lower)) continue;
     seenLower.add(lower);
     result.push(clean);
-  };
-
-  for (const s of baseList) {
-    pushIfValid(s);
-  }
-  if (Array.isArray(extraSchoolNames)) {
-    for (const s of extraSchoolNames) {
-      pushIfValid(s);
-    }
   }
 
-  return result;
+  return result.sort((a, b) => a.localeCompare(b));
+}
+
+export interface UserSchoolStatusInfo {
+  state: 'none' | 'active' | 'suspended' | 'deaffiliated' | 'unlisted';
+  cleanName: string;
+  officialRecord?: OfficialAffiliatedSchool;
 }
 
 /**
- * Subscribes in real-time to Official Jaystarbliss Affiliated Schools (`officialSchools`) merged cleanly
- * with Admin-configured Registered Schools (`community_settings/schools`), deduplicated case-insensitively.
+ * Classifies a stored `schoolName` against synchronized `officialSchools` so existing members with
+ * legacy, suspended, or de-affiliated schools see transparent status badges without polluting dropdowns.
+ */
+export function classifyUserSchoolStatus(
+  schoolName: string | undefined | null,
+  officialSchools: OfficialAffiliatedSchool[]
+): UserSchoolStatusInfo {
+  const cleanName = String(schoolName || '').trim().replace(/\s+/g, ' ');
+  if (!cleanName || isPlaceholderSchoolName(cleanName)) {
+    return { state: 'none', cleanName: '' };
+  }
+  const targetLower = cleanName.toLowerCase();
+  const match = officialSchools.find(
+    (s) => s.name.trim().replace(/\s+/g, ' ').toLowerCase() === targetLower
+  );
+  if (!match) {
+    return { state: 'unlisted', cleanName };
+  }
+  return {
+    state:
+      match.affiliationStatus === 'suspended'
+        ? 'suspended'
+        : match.affiliationStatus === 'deaffiliated'
+          ? 'deaffiliated'
+          : 'active',
+    cleanName: match.name,
+    officialRecord: match,
+  };
+}
+
+/**
+ * Subscribes in real-time strictly to active Official Jaystarbliss Affiliated Schools (`officialSchools`).
+ * Local `community_settings/schools` and hardcoded fallbacks are eliminated as school sources.
  */
 export function subscribeToRegisteredSchools(
   callback: (schools: string[]) => void
 ): () => void {
-  let officialActiveNames: string[] = [];
-  let localConfiguredNames: string[] = [...DEFAULT_REGISTERED_SCHOOLS];
-
-  const emitMerged = () => {
-    const merged: string[] = [];
-    const seen = new Set<string>();
-    for (const raw of [...officialActiveNames, ...localConfiguredNames]) {
-      const clean = String(raw || '').trim().replace(/\s+/g, ' ');
-      if (!clean || clean.length < 2 || isPlaceholderSchoolName(clean)) continue;
-      const lower = clean.toLowerCase();
-      if (!seen.has(lower)) {
-        seen.add(lower);
-        merged.push(clean);
-      }
-    }
-    callback(merged.length > 0 ? merged : [...DEFAULT_REGISTERED_SCHOOLS]);
-  };
-
-  const unsubOfficial = subscribeToOfficialAffiliatedSchools((records) => {
-    officialActiveNames = records
+  return subscribeToOfficialAffiliatedSchools((records) => {
+    const activeNames = records
       .filter((r) => r.affiliationStatus === 'active')
       .map((r) => r.name);
-    emitMerged();
+    callback(normalizeRegisteredSchoolsList(activeNames));
   });
+}
 
-  const docRef = doc(db, 'community_settings', 'schools');
-  const unsubLocal = onSnapshot(
-    docRef,
+/**
+ * Admin Action: Subscribe to pending and historical Missing School Review Requests.
+ */
+export function subscribeToSchoolReviewRequests(
+  callback: (requests: SchoolReviewRequest[]) => void
+): () => void {
+  const q = query(
+    collection(db, 'schoolReviewRequests'),
+    orderBy('createdAt', 'desc'),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
     (snap) => {
-      if (snap.exists()) {
-        const data = snap.data() as Partial<RegisteredSchoolsDoc>;
-        if (Array.isArray(data.schools)) {
-          const cleaned = data.schools
-            .map((s) => String(s || '').trim().replace(/\s+/g, ' '))
-            .filter((s) => s.length >= 2 && !isPlaceholderSchoolName(s));
-          localConfiguredNames = cleaned.length > 0 ? cleaned : [...DEFAULT_REGISTERED_SCHOOLS];
-          emitMerged();
-          return;
-        }
-      }
-      localConfiguredNames = [...DEFAULT_REGISTERED_SCHOOLS];
-      emitMerged();
+      const list: SchoolReviewRequest[] = [];
+      snap.forEach((docSnap) => {
+        list.push({ ...(docSnap.data() as SchoolReviewRequest), id: docSnap.id });
+      });
+      callback(list);
     },
     () => {
-      localConfiguredNames = [...DEFAULT_REGISTERED_SCHOOLS];
-      emitMerged();
+      callback([]);
     }
   );
-
-  return () => {
-    unsubOfficial();
-    unsubLocal();
-  };
 }
 
 /**
- * Admin Action: Save the full list of registered schools to `community_settings/schools`.
+ * Admin Action: Update review status on a Missing School Review Request (`schoolReviewRequests/{id}`).
+ * Note: Approving/marking reviewed does NOT add local schools to `officialSchools`; onboarding must
+ * occur in Jaystarbliss Studios and propagate via sync/webhook.
  */
-export async function adminSaveRegisteredSchools(schools: string[]): Promise<string[]> {
+export async function adminUpdateSchoolReviewRequestStatus(params: {
+  requestId: string;
+  status: SchoolReviewRequestStatus;
+  adminNote?: string;
+}): Promise<void> {
   const currentUser = auth.currentUser;
   if (!currentUser || !isSuperAdminUser(currentUser)) {
-    throw new Error('Only authorised administrators can configure registered schools.');
+    throw new Error('Only authorized administrators can update school review requests.');
   }
-
-  const deduped: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of schools) {
-    const clean = String(raw || '').trim().replace(/\s+/g, ' ');
-    if (!clean || clean.length < 2 || isPlaceholderSchoolName(clean)) continue;
-    const lower = clean.toLowerCase();
-    if (!seen.has(lower)) {
-      seen.add(lower);
-      deduped.push(clean);
-    }
-  }
-
   const nowIso = new Date().toISOString();
-  await setDoc(
-    doc(db, 'community_settings', 'schools'),
-    {
-      schools: deduped,
-      updatedBy: currentUser.uid,
-      updatedByEmail: currentUser.email || ADMIN_EMAIL,
-      updatedAt: nowIso,
-    } satisfies RegisteredSchoolsDoc,
-    { merge: true }
-  );
-
-  return deduped;
-}
-
-/**
- * Admin Action: Add a new school to the registered schools dropdown list.
- */
-export async function adminAddRegisteredSchool(
-  schoolName: string,
-  currentSchools: string[]
-): Promise<string[]> {
-  const clean = String(schoolName || '').trim().replace(/\s+/g, ' ');
-  if (!clean || clean.length < 2) {
-    throw new Error('Please enter a valid school name.');
-  }
-  if (isPlaceholderSchoolName(clean)) {
-    throw new Error('Please enter a specific school or academy name.');
-  }
-
-  const next = await adminSaveRegisteredSchools([...currentSchools, clean]);
-
-  try {
-    const currentUser = auth.currentUser;
-    if (currentUser) {
-      await addDoc(collection(db, 'adminAuditLogs'), {
-        action: 'manage_schools',
-        targetUid: 'community_settings/schools',
-        targetEmail: currentUser.email || ADMIN_EMAIL,
-        targetName: clean,
-        adminUid: currentUser.uid,
-        adminEmail: currentUser.email || ADMIN_EMAIL,
-        verifiedAgainstOfficialRecords: true,
-        reason: `Added registered school "${clean}" to student dropdown`,
-        createdAt: new Date().toISOString(),
-      } satisfies AdminAuditLog);
-    }
-  } catch {
-    // Non-blocking audit log
-  }
-
-  return next;
-}
-
-/**
- * Admin Action: Remove a school from the registered schools dropdown list.
- */
-export async function adminRemoveRegisteredSchool(
-  schoolName: string,
-  currentSchools: string[]
-): Promise<string[]> {
-  const targetLower = String(schoolName || '').trim().toLowerCase();
-  const filtered = currentSchools.filter((s) => s.trim().toLowerCase() !== targetLower);
-  if (filtered.length === 0) {
-    throw new Error('At least one registered school must remain in the dropdown list.');
-  }
-
-  const next = await adminSaveRegisteredSchools(filtered);
-
-  try {
-    const currentUser = auth.currentUser;
-    if (currentUser) {
-      await addDoc(collection(db, 'adminAuditLogs'), {
-        action: 'manage_schools',
-        targetUid: 'community_settings/schools',
-        targetEmail: currentUser.email || ADMIN_EMAIL,
-        targetName: schoolName,
-        adminUid: currentUser.uid,
-        adminEmail: currentUser.email || ADMIN_EMAIL,
-        verifiedAgainstOfficialRecords: true,
-        reason: `Removed registered school "${schoolName}" from student dropdown`,
-        createdAt: new Date().toISOString(),
-      } satisfies AdminAuditLog);
-    }
-  } catch {
-    // Non-blocking audit log
-  }
-
-  return next;
+  await updateDoc(doc(db, 'schoolReviewRequests', params.requestId), {
+    status: params.status,
+    adminNote: (params.adminNote || '').trim().slice(0, 400),
+    reviewedBy: currentUser.email || ADMIN_EMAIL,
+    reviewedAt: nowIso,
+    updatedAt: nowIso,
+  });
 }
 
 /**

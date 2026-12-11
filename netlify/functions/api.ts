@@ -12,6 +12,7 @@ import entitlementStatusHandler from '../../api/entitlement/status.ts';
 import postsPublishHandler from '../../api/posts/publish.ts';
 import showcaseSubmitHandler from '../../api/showcase/submit.ts';
 import schoolsSyncHandler from '../../api/schools/sync.ts';
+import schoolsRequestReviewHandler from '../../api/schools/request-review.ts';
 import adminForwardShowcaseHandler from '../../api/admin/forward-showcase.ts';
 import adminSyncForwardStatusHandler from '../../api/admin/sync-forward-status.ts';
 import adminEcosystemStatusHandler from '../../api/admin/ecosystem-status.ts';
@@ -67,6 +68,7 @@ const ROUTES: Record<string, ApiHandler> = {
   'posts/publish': postsPublishHandler as ApiHandler,
   'showcase/submit': showcaseSubmitHandler as ApiHandler,
   'schools/sync': schoolsSyncHandler as ApiHandler,
+  'schools/request-review': schoolsRequestReviewHandler as ApiHandler,
   'admin/forward-showcase': adminForwardShowcaseHandler as ApiHandler,
   'admin/sync-forward-status': adminSyncForwardStatusHandler as ApiHandler,
   'admin/ecosystem-status': adminEcosystemStatusHandler as ApiHandler,

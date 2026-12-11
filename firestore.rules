@@ -35,16 +35,20 @@ service cloud.firestore {
     function isGlobalModeratorUser() {
       return isAuthenticated() &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'member') in ['moderator', 'admin'];
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'member') in ['moderator', 'admin'] &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'active') == 'active';
     }
 
-    function isNotRevokedByJaystarbliss() {
-      return !exists(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)) ||
-        (
-          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') == 'active_private_hub' &&
-          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('privateHubAccess', false) == true &&
-          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('explicitPrivateHubGrant', true) != false
-        );
+    function hasActiveJaystarblissPrivateHubLink() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') == 'active_private_hub' &&
+        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('privateHubAccess', false) == true &&
+        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('explicitPrivateHubGrant', true) != false;
+    }
+
+    function isPublicCommunityMember() {
+      return isAuthenticated() && isNotBanned();
     }
 
     function isApprovedStudent() {
@@ -53,21 +57,9 @@ service cloud.firestore {
           isAdmin() ||
           isGlobalModeratorUser() ||
           (
-            isNotRevokedByJaystarbliss() &&
-            (
-              (exists(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)) &&
-                get(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)).data.status == 'approved') ||
-              (exists(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)) &&
-                get(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)).data.status == 'approved' &&
-                isNotRevokedMembership()) ||
-              (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-                isNotRevokedMembership() &&
-                (
-                  get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isApprovedStudent', false) == true ||
-                  get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('studentAccessStatus', 'none') == 'approved' ||
-                  get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('accountType', 'public') == 'student'
-                ))
-            )
+            hasActiveJaystarblissPrivateHubLink() &&
+            isNotRevokedMembership() &&
+            isActiveUser()
           )
         );
     }
@@ -171,14 +163,23 @@ service cloud.firestore {
       allow create: if (isOwner(userId) &&
         isValidUserProfile(request.resource.data, userId) &&
         (!('status' in request.resource.data) || request.resource.data.status == 'active') &&
-        (request.resource.data.role == 'member' || isAdmin())) ||
+        request.resource.data.role == 'member' &&
+        request.resource.data.get('accountType', 'public') == 'public' &&
+        request.resource.data.get('isApprovedStudent', false) == false &&
+        (!('studentAccessStatus' in request.resource.data) || request.resource.data.studentAccessStatus in ['none', 'not_requested']) &&
+        request.resource.data.get('schoolNameVerified', false) == false &&
+        request.resource.data.get('publishingDisabled', false) == false) ||
         isAdmin();
 
       allow update: if (isOwner(userId) &&
         (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid) &&
-        (!('role' in resource.data) || request.resource.data.role == resource.data.role || isAdmin()) &&
+        request.resource.data.get('role', 'member') == resource.data.get('role', 'member') &&
         request.resource.data.get('status', 'active') == resource.data.get('status', 'active') &&
-        request.resource.data.get('publishingDisabled', false) == resource.data.get('publishingDisabled', false)) ||
+        request.resource.data.get('publishingDisabled', false) == resource.data.get('publishingDisabled', false) &&
+        request.resource.data.get('accountType', 'public') == resource.data.get('accountType', 'public') &&
+        request.resource.data.get('isApprovedStudent', false) == resource.data.get('isApprovedStudent', false) &&
+        request.resource.data.get('studentAccessStatus', 'none') == resource.data.get('studentAccessStatus', 'none') &&
+        request.resource.data.get('schoolNameVerified', false) == resource.data.get('schoolNameVerified', false)) ||
         isAdmin();
 
       allow delete: if isAdmin();
@@ -311,7 +312,7 @@ service cloud.firestore {
     // Hub Channel Unread & Mention Activity Summaries (/channelActivity/{channelId})
     // ===============================================================
     match /channelActivity/{channelId} {
-      allow read: if isAuthenticated();
+      allow read: if isAdmin() || isGlobalModeratorUser() || (isApprovedStudent() && isNotBanned());
       allow create, update: if isApprovedStudent() &&
         isActiveUser() &&
         request.resource.data.channelId is string &&
@@ -331,18 +332,15 @@ service cloud.firestore {
         isAdmin() ||
         isGlobalModeratorUser();
 
-      allow create: if
-        // Allow first-time transaction initialization of official seed posts when reacting/commenting
-        (isAuthenticated() && isNotBanned() && postId.matches('^seed-.*') && request.resource.data.status == 'published') ||
-        isAdmin();
+      allow create: if isAdmin();
 
       allow update: if
         // Allow Moderators & Admins to review, approve, hide, remove, or feature any post
         (isGlobalModeratorUser() &&
           request.resource.data.authorId == resource.data.authorId) ||
-        // Allow authenticated users to update reactionCounts, totalReactions, commentCount, updatedAt
-        (isAuthenticated() &&
-          isNotBanned() &&
+        // Allow public community members to update aggregate reaction/comment counters on published posts
+        (isPublicCommunityMember() &&
+          resource.data.status == 'published' &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactionCounts', 'totalReactions', 'commentCount', 'updatedAt'])) ||
         isAdmin();
 
@@ -430,7 +428,7 @@ service cloud.firestore {
     // Real-Time Presence & Typing (/presence/{userId}) — Student Hub Only
     // ===============================================================
     match /presence/{userId} {
-      allow read: if isAuthenticated();
+      allow read: if isAdmin() || isGlobalModeratorUser() || (isApprovedStudent() && isNotBanned());
       allow create, update: if isOwner(userId) &&
         isApprovedStudent() &&
         isNotBanned() &&
@@ -457,7 +455,7 @@ service cloud.firestore {
     // Community Channels (/community_channels/{channelId})
     // ===============================================================
     match /community_channels/{channelId} {
-      allow read: if isAuthenticated();
+      allow read: if isAdmin() || isGlobalModeratorUser() || (isApprovedStudent() && isNotBanned());
       allow create, delete: if isAdmin();
       allow update: if isAdmin() ||
         (isApprovedStudent() &&
@@ -470,12 +468,15 @@ service cloud.firestore {
     // Channel Sub-Groups & Private Rooms (/community_groups/{groupId})
     // ===============================================================
     match /community_groups/{groupId} {
-      allow read: if isAuthenticated() &&
+      allow read: if isAdmin() ||
+        isGlobalModeratorUser() ||
         (
-          !resource.data.isPrivate ||
-          request.auth.uid in resource.data.memberIds ||
-          isGlobalModeratorUser() ||
-          isAdmin()
+          isApprovedStudent() &&
+          isNotBanned() &&
+          (
+            !resource.data.isPrivate ||
+            request.auth.uid in resource.data.memberIds
+          )
         );
 
       allow create: if isApprovedStudent() &&
@@ -569,10 +570,9 @@ service cloud.firestore {
 
       allow delete: if isAdmin() ||
         isGlobalModeratorUser() ||
-        (isApprovedStudent() && isNotBanned() &&
+        (isApprovedStudent() && isActiveUser() &&
           (resource.data.authorId == request.auth.uid ||
-            isChannelModerator(resource.data.channelId))) ||
-        (isAuthenticated() && isNotBanned() && resource.data.authorId == request.auth.uid);
+            isChannelModerator(resource.data.channelId)));
 
       // Nested Thread Replies
       match /threadReplies/{replyId} {
@@ -606,7 +606,7 @@ service cloud.firestore {
 
         allow delete: if isAdmin() ||
           isGlobalModeratorUser() ||
-          (isAuthenticated() && isNotBanned() && resource.data.authorId == request.auth.uid);
+          (isApprovedStudent() && isActiveUser() && resource.data.authorId == request.auth.uid);
       }
     }
 
@@ -764,6 +764,25 @@ service cloud.firestore {
     // ===============================================================
     match /cloudinaryAssetRegistry/{assetId} {
       allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Missing School Review Requests (/schoolReviewRequests/{requestId})
+    // Authenticated members can ask admins to sync/verify an unlisted school with Jaystarbliss;
+    // never modifies /officialSchools directly.
+    // ===============================================================
+    match /schoolReviewRequests/{requestId} {
+      allow read: if isAdmin() ||
+        (isAuthenticated() && resource.data.requesterUid == request.auth.uid);
+
+      allow create: if isPublicCommunityMember() &&
+        request.resource.data.requesterUid == request.auth.uid &&
+        request.resource.data.requestedSchoolName is string &&
+        request.resource.data.requestedSchoolName.size() >= 2 &&
+        request.resource.data.requestedSchoolName.size() <= 160 &&
+        request.resource.data.status == 'pending';
+
+      allow update, delete: if isAdmin();
     }
   }
 }

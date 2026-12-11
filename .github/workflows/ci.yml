@@ -1,0 +1,48 @@
+name: Build Buds CI
+
+on:
+  push:
+    branches:
+      - main
+      - fix/jaystarbliss-integration-security
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    name: Typecheck, Integration Tests, Firestore Rules & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up Java 21 (for Firebase Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript lint (tsc --noEmit)
+        run: npm run lint
+
+      - name: Run integration & domain unit tests
+        run: npm test
+
+      - name: Install Firebase CLI & run Firestore Rules Emulator Suite (8 Role Tiers)
+        run: |
+          npm install -g firebase-tools
+          firebase emulators:exec --project buildbuds-rules-test --only firestore "npm run test:rules"
+
+      - name: Build production bundle
+        run: npm run build

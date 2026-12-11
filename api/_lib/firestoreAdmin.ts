@@ -186,6 +186,53 @@ export function adminMintFirebaseCustomToken(
   return `${unsigned}.${signature}`;
 }
 
+export async function adminLookupFirebaseAuthUserByEmail(email: string): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  displayName?: string;
+} | null> {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail || !isFirestoreAdminConfigured()) {
+    return null;
+  }
+  try {
+    const token = await getAdminAccessToken();
+    const { projectId } = getProjectAndDatabase();
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email: [cleanEmail] }),
+      }
+    );
+    const json = (await res.json().catch(() => ({}))) as {
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        emailVerified?: boolean;
+        displayName?: string;
+      }>;
+    };
+    const match = res.ok && Array.isArray(json.users) ? json.users[0] : undefined;
+    if (!match || !match.localId) {
+      return null;
+    }
+    return {
+      uid: match.localId,
+      email: match.email || cleanEmail,
+      emailVerified: match.emailVerified === true,
+      displayName: match.displayName,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Ensures a Build Buds Firebase Auth user exists for the mapped Build Buds UID (non-fatal if already exists).
  */

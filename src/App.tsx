@@ -64,6 +64,7 @@ import {
   PublicPost,
   UserNotificationItem,
 } from './types/community.ts';
+import type { JaystarblissIdentityLink } from './types/ecosystem.ts';
 import { InboxCenterModal } from './components/InboxCenterModal.tsx';
 import {
   subscribeToUserNotifications,
@@ -195,6 +196,7 @@ function BuildBudsApp() {
   // Student Access & Membership state
   const [membership, setMembership] = useState<CommunityMembership | null>(null);
   const [studentRequest, setStudentRequest] = useState<StudentAccessRequest | null>(null);
+  const [identityLink, setIdentityLink] = useState<JaystarblissIdentityLink | null | undefined>(undefined);
   const [isMembershipChecking, setIsMembershipChecking] = useState<boolean>(false);
 
   // Public Auth Modal state (supports both 'signin' and 'join' modes)
@@ -326,6 +328,7 @@ function BuildBudsApp() {
         setBuilderProfile(null);
         setMembership(null);
         setStudentRequest(null);
+        setIdentityLink(undefined);
         setIsAuthChecking(false);
       }
     });
@@ -344,8 +347,9 @@ function BuildBudsApp() {
     setIsMembershipChecking(true);
     let memLoaded = false;
     let reqLoaded = false;
+    let linkLoaded = false;
     const markCheckDone = () => {
-      if (memLoaded && reqLoaded) {
+      if (memLoaded && reqLoaded && linkLoaded) {
         setIsMembershipChecking(false);
       }
     };
@@ -360,6 +364,20 @@ function BuildBudsApp() {
         }
       },
       () => {}
+    );
+
+    const unsubIdentityLink = onSnapshot(
+      doc(db, 'jaystarblissIdentityLinks', currentUser.uid),
+      (snap) => {
+        setIdentityLink(snap.exists() ? (snap.data() as JaystarblissIdentityLink) : null);
+        linkLoaded = true;
+        markCheckDone();
+      },
+      () => {
+        setIdentityLink(null);
+        linkLoaded = true;
+        markCheckDone();
+      }
     );
 
     const unsubMembership = onSnapshot(
@@ -417,6 +435,7 @@ function BuildBudsApp() {
 
     return () => {
       unsubUserDoc();
+      unsubIdentityLink();
       unsubMembership();
       unsubRequest();
     };
@@ -561,12 +580,13 @@ function BuildBudsApp() {
   const isModeratorOrAdmin = isAdmin || builderProfile?.role === 'moderator';
 
   // Student Hub Approval Gate:
-  // Approved students (`communityMemberships/{uid}.status === 'approved'`), pre-existing Student Hub builders, or Admins can enter `/hub`
+  // Active Jaystarbliss Private Hub entitlement (`jaystarblissIdentityLinks/{uid}`), or Admin/Moderator role
   const isApprovedForHub = isApprovedStudentMember({
     user: currentUser,
     profile: builderProfile,
     membership,
     studentRequest,
+    identityLink,
   });
 
   const handleSelectInboxNotification = useCallback(

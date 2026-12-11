@@ -7,20 +7,28 @@ import path from 'node:path';
 import {
   BUILD_BUDS_SERVICE_ID,
   buildCanonicalSignaturePayload,
+  buildCanonicalWebhookPayload,
   buildDeterministicForwardIdempotencyKey,
   CANONICAL_HMAC_TEST_VECTOR,
+  CANONICAL_WEBHOOK_TEST_VECTOR,
   clearRateLimitBucketsForTests,
   clearReplayNonceCacheForTests,
   computeBodySha256,
   computeHmacSha256Hex,
   createSignedSsoStateToken,
+  formatV1Signature,
+  getInboundKeyIdDisplay,
+  getOutboundKeyId,
   isSecureHttpsUrl,
   JAYSTARBLISS_SERVICE_ID,
   signServiceRequest,
+  signWebhookRequest,
   validateStrictSsoRedirectUri,
   verifyServiceRequestSignature,
   verifyServiceRequestSignaturePersistent,
   verifySignedSsoStateToken,
+  verifyWebhookSignature,
+  verifyWebhookSignaturePersistent,
 } from '../../api/_lib/ecosystemSecurity.ts';
 import { adminMintFirebaseCustomToken } from '../../api/_lib/firestoreAdmin.ts';
 import {
@@ -29,7 +37,10 @@ import {
   normalizeOfficialSchoolRecord,
 } from '../../api/_lib/jaystarblissClient.ts';
 import { evaluateStudentPublishingEntitlement } from '../../api/_lib/privateHubEntitlement.ts';
-import { deriveStableBuildBudsUidForStudent } from '../../api/sso/jaystarbliss/exchange.ts';
+import {
+  deriveStableBuildBudsUidForStudent,
+  resolveBuildBudsUidForSso,
+} from '../../api/sso/jaystarbliss/exchange.ts';
 import {
   default as cloudinarySignatureHandler,
   resolveCloudinaryUploadPolicy,
@@ -50,6 +61,7 @@ import {
   default as schoolsSyncHandler,
   fetchAllPaginatedOfficialSchools,
 } from '../../api/schools/sync.ts';
+import { default as schoolsRequestReviewHandler } from '../../api/schools/request-review.ts';
 import {
   computeCommunityStatisticsAggregate,
   default as communityStatisticsHandler,
@@ -493,7 +505,8 @@ test('11. Direct Firestore write attempts to protected collections are denied by
     rules.indexOf('match /publicPosts/{postId}'),
     rules.indexOf('match /publicPosts/{postId}') + 1400
   );
-  assert.match(publicPostsBlock, /allow create: if[\s\S]*postId\.matches\('\^seed-\.\*'\)[\s\S]*isAdmin\(\);/);
+  assert.match(publicPostsBlock, /allow create: if isAdmin\(\);/);
+  assert.doesNotMatch(publicPostsBlock, /postId\.matches\('\^seed-\.\*'\)/);
   assert.doesNotMatch(publicPostsBlock, /allow create:[\s\S]*isApprovedStudent\(\)/);
 
   // Showcase submissions cannot be directly created by non-admin clients (only via /api/showcase/submit)
@@ -537,6 +550,7 @@ test('12. Unauthenticated API calls to protected endpoints are rejected (401/403
     { name: '/api/entitlement/status', handler: entitlementStatusHandler, method: 'GET', url: '/api/entitlement/status' },
     { name: '/api/admin/forward-showcase', handler: forwardShowcaseHandler, method: 'POST', url: '/api/admin/forward-showcase' },
     { name: '/api/schools/sync', handler: schoolsSyncHandler, method: 'POST', url: '/api/schools/sync' },
+    { name: '/api/schools/request-review', handler: schoolsRequestReviewHandler, method: 'POST', url: '/api/schools/request-review' },
     {
       name: '/api/v1/integrations/jaystarbliss/community-statistics',
       handler: communityStatisticsHandler,
@@ -596,36 +610,40 @@ test('14 & 15 & 16. Admin showcase forwarding uses deterministic Idempotency-Key
   assert.doesNotMatch(forwardSrc, /adminSetDoc\(`publicPosts\//);
 });
 
-test('17. Signed V1.1 webhooks verify HMAC with service ID, rotation, tampering, skew, and replay protection', () => {
+test('17. Signed V1.1 webhooks verify 6-line HMAC with v1= prefix, delivery/event IDs, directional key ID, rotation, tampering, skew, and replay protection', () => {
   clearReplayNonceCacheForTests();
   const primary = 'primary-jbs-hmac-secret-v2-strong';
   const previous = 'previous-jbs-hmac-secret-v1-strong';
+  const eventId = 'evt_showcase_001';
   const rawBody = JSON.stringify({
     apiVersion: 'v1',
-    eventId: 'evt_showcase_001',
+    eventId,
     eventType: 'showcase.status_updated',
     payload: {
       sourceProjectId: 'post_123',
       status: 'under_review',
     },
   });
-  const pathStr = '/api/v1/integrations/jaystarbliss/webhooks';
 
-  // Signed with primary secret and jaystarbliss-studios serviceId succeeds
-  const primaryHeaders = signServiceRequest({
-    method: 'POST',
-    path: pathStr,
+  // Signed with primary secret, jaystarbliss-studios serviceId, and inbound key ID succeeds
+  const primaryHeaders = signWebhookRequest({
+    eventId,
+    deliveryId: 'dlv_showcase_001',
     body: rawBody,
     secret: primary,
     serviceId: JAYSTARBLISS_SERVICE_ID,
     keyId: 'jbs-v1',
   });
-  const vPrimary = verifyServiceRequestSignature({
+  assert.ok(primaryHeaders['X-JBS-Signature'].startsWith('v1='));
+  assert.equal(primaryHeaders['X-JBS-Delivery-Id'], 'dlv_showcase_001');
+  assert.equal(primaryHeaders['X-JBS-Event-Id'], eventId);
+
+  const vPrimary = verifyWebhookSignature({
     headers: primaryHeaders,
-    method: 'POST',
-    path: pathStr,
     rawBody,
     expectedServiceId: JAYSTARBLISS_SERVICE_ID,
+    expectedKeyId: 'jbs-v1',
+    expectedEventId: eventId,
     primarySecret: primary,
     previousSecret: previous,
     replayNamespace: 'test_webhook',
@@ -633,19 +651,37 @@ test('17. Signed V1.1 webhooks verify HMAC with service ID, rotation, tampering,
   assert.equal(vPrimary.valid, true);
   assert.equal(vPrimary.usedPreviousSecret, false);
   assert.equal(vPrimary.serviceId, JAYSTARBLISS_SERVICE_ID);
+  assert.equal(vPrimary.deliveryId, 'dlv_showcase_001');
+
+  // Wrong X-JBS-Key-Id fails when inbound key ID is constrained
+  const wrongKeyHeaders = signWebhookRequest({
+    eventId,
+    body: rawBody,
+    secret: primary,
+    serviceId: JAYSTARBLISS_SERVICE_ID,
+    keyId: 'rogue-key',
+  });
+  const vWrongKey = verifyWebhookSignature({
+    headers: wrongKeyHeaders,
+    rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
+    expectedKeyId: 'jbs-v1',
+    primarySecret: primary,
+    replayNamespace: 'test_webhook',
+  });
+  assert.equal(vWrongKey.valid, false);
+  assert.match(vWrongKey.error || '', /Unauthorized X-JBS-Key-Id/i);
 
   // Wrong X-JBS-Service-Id fails immediately
-  const wrongServiceHeaders = signServiceRequest({
-    method: 'POST',
-    path: pathStr,
+  const wrongServiceHeaders = signWebhookRequest({
+    eventId,
     body: rawBody,
     secret: primary,
     serviceId: 'rogue-client',
+    keyId: 'jbs-v1',
   });
-  const vWrongService = verifyServiceRequestSignature({
+  const vWrongService = verifyWebhookSignature({
     headers: wrongServiceHeaders,
-    method: 'POST',
-    path: pathStr,
     rawBody,
     expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
@@ -655,10 +691,8 @@ test('17. Signed V1.1 webhooks verify HMAC with service ID, rotation, tampering,
   assert.match(vWrongService.error || '', /Unauthorized X-JBS-Service-Id/i);
 
   // Replay of same signed webhook fails immediately
-  const vReplay = verifyServiceRequestSignature({
+  const vReplay = verifyWebhookSignature({
     headers: primaryHeaders,
-    method: 'POST',
-    path: pathStr,
     rawBody,
     expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
@@ -669,18 +703,15 @@ test('17. Signed V1.1 webhooks verify HMAC with service ID, rotation, tampering,
   assert.match(vReplay.error || '', /replay/i);
 
   // Signed with previous secret succeeds during rotation window
-  const prevHeaders = signServiceRequest({
-    method: 'POST',
-    path: pathStr,
+  const prevHeaders = signWebhookRequest({
+    eventId,
     body: rawBody,
     secret: previous,
     serviceId: JAYSTARBLISS_SERVICE_ID,
     keyId: 'jbs-v0',
   });
-  const vPrev = verifyServiceRequestSignature({
+  const vPrev = verifyWebhookSignature({
     headers: prevHeaders,
-    method: 'POST',
-    path: pathStr,
     rawBody,
     expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
@@ -691,17 +722,14 @@ test('17. Signed V1.1 webhooks verify HMAC with service ID, rotation, tampering,
   assert.equal(vPrev.usedPreviousSecret, true);
 
   // Tampered body fails signature verification
-  const tamperedHeaders = signServiceRequest({
-    method: 'POST',
-    path: pathStr,
+  const tamperedHeaders = signWebhookRequest({
+    eventId,
     body: rawBody,
     secret: primary,
     serviceId: JAYSTARBLISS_SERVICE_ID,
   });
-  const vTampered = verifyServiceRequestSignature({
+  const vTampered = verifyWebhookSignature({
     headers: tamperedHeaders,
-    method: 'POST',
-    path: pathStr,
     rawBody: rawBody.replace('under_review', 'published'),
     expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
@@ -712,18 +740,15 @@ test('17. Signed V1.1 webhooks verify HMAC with service ID, rotation, tampering,
 
   // Stale timestamp outside ±300s skew window fails
   const staleTs = String(Math.floor(Date.now() / 1000) - 900);
-  const staleHeaders = signServiceRequest({
-    method: 'POST',
-    path: pathStr,
+  const staleHeaders = signWebhookRequest({
+    eventId,
     body: rawBody,
     secret: primary,
     serviceId: JAYSTARBLISS_SERVICE_ID,
     timestamp: staleTs,
   });
-  const vStale = verifyServiceRequestSignature({
+  const vStale = verifyWebhookSignature({
     headers: staleHeaders,
-    method: 'POST',
-    path: pathStr,
     rawBody,
     expectedServiceId: JAYSTARBLISS_SERVICE_ID,
     primarySecret: primary,
@@ -1003,32 +1028,33 @@ test('24. Integration failures fail safely (fail-closed entitlement & HTTPS-only
 // V1.1 INTEROPERABILITY & HARDENING TESTS (25 - 32)
 // ============================================================================
 
-test('25. Canonical V1.1 8-field HMAC test vector & persistent cross-instance replay protection', async () => {
+test('25. Canonical V1.1 7-line Service & 6-line Webhook HMAC vectors + persistent cross-instance replay protection', async () => {
   clearReplayNonceCacheForTests();
   const bodySha = computeBodySha256(CANONICAL_HMAC_TEST_VECTOR.rawBody);
   const canonical = buildCanonicalSignaturePayload({
-    serviceId: CANONICAL_HMAC_TEST_VECTOR.serviceId,
-    keyId: CANONICAL_HMAC_TEST_VECTOR.keyId,
-    timestamp: CANONICAL_HMAC_TEST_VECTOR.timestamp,
-    nonce: CANONICAL_HMAC_TEST_VECTOR.nonce,
     method: CANONICAL_HMAC_TEST_VECTOR.method,
     path: CANONICAL_HMAC_TEST_VECTOR.path,
+    timestamp: CANONICAL_HMAC_TEST_VECTOR.timestamp,
+    nonce: CANONICAL_HMAC_TEST_VECTOR.nonce,
     bodySha256: bodySha,
+    serviceId: CANONICAL_HMAC_TEST_VECTOR.serviceId,
+    keyId: CANONICAL_HMAC_TEST_VECTOR.keyId,
   });
 
-  // Must be newline-delimited with exactly 8 fields
+  // Canonical V1.1 service-request payload: METHOD\nCANONICAL_PATH\nTIMESTAMP\nNONCE\nSHA256\nSERVICE_ID\nKEY_ID
   const fields = canonical.split('\n');
-  assert.equal(fields.length, 8);
-  assert.equal(fields[0], 'v1');
-  assert.equal(fields[1], 'build-buds');
-  assert.equal(fields[2], 'bb-v1');
-  assert.equal(fields[3], CANONICAL_HMAC_TEST_VECTOR.timestamp);
-  assert.equal(fields[4], CANONICAL_HMAC_TEST_VECTOR.nonce);
-  assert.equal(fields[5], 'POST');
-  assert.equal(fields[6], CANONICAL_HMAC_TEST_VECTOR.path);
-  assert.equal(fields[7], bodySha);
+  assert.equal(fields.length, 7);
+  assert.equal(fields[0], 'POST');
+  assert.equal(fields[1], CANONICAL_HMAC_TEST_VECTOR.path);
+  assert.equal(fields[2], CANONICAL_HMAC_TEST_VECTOR.timestamp);
+  assert.equal(fields[3], CANONICAL_HMAC_TEST_VECTOR.nonce);
+  assert.equal(fields[4], bodySha);
+  assert.equal(fields[5], 'build-buds');
+  assert.equal(fields[6], 'bb-v1');
 
-  const expectedSig = computeHmacSha256Hex(canonical, CANONICAL_HMAC_TEST_VECTOR.secret);
+  const expectedSig = formatV1Signature(
+    computeHmacSha256Hex(canonical, CANONICAL_HMAC_TEST_VECTOR.secret)
+  );
   const headers = signServiceRequest({
     method: CANONICAL_HMAC_TEST_VECTOR.method,
     path: CANONICAL_HMAC_TEST_VECTOR.path,
@@ -1041,6 +1067,26 @@ test('25. Canonical V1.1 8-field HMAC test vector & persistent cross-instance re
   });
   assert.equal(headers['X-JBS-Signature'], expectedSig);
   assert.equal(headers['X-JBS-Service-Id'], BUILD_BUDS_SERVICE_ID);
+  assert.equal(headers['X-JBS-Key-Id'], 'bb-v1');
+
+  // Canonical V1.1 6-line webhook payload: TIMESTAMP\nNONCE\nEVENT_ID\nSERVICE_ID\nKEY_ID\nSHA256
+  const webhookBodySha = computeBodySha256(CANONICAL_WEBHOOK_TEST_VECTOR.rawBody);
+  const webhookCanonical = buildCanonicalWebhookPayload({
+    timestamp: CANONICAL_WEBHOOK_TEST_VECTOR.timestamp,
+    nonce: CANONICAL_WEBHOOK_TEST_VECTOR.nonce,
+    eventId: CANONICAL_WEBHOOK_TEST_VECTOR.eventId,
+    serviceId: CANONICAL_WEBHOOK_TEST_VECTOR.serviceId,
+    keyId: CANONICAL_WEBHOOK_TEST_VECTOR.keyId,
+    bodySha256: webhookBodySha,
+  });
+  const webhookFields = webhookCanonical.split('\n');
+  assert.equal(webhookFields.length, 6);
+  assert.equal(webhookFields[0], CANONICAL_WEBHOOK_TEST_VECTOR.timestamp);
+  assert.equal(webhookFields[1], CANONICAL_WEBHOOK_TEST_VECTOR.nonce);
+  assert.equal(webhookFields[2], CANONICAL_WEBHOOK_TEST_VECTOR.eventId);
+  assert.equal(webhookFields[3], 'jaystarbliss-studios');
+  assert.equal(webhookFields[4], 'jbs-v1');
+  assert.equal(webhookFields[5], webhookBodySha);
 
   // Cross-instance persistent replay check simulates two separate serverless instances sharing Firestore
   const sharedStore = new Set<string>();
@@ -1056,6 +1102,7 @@ test('25. Canonical V1.1 8-field HMAC test vector & persistent cross-instance re
     path: CANONICAL_HMAC_TEST_VECTOR.path,
     rawBody: CANONICAL_HMAC_TEST_VECTOR.rawBody,
     expectedServiceId: BUILD_BUDS_SERVICE_ID,
+    expectedKeyId: 'bb-v1',
     primarySecret: CANONICAL_HMAC_TEST_VECTOR.secret,
     nowSeconds: Number(CANONICAL_HMAC_TEST_VECTOR.timestamp),
     replayNamespace: 'vector_test',
@@ -1071,6 +1118,7 @@ test('25. Canonical V1.1 8-field HMAC test vector & persistent cross-instance re
     path: CANONICAL_HMAC_TEST_VECTOR.path,
     rawBody: CANONICAL_HMAC_TEST_VECTOR.rawBody,
     expectedServiceId: BUILD_BUDS_SERVICE_ID,
+    expectedKeyId: 'bb-v1',
     primarySecret: CANONICAL_HMAC_TEST_VECTOR.secret,
     nowSeconds: Number(CANONICAL_HMAC_TEST_VECTOR.timestamp),
     replayNamespace: 'vector_test',
@@ -1078,6 +1126,30 @@ test('25. Canonical V1.1 8-field HMAC test vector & persistent cross-instance re
   });
   assert.equal(secondInstance.valid, false);
   assert.match(secondInstance.error || '', /replay|consumed across instances/i);
+
+  // Persistent webhook verification with dedicated 6-line contract
+  const whHeaders = signWebhookRequest({
+    eventId: CANONICAL_WEBHOOK_TEST_VECTOR.eventId,
+    deliveryId: CANONICAL_WEBHOOK_TEST_VECTOR.deliveryId,
+    body: CANONICAL_WEBHOOK_TEST_VECTOR.rawBody,
+    secret: CANONICAL_WEBHOOK_TEST_VECTOR.secret,
+    serviceId: CANONICAL_WEBHOOK_TEST_VECTOR.serviceId,
+    keyId: CANONICAL_WEBHOOK_TEST_VECTOR.keyId,
+    timestamp: CANONICAL_WEBHOOK_TEST_VECTOR.timestamp,
+    nonce: CANONICAL_WEBHOOK_TEST_VECTOR.nonce,
+  });
+  const firstWebhook = await verifyWebhookSignaturePersistent({
+    headers: whHeaders,
+    rawBody: CANONICAL_WEBHOOK_TEST_VECTOR.rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
+    expectedKeyId: 'jbs-v1',
+    expectedEventId: CANONICAL_WEBHOOK_TEST_VECTOR.eventId,
+    primarySecret: CANONICAL_WEBHOOK_TEST_VECTOR.secret,
+    nowSeconds: Number(CANONICAL_WEBHOOK_TEST_VECTOR.timestamp),
+    replayNamespace: 'vector_wh',
+    persistReplayFn,
+  });
+  assert.equal(firstWebhook.valid, true);
 });
 
 test('26. Canonical V1.1 webhook envelope validates payload field and covers all 11 canonical events', () => {
@@ -1435,4 +1507,113 @@ test('32. SSO V1.1 defaults authorize URL to /sso/build-buds and sends state + n
     if (prevSso === undefined) delete process.env.JBS_SSO_AUTHORIZE_URL;
     else process.env.JBS_SSO_AUTHORIZE_URL = prevSso;
   }
+});
+
+test('33. Directional Key IDs default cleanly (outbound bb-v1, inbound jbs-v1) & respect env overrides', () => {
+  const prevOut = process.env.JBS_OUTBOUND_KEY_ID;
+  const prevIn = process.env.JBS_INBOUND_KEY_ID;
+  try {
+    delete process.env.JBS_OUTBOUND_KEY_ID;
+    delete process.env.JBS_INBOUND_KEY_ID;
+    assert.equal(getOutboundKeyId(), 'bb-v1');
+    assert.equal(getInboundKeyIdDisplay(), 'jbs-v1');
+
+    process.env.JBS_OUTBOUND_KEY_ID = 'bb-v2';
+    process.env.JBS_INBOUND_KEY_ID = 'jbs-v2';
+    assert.equal(getOutboundKeyId(), 'bb-v2');
+    assert.equal(getInboundKeyIdDisplay(), 'jbs-v2');
+  } finally {
+    if (prevOut === undefined) delete process.env.JBS_OUTBOUND_KEY_ID;
+    else process.env.JBS_OUTBOUND_KEY_ID = prevOut;
+    if (prevIn === undefined) delete process.env.JBS_INBOUND_KEY_ID;
+    else process.env.JBS_INBOUND_KEY_ID = prevIn;
+  }
+});
+
+test('34. resolveBuildBudsUidForSso prevents duplicate accounts via studentIndex -> verified email -> derived UID and blocks identity conflicts', async () => {
+  // 1. Existing studentIndex adopts previously linked UID
+  const byIndex = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'stu_001',
+    email: 'ada@school.edu',
+    emailVerified: true,
+    deps: {
+      getStudentIndex: async () => ({ buildBudsUid: 'existing_uid_001' }),
+    },
+  });
+  assert.equal(byIndex.ok, true);
+  assert.equal(byIndex.buildBudsUid, 'existing_uid_001');
+  assert.equal(byIndex.resolutionSource, 'existing_index');
+
+  // 2. Matching verified Build Buds Auth email without conflicting link adopts existing Auth UID
+  const byEmail = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'stu_002',
+    email: 'ada@school.edu',
+    emailVerified: true,
+    deps: {
+      getStudentIndex: async () => null,
+      lookupAuthUserByEmail: async () => ({
+        uid: 'auth_uid_email_002',
+        email: 'ada@school.edu',
+        emailVerified: true,
+      }),
+      getIdentityLink: async () => null,
+    },
+  });
+  assert.equal(byEmail.ok, true);
+  assert.equal(byEmail.buildBudsUid, 'auth_uid_email_002');
+  assert.equal(byEmail.resolutionSource, 'existing_verified_email');
+
+  // 3. Conflicting existing student link on same email fails closed (409 conflict prevention)
+  const conflict = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'stu_attacker',
+    email: 'ada@school.edu',
+    emailVerified: true,
+    deps: {
+      getStudentIndex: async () => null,
+      lookupAuthUserByEmail: async () => ({
+        uid: 'auth_uid_email_002',
+        email: 'ada@school.edu',
+        emailVerified: true,
+      }),
+      getIdentityLink: async () => ({ jaystarblissStudentId: 'stu_different_owner' }),
+    },
+  });
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.conflictError || '', /different Jaystarbliss Studios student identity/i);
+
+  // 4. Fresh student falls back to deterministic jbs_ UID
+  const derived = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'stu_brand_new',
+    deps: {
+      getStudentIndex: async () => null,
+    },
+  });
+  assert.equal(derived.ok, true);
+  assert.equal(derived.buildBudsUid, deriveStableBuildBudsUidForStudent('stu_brand_new'));
+  assert.equal(derived.resolutionSource, 'derived_student_uid');
+});
+
+test('35. Admin health degrades when active sync failure is flagged and SSO endpoints enforce fail-closed ssoChallenges', () => {
+  assert.equal(
+    computeHonestIntegrationHealthStatus({
+      jaystarblissApiConfigured: true,
+      firebaseAdminConfigured: true,
+      cloudinaryConfigured: true,
+      lastVerifiedCommunicationAt: '2026-12-11T12:00:00.000Z',
+      hasActiveFailure: true,
+    }),
+    'degraded'
+  );
+
+  const ssoStartSrc = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'api/sso/jaystarbliss/start.ts'),
+    'utf8'
+  );
+  const ssoExchangeSrc = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'api/sso/jaystarbliss/exchange.ts'),
+    'utf8'
+  );
+  assert.match(ssoStartSrc, /ssoChallenges\/\$\{nonce\}/);
+  assert.match(ssoExchangeSrc, /adminConsumeSsoChallengeAtomically/);
+  assert.match(ssoExchangeSrc, /ssoConfirmedAt/);
 });

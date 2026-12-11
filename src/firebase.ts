@@ -48,6 +48,7 @@ import type {
   StudentAccessRequest,
   StudentAccessStatus,
 } from './types/community.ts';
+import type { JaystarblissIdentityLink } from './types/ecosystem.ts';
 
 // Support VITE_FIREBASE_*, FIREBASE_* (without VITE_), and fallback to firebase-applet-config.json
 const env = (import.meta as unknown as { env: Record<string, string | undefined> }).env || {};
@@ -334,8 +335,9 @@ export function isApprovedStudentMember(params: {
   profile?: BuilderProfile | null;
   membership?: CommunityMembership | null;
   studentRequest?: StudentAccessRequest | null;
+  identityLink?: JaystarblissIdentityLink | null;
 }): boolean {
-  const { user, profile, membership, studentRequest } = params;
+  const { user, profile, membership, studentRequest, identityLink } = params;
   if (!user && !profile) return false;
   if (isSuperAdminUser(user, profile)) return true;
 
@@ -348,6 +350,17 @@ export function isApprovedStudentMember(params: {
   }
 
   if (membership?.status === 'suspended' || membership?.status === 'revoked') return false;
+
+  // Authoritative Jaystarbliss identity link check when available
+  if (identityLink !== undefined) {
+    if (!identityLink) return false;
+    return (
+      identityLink.identityStatus === 'active_private_hub' &&
+      identityLink.privateHubAccess === true &&
+      identityLink.explicitPrivateHubGrant !== false
+    );
+  }
+
   if (membership?.status === 'approved') return true;
 
   if (
@@ -365,7 +378,7 @@ export function isApprovedStudentMember(params: {
     return false;
   }
 
-  // Existing approved student profile flags
+  // Existing approved student profile flags (display fallback only)
   if (
     profile?.isApprovedStudent === true ||
     profile?.studentAccessStatus === 'approved' ||
@@ -574,166 +587,45 @@ export async function checkExistingBuilderProfile(user: User): Promise<BuilderPr
     return null;
   } catch (err) {
     console.warn('Could not read existing user profile, checking local cache:', err);
-    // CRITICAL: If Firestore read failed due to quota or offline network, NEVER return `null`
-    // as if the user is a brand-new unapproved account (which would overwrite their student access)!
     const cached = loadCachedBuilderProfile(user.uid);
     if (cached) {
       return cached;
     }
-    // Preserve access for existing signed-in users during temporary Firestore read quota exhaustion
-    const fallback = buildFallbackBuilderProfile(user, {
-      accountType: 'student',
-      isApprovedStudent: true,
-      studentAccessStatus: 'approved',
+    // Fail closed to public role when neither Firestore nor cache is readable
+    return buildFallbackBuilderProfile(user, {
+      accountType: 'public',
+      isApprovedStudent: false,
     });
-    return fallback;
   }
 }
 
 /**
- * Self-heals student hub access for returning students who previously participated in the
- * Private Student Hub (e.g., sent messages in `/messages` or had an approved membership/request)
- * whose `users/{uid}` document may have been missing `isApprovedStudent: true` or `accountType: 'student'`.
- * Does NOT grant access to brand-new accounts or accounts explicitly revoked/rejected by Admin.
+ * Caches the user's BuilderProfile without performing client-side privilege writes
+ * or auto-promoting from historical `/messages`. Authoritative Private Hub access comes
+ * strictly from server-managed `jaystarblissIdentityLinks/{uid}` or admin records.
  */
 export async function verifyAndRestoreStudentHubAccess(
   user: User,
   profile: BuilderProfile
 ): Promise<BuilderProfile> {
-  if (isSuperAdminUser(user, profile)) {
-    saveCachedBuilderProfile(user.uid, profile);
-    return profile;
-  }
-  if (profile.status === 'banned' || profile.status === 'suspended') {
-    saveCachedBuilderProfile(user.uid, profile);
-    return profile;
-  }
-
-  try {
-    // 1. Check communityMemberships/{uid}
-    const memSnap = await withFirestoreTimeout(getDoc(doc(db, 'communityMemberships', user.uid)));
-    if (memSnap.exists()) {
-      const memData = memSnap.data();
-      if (memData.status === 'revoked' || memData.status === 'suspended') {
-        saveCachedBuilderProfile(user.uid, profile);
-        return profile;
-      }
-      if (memData.status === 'approved') {
-        if (profile.accountType !== 'student' || profile.isApprovedStudent !== true) {
-          const healed: BuilderProfile = {
-            ...profile,
-            accountType: 'student',
-            isApprovedStudent: true,
-            studentAccessStatus: 'approved',
-          };
-          await setDoc(
-            doc(db, 'users', user.uid),
-            {
-              accountType: 'student',
-              isApprovedStudent: true,
-              studentAccessStatus: 'approved',
-            },
-            { merge: true }
-          ).catch(() => {});
-          saveCachedBuilderProfile(user.uid, healed);
-          return healed;
-        }
-        saveCachedBuilderProfile(user.uid, profile);
-        return profile;
-      }
-    }
-
-    // 2. Check studentAccessRequests/{uid}
-    const reqSnap = await withFirestoreTimeout(getDoc(doc(db, 'studentAccessRequests', user.uid)));
-    if (reqSnap.exists()) {
-      const reqData = reqSnap.data();
-      if (
-        reqData.status === 'rejected' ||
-        reqData.status === 'suspended' ||
-        reqData.status === 'pending' ||
-        reqData.status === 'more_information_required'
-      ) {
-        saveCachedBuilderProfile(user.uid, profile);
-        return profile;
-      }
-      if (reqData.status === 'approved') {
-        const healed: BuilderProfile = {
-          ...profile,
-          accountType: 'student',
-          isApprovedStudent: true,
-          studentAccessStatus: 'approved',
-        };
-        await setDoc(
-          doc(db, 'users', user.uid),
-          {
-            accountType: 'student',
-            isApprovedStudent: true,
-            studentAccessStatus: 'approved',
-          },
-          { merge: true }
-        ).catch(() => {});
-        saveCachedBuilderProfile(user.uid, healed);
-        return healed;
-      }
-    }
-
-    // If explicitly revoked by Admin on users/{uid}, do not auto-restore
-    if (profile.isApprovedStudent === false || profile.studentAccessStatus === 'rejected') {
-      saveCachedBuilderProfile(user.uid, profile);
-      return profile;
-    }
-
-    // If already approved on profile, return as-is
-    if (
-      profile.isApprovedStudent === true ||
-      profile.studentAccessStatus === 'approved' ||
-      profile.accountType === 'student'
-    ) {
-      saveCachedBuilderProfile(user.uid, profile);
-      return profile;
-    }
-
-    // 3. Check if this user has prior messages in the Private Student Hub (`/messages`)
-    const priorMsgsSnap = await withFirestoreTimeout(
-      getDocs(query(collection(db, 'messages'), where('authorId', '==', user.uid), limit(1)))
-    );
-    if (!priorMsgsSnap.empty) {
-      const healed: BuilderProfile = {
-        ...profile,
-        accountType: 'student',
-        isApprovedStudent: true,
-        studentAccessStatus: 'approved',
-      };
-      await setDoc(
-        doc(db, 'users', user.uid),
-        {
-          accountType: 'student',
-          isApprovedStudent: true,
-          studentAccessStatus: 'approved',
-        },
-        { merge: true }
-      ).catch(() => {});
-      saveCachedBuilderProfile(user.uid, healed);
-      return healed;
-    }
-  } catch {
-    // Ignore permission or quota errors
-  }
-
   saveCachedBuilderProfile(user.uid, profile);
   return profile;
 }
 
 /**
  * Ensures a basic public user profile exists in `users/{uid}` after Google sign-in.
- * Enforces unique usernames across all accounts and does NOT grant Student Hub access to new accounts,
- * while strictly preserving existing Student Hub approval flags on returning students.
+ * Enforces unique usernames across all accounts and strictly locks client writes so
+ * non-admins can never self-promote privilege or verification fields.
  */
 export async function ensurePublicUserProfile(
   user: User,
   overrides?: Partial<BuilderProfile>,
   options?: { strictUniqueName?: boolean }
 ): Promise<BuilderProfile> {
+  const existingSnap = await withFirestoreTimeout(getDoc(doc(db, 'users', user.uid))).catch(() => null);
+  const rawExisting = existingSnap && existingSnap.exists()
+    ? (existingSnap.data() as Record<string, unknown>)
+    : null;
   const existing = await checkExistingBuilderProfile(user);
   if (existing) {
     if (overrides && Object.keys(overrides).length > 0) {
@@ -756,34 +648,72 @@ export async function ensurePublicUserProfile(
         }
       }
 
-      const preserveStudentStatus =
-        existing.accountType === 'student' ||
-        existing.isApprovedStudent === true ||
-        existing.studentAccessStatus === 'approved';
+      const isAdminCaller = isSuperAdminUser(user, existing);
+      const {
+        role: _ignoredRole,
+        status: _ignoredStatus,
+        publishingDisabled: _ignoredPub,
+        accountType: _ignoredAcct,
+        isApprovedStudent: _ignoredApproved,
+        studentAccessStatus: _ignoredAccessStatus,
+        ...safeOverrides
+      } = overrides as Partial<BuilderProfile> & Record<string, unknown>;
+      delete (safeOverrides as Record<string, unknown>).schoolNameVerified;
 
       const updatedExisting = buildFallbackBuilderProfile(user, {
         ...existing,
-        ...overrides,
+        ...safeOverrides,
         displayName: resolvedDisplayName,
-        role: existing.role,
-        status: existing.status,
-        accountType: preserveStudentStatus ? 'student' : existing.accountType || 'public',
-        isApprovedStudent: preserveStudentStatus ? true : existing.isApprovedStudent,
-        studentAccessStatus: preserveStudentStatus
-          ? 'approved'
+        role: isAdminCaller ? overrides.role || existing.role : existing.role,
+        status: isAdminCaller ? overrides.status || existing.status : existing.status,
+        accountType: isAdminCaller ? overrides.accountType || existing.accountType : existing.accountType,
+        isApprovedStudent: isAdminCaller
+          ? overrides.isApprovedStudent ?? existing.isApprovedStudent
+          : existing.isApprovedStudent,
+        studentAccessStatus: isAdminCaller
+          ? overrides.studentAccessStatus || existing.studentAccessStatus
           : existing.studentAccessStatus,
         createdAt: existing.createdAt,
         updatedAt: new Date().toISOString(),
       });
+
+      const firestoreWritePayload: Record<string, unknown> = {
+        ...safeOverrides,
+        uid: user.uid,
+        displayName: resolvedDisplayName,
+        updatedAt: updatedExisting.updatedAt,
+      };
+      if (isAdminCaller) {
+        if (overrides.role) firestoreWritePayload.role = overrides.role;
+        if (overrides.status) firestoreWritePayload.status = overrides.status;
+        if (overrides.accountType) firestoreWritePayload.accountType = overrides.accountType;
+        if (typeof overrides.isApprovedStudent === 'boolean') {
+          firestoreWritePayload.isApprovedStudent = overrides.isApprovedStudent;
+        }
+        if (overrides.studentAccessStatus) {
+          firestoreWritePayload.studentAccessStatus = overrides.studentAccessStatus;
+        }
+      } else if (rawExisting) {
+        // Keep server-managed privilege fields untouched unless they are missing from Firestore
+        delete firestoreWritePayload.role;
+        delete firestoreWritePayload.status;
+        delete firestoreWritePayload.publishingDisabled;
+        delete firestoreWritePayload.accountType;
+        delete firestoreWritePayload.isApprovedStudent;
+        delete firestoreWritePayload.studentAccessStatus;
+        delete firestoreWritePayload.schoolNameVerified;
+      }
+
       saveCachedBuilderProfile(user.uid, updatedExisting);
       try {
-        await setDoc(doc(db, 'users', user.uid), updatedExisting, { merge: true });
+        await setDoc(doc(db, 'users', user.uid), firestoreWritePayload, { merge: true });
       } catch (err) {
         console.warn('Could not merge profile updates to Firestore:', err);
       }
-      return verifyAndRestoreStudentHubAccess(user, updatedExisting);
+      return updatedExisting;
     }
-    return verifyAndRestoreStudentHubAccess(user, existing);
+    saveCachedBuilderProfile(user.uid, existing);
+    return existing;
   }
 
   // Brand-new account: verify username uniqueness
@@ -805,13 +735,18 @@ export async function ensurePublicUserProfile(
   const newProfile = buildFallbackBuilderProfile(user, {
     ...overrides,
     displayName: uniqueDisplayName,
+    role: isAdmin ? 'admin' : 'member',
     accountType: isAdmin ? 'student' : 'public',
     isApprovedStudent: isAdmin ? true : false,
+    studentAccessStatus: isAdmin ? 'approved' : 'not_requested',
   });
 
   saveCachedBuilderProfile(user.uid, newProfile);
   try {
-    await setDoc(userRef, newProfile);
+    await setDoc(userRef, {
+      ...newProfile,
+      schoolNameVerified: isAdmin ? true : false,
+    });
   } catch (err) {
     console.warn('Could not write new user profile to Firestore, using in-memory profile:', err);
   }
@@ -889,7 +824,19 @@ export async function getStudentAccessState(
 
   let membership: CommunityMembership | null = null;
   let request: StudentAccessRequest | null = null;
+  let identityLink: JaystarblissIdentityLink | null = null;
   let resolvedProfile: BuilderProfile | null = profile || null;
+
+  try {
+    const linkSnap = await withFirestoreTimeout(
+      getDoc(doc(db, 'jaystarblissIdentityLinks', user.uid))
+    );
+    if (linkSnap.exists()) {
+      identityLink = linkSnap.data() as JaystarblissIdentityLink;
+    }
+  } catch {
+    // Ignore permission errors if doc doesn't exist
+  }
 
   try {
     const membershipSnap = await withFirestoreTimeout(
@@ -922,6 +869,7 @@ export async function getStudentAccessState(
     profile: resolvedProfile,
     membership,
     studentRequest: request,
+    identityLink,
   });
 
   if (approved) {
@@ -933,7 +881,12 @@ export async function getStudentAccessState(
     };
   }
 
-  if (membership?.status === 'suspended' || request?.status === 'suspended') {
+  if (
+    identityLink?.identityStatus === 'suspended_or_revoked' ||
+    membership?.status === 'suspended' ||
+    membership?.status === 'revoked' ||
+    request?.status === 'suspended'
+  ) {
     return {
       isApprovedForHub: false,
       accessStatus: 'suspended',

@@ -6,6 +6,7 @@ import {
   markVerifiedJaystarblissCommunication,
   normalizeOfficialSchoolRecord,
   recordIntegrationDiagnostic,
+  recordIntegrationFailureCounter,
   type JaystarblissApiResult,
   type JaystarblissSchoolsSyncResponse,
 } from '../_lib/jaystarblissClient.ts';
@@ -165,6 +166,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const nowIso = new Date().toISOString();
 
   if (!syncRes.ok) {
+    const errMsg = syncRes.error || 'Failed to fetch official schools from Jaystarbliss Studios.';
     await recordIntegrationDiagnostic({
       category: 'school_sync',
       action: `sync_${mode}`,
@@ -172,7 +174,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       httpStatus: syncRes.status,
       retryCount: syncRes.retriesUsed,
       actorUid: verifiedUser.uid,
-      message: syncRes.error || 'Failed to fetch official schools from Jaystarbliss Studios.',
+      message: errMsg,
+    });
+    await recordIntegrationFailureCounter({
+      counterField: 'failedSchoolSyncCount',
+      extraFields: {
+        lastSchoolSyncStatus: syncRes.notConfigured ? 'not_configured' : 'failed',
+        lastSchoolSyncError: errMsg,
+        lastSchoolSyncErrorAt: nowIso,
+      },
     });
     return res.status(syncRes.status).json({
       error: syncRes.error || 'Could not sync official schools from Jaystarbliss Studios.',
@@ -196,6 +206,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     lastSchoolSyncStatus: 'success',
     lastSchoolSyncMode: mode,
     lastSchoolSyncCount: activeCount,
+    lastSchoolSyncError: null,
+    lastSchoolSyncErrorAt: null,
   });
 
   await recordIntegrationDiagnostic({

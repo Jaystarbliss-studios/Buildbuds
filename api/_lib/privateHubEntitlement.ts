@@ -7,6 +7,7 @@ import {
   authorizeStudentPostWithJaystarbliss,
   getJaystarblissConfigState,
   recordIntegrationDiagnostic,
+  recordIntegrationFailureCounter,
   type JaystarblissApiResult,
   type JaystarblissAuthorizePostResponse,
 } from './jaystarblissClient.ts';
@@ -251,6 +252,7 @@ export async function evaluateStudentPublishingEntitlement(params: {
       });
 
   if (!authResult.ok || !authResult.data) {
+    const errMsg = authResult.error || 'Jaystarbliss live authorization call failed (fail-closed).';
     await recordIntegrationDiagnostic({
       category: 'entitlement',
       action,
@@ -258,8 +260,17 @@ export async function evaluateStudentPublishingEntitlement(params: {
       httpStatus: authResult.status,
       retryCount: authResult.retriesUsed,
       actorUid: verifiedUser.uid,
-      message: authResult.error || 'Jaystarbliss live authorization call failed (fail-closed).',
+      message: errMsg,
     });
+    if (!deps) {
+      await recordIntegrationFailureCounter({
+        counterField: 'failedEntitlementCount',
+        extraFields: {
+          lastEntitlementError: errMsg,
+          lastEntitlementErrorAt: checkedAt,
+        },
+      });
+    }
     return {
       allowed: false,
       httpStatus: authResult.status === 403 ? 403 : 503,

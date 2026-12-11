@@ -80,6 +80,22 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
   }
 
   const activeOfficialSchools = officialSchools.filter((s) => s.affiliationStatus === 'active');
+  const suspendedOfficialSchools = officialSchools.filter(
+    (s) => s.affiliationStatus === 'suspended'
+  );
+  const deaffiliatedOfficialSchools = officialSchools.filter(
+    (s) => s.affiliationStatus === 'deaffiliated'
+  );
+
+  const hasIntegrationAlerts = Boolean(
+    connection?.schoolDirectoryStale ||
+      connection?.lastSchoolSyncError ||
+      connection?.lastWebhookError ||
+      connection?.lastEntitlementError ||
+      (connection?.failedWebhookCount || 0) > 0 ||
+      (connection?.failedEntitlementCount || 0) > 0 ||
+      (connection?.failedSchoolSyncCount || 0) > 0
+  );
 
   return (
     <div className="space-y-6">
@@ -88,7 +104,7 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
           <h1 className="text-base font-bold text-white flex items-center gap-2">
             <span>Jaystarbliss Studios Ecosystem Integration</span>
             <span className="px-2 py-0.5 rounded bg-[#B11469] text-white text-[10px] font-bold uppercase tracking-wider">
-              API v1
+              API {connection?.apiVersion || 'v1'} • {connection?.contractVersion || 'v1.1'}
             </span>
           </h1>
           <p className="text-xs text-white/55 mt-0.5">
@@ -131,7 +147,7 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
               : connection?.healthStatus === 'configured_unverified'
                 ? 'Configured — Unverified'
                 : connection?.healthStatus === 'degraded'
-                  ? 'Partially Configured'
+                  ? 'Degraded / Action Needed'
                   : 'Awaiting External Configuration'}
           </span>
         </div>
@@ -140,7 +156,7 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
           <div className="p-3.5 rounded-lg border border-white/10 bg-[#0D0F14] space-y-1">
             <div className="text-[11px] text-white/50 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-[#FFF025]" />
-              <span>SSO &amp; HMAC V1.1</span>
+              <span>SSO &amp; HMAC {connection?.contractVersion || 'v1.1'}</span>
             </div>
             <div className="text-xs font-bold text-white">
               {connection?.ssoConfigured
@@ -148,7 +164,12 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
                 : 'Waiting for JBS API URL & Secret'}
             </div>
             <div className="text-[11px] text-white/45">
-              Host: {connection?.jaystarblissApiBaseHost || 'Not configured'}
+              Keys: Out <span className="font-mono">{connection?.outboundKeyId || 'bb-v1'}</span> •
+              In <span className="font-mono">{connection?.inboundKeyId || 'jbs-v1'}</span>
+              {connection?.inboundKeyIdStrict ? ' (strict)' : ''}
+            </div>
+            <div className="text-[11px] text-white/45 truncate">
+              SSO Auth: {formatShortTime(connection?.ssoConfirmedAt || connection?.lastVerifiedStudentAuthAt)}
             </div>
           </div>
 
@@ -165,16 +186,35 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
             <div className="text-[11px] text-white/45">
               Last check: {formatShortTime(connection?.lastEntitlementCheckAt)}
             </div>
+            <div className="text-[11px] text-white/45">
+              Host: {connection?.jaystarblissApiBaseHost || 'Not configured'}
+            </div>
           </div>
 
           <div className="p-3.5 rounded-lg border border-white/10 bg-[#0D0F14] space-y-1">
-            <div className="text-[11px] text-white/50 flex items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Official School Directory</span>
+            <div className="text-[11px] text-white/50 flex items-center justify-between gap-1.5">
+              <span className="flex items-center gap-1.5">
+                <CheckCircle2
+                  className={`w-3.5 h-3.5 ${
+                    connection?.schoolDirectoryStale ? 'text-amber-400' : 'text-emerald-400'
+                  }`}
+                />
+                <span>Official School Directory</span>
+              </span>
+              {connection?.schoolDirectoryStale && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/30 text-[9px] font-bold uppercase">
+                  Stale
+                </span>
+              )}
             </div>
             <div className="text-xs font-bold text-white tabular-nums">
-              {activeOfficialSchools.length} active official school
+              {activeOfficialSchools.length} active school
               {activeOfficialSchools.length === 1 ? '' : 's'}
+            </div>
+            <div className="text-[11px] text-white/45">
+              {suspendedOfficialSchools.length > 0 || deaffiliatedOfficialSchools.length > 0
+                ? `${suspendedOfficialSchools.length} suspended • ${deaffiliatedOfficialSchools.length} de-affiliated`
+                : `Status: ${connection?.lastSchoolSyncStatus || 'never_synced'}`}
             </div>
             <div className="text-[11px] text-white/45">
               Last sync: {formatShortTime(connection?.lastSchoolSyncAt)}
@@ -192,8 +232,51 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
             <div className="text-[11px] text-white/45 truncate">
               {connection?.cloudinaryProjectPreset || 'bb-student-projects-signed'}
             </div>
+            <div className="text-[11px] text-white/45 truncate">
+              {connection?.cloudinaryProfilePreset || 'bb-profiles-signed'}
+            </div>
           </div>
         </div>
+
+        {hasIntegrationAlerts && (
+          <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-3.5 space-y-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-amber-200">
+              <span className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span>Ecosystem Sync &amp; Verification Telemetry</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-3 tabular-nums text-[10px]">
+                <span>Webhook failures: {connection?.failedWebhookCount || 0}</span>
+                <span>• Entitlement failures: {connection?.failedEntitlementCount || 0}</span>
+                <span>• School sync failures: {connection?.failedSchoolSyncCount || 0}</span>
+              </div>
+            </div>
+            {connection?.schoolDirectoryStale && (
+              <div className="text-amber-100/90">
+                Official school directory requires a fresh Jaystarbliss sync (missing schools,
+                failed sync, or older than 24 hours).
+              </div>
+            )}
+            {connection?.lastSchoolSyncError && (
+              <div className="text-rose-200">
+                School sync error ({formatShortTime(connection.lastSchoolSyncErrorAt)}):{' '}
+                {connection.lastSchoolSyncError}
+              </div>
+            )}
+            {connection?.lastWebhookError && (
+              <div className="text-rose-200">
+                Webhook error ({formatShortTime(connection.lastWebhookErrorAt)}):{' '}
+                {connection.lastWebhookError}
+              </div>
+            )}
+            {connection?.lastEntitlementError && (
+              <div className="text-rose-200">
+                Entitlement error ({formatShortTime(connection.lastEntitlementErrorAt)}):{' '}
+                {connection.lastEntitlementError}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
@@ -215,12 +298,18 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
           </button>
           <div className="text-[11px] text-white/50 ml-auto flex flex-wrap items-center gap-x-3 gap-y-1">
             <span>Verified Traffic: {formatShortTime(connection?.lastVerifiedCommunicationAt)}</span>
-            <span>• Webhook: {formatShortTime(connection?.lastWebhookReceivedAt)}</span>
+            <span>
+              • Webhook OK:{' '}
+              {formatShortTime(
+                connection?.lastWebhookSuccessAt || connection?.lastWebhookReceivedAt
+              )}
+            </span>
             <span>• Stats Served: {formatShortTime(connection?.lastStatisticsServedAt)}</span>
             {typeof connection?.failedDiagnosticsCount === 'number' &&
               connection.failedDiagnosticsCount > 0 && (
                 <span className="text-amber-300 font-semibold">
-                  • {connection.failedDiagnosticsCount} failed/denied
+                  • {connection.failedDiagnosticsCount} diagnostic alert
+                  {connection.failedDiagnosticsCount === 1 ? '' : 's'}
                 </span>
               )}
           </div>

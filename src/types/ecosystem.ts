@@ -179,10 +179,16 @@ export interface IntegrationDiagnosticEvent {
 
 export interface IntegrationConnectionSummary {
   apiVersion: 'v1';
+  contractVersion?: string;
   jaystarblissApiConfigured: boolean;
   jaystarblissApiBaseHost: string | null;
   hmacSigningConfigured: boolean;
   hmacRotationSecretConfigured: boolean;
+  outboundKeyConfigured?: boolean;
+  outboundKeyId?: string;
+  inboundKeyConfigured?: boolean;
+  inboundKeyId?: string;
+  inboundKeyIdStrict?: boolean;
   serviceId: string;
   ssoConfigured: boolean;
   firebaseAdminConfigured: boolean;
@@ -192,11 +198,24 @@ export interface IntegrationConnectionSummary {
   lastSchoolSyncAt: string | null;
   lastSchoolSyncStatus: string;
   lastSchoolSyncCount: number;
+  lastSchoolSyncError?: string | null;
+  lastSchoolSyncErrorAt?: string | null;
+  schoolDirectoryStale?: boolean;
   lastWebhookReceivedAt: string | null;
+  lastWebhookSuccessAt?: string | null;
+  lastWebhookError?: string | null;
+  lastWebhookErrorAt?: string | null;
   lastEntitlementCheckAt: string | null;
+  lastEntitlementError?: string | null;
+  lastEntitlementErrorAt?: string | null;
+  lastVerifiedStudentAuthAt?: string | null;
+  ssoConfirmedAt?: string | null;
   lastForwardAttemptAt: string | null;
   lastStatisticsServedAt: string | null;
   lastVerifiedCommunicationAt: string | null;
+  failedWebhookCount?: number;
+  failedEntitlementCount?: number;
+  failedSchoolSyncCount?: number;
   failedDiagnosticsCount: number;
   healthStatus: 'connected' | 'configured_unverified' | 'degraded' | 'waiting_for_configuration';
 }

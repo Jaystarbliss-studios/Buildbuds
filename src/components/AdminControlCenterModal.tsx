@@ -58,20 +58,20 @@ import {
 import {
   StudentAccessRequest,
   PublicPost,
-  DEFAULT_REGISTERED_SCHOOLS,
   SUPPORT_CONTACT_EMAIL,
   SUPPORT_WHATSAPP_DISPLAY,
   SUPPORT_WHATSAPP_URL,
   type FeedbackSubmission,
   type FeedbackStatus,
   type ContributionEvent,
+  type SchoolReviewRequest,
   FEEDBACK_CATEGORY_LABELS,
   FEEDBACK_STATUS_LABELS,
 } from '../types/community.ts';
 import {
   subscribeToRegisteredSchools,
-  adminAddRegisteredSchool,
-  adminRemoveRegisteredSchool,
+  subscribeToSchoolReviewRequests,
+  adminUpdateSchoolReviewRequestStatus,
   moderatePublicPostStatus,
   adminToggleFeaturedPost,
   adminDeletePublicPostPermanently,
@@ -84,6 +84,11 @@ import {
   subscribeToContributionEvents,
   adminReverseContributionEvent,
 } from '../utils/communityService.ts';
+import {
+  adminSyncOfficialSchools,
+  subscribeToOfficialAffiliatedSchools,
+} from '../utils/ecosystemClient.ts';
+import type { OfficialAffiliatedSchool } from '../types/ecosystem.ts';
 import { VerifiedAvatarFrame } from './MentionAndEmotes.tsx';
 
 export interface AdminReportRecord {
@@ -322,12 +327,12 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
   const [busyPostId, setBusyPostId] = useState<string | null>(null);
   const [adminFeedback, setAdminFeedback] = useState<string | null>(null);
 
-  // Registered Schools Configuration state
-  const [registeredSchools, setRegisteredSchools] = useState<string[]>(
-    DEFAULT_REGISTERED_SCHOOLS
-  );
-  const [newSchoolInput, setNewSchoolInput] = useState('');
-  const [isSavingSchool, setIsSavingSchool] = useState(false);
+  // Synchronized Official Jaystarbliss Schools & Missing-School Review Queue state
+  const [registeredSchools, setRegisteredSchools] = useState<string[]>([]);
+  const [officialSchoolRecords, setOfficialSchoolRecords] = useState<OfficialAffiliatedSchool[]>([]);
+  const [schoolReviewRequests, setSchoolReviewRequests] = useState<SchoolReviewRequest[]>([]);
+  const [isSyncingSchools, setIsSyncingSchools] = useState(false);
+  const [updatingReviewId, setUpdatingReviewId] = useState<string | null>(null);
 
   // Feedback & Contribution Ledger Moderation state
   const [feedbackSubmissions, setFeedbackSubmissions] = useState<FeedbackSubmission[]>([]);
@@ -377,6 +382,12 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
     const unsubSchools = subscribeToRegisteredSchools((schools) => {
       setRegisteredSchools(schools);
     });
+    const unsubOfficial = subscribeToOfficialAffiliatedSchools((records) => {
+      setOfficialSchoolRecords(records);
+    });
+    const unsubSchoolReviews = isSuperAdmin
+      ? subscribeToSchoolReviewRequests((reqs) => setSchoolReviewRequests(reqs))
+      : () => {};
 
     const postsQ = query(
       collection(db, 'publicPosts'),
@@ -406,6 +417,8 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
 
     return () => {
       unsubSchools();
+      unsubOfficial();
+      unsubSchoolReviews();
       unsubPosts();
       unsubFeedback();
       unsubLedger();
@@ -647,13 +660,10 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
     return registeredUsers.filter((u) => u.displayName.toLowerCase().includes(q));
   }, [registeredUsers, channelModSearch]);
 
-  // All registered schools merged with any real schools present on members
+  // Strictly active official Jaystarbliss schools only (no custom user-typed schools)
   const allSchoolOptions = useMemo(() => {
-    return normalizeRegisteredSchoolsList(
-      registeredSchools,
-      allPlatformUsers.map((u) => u.schoolName)
-    );
-  }, [registeredSchools, allPlatformUsers]);
+    return normalizeRegisteredSchoolsList(registeredSchools);
+  }, [registeredSchools]);
 
   // Student count per school
   const schoolStudentCounts = useMemo(() => {
@@ -761,34 +771,38 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
     }
   };
 
-  const handleAddSchoolSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newSchoolInput.trim()) return;
-    setIsSavingSchool(true);
+  const handleTriggerOfficialSchoolSync = async () => {
+    setIsSyncingSchools(true);
     setAdminFeedback(null);
     try {
-      const updated = await adminAddRegisteredSchool(newSchoolInput, registeredSchools);
-      setRegisteredSchools(updated);
-      setNewSchoolInput('');
-      setAdminFeedback(`Added "${newSchoolInput.trim()}" to the student school dropdown.`);
+      const result = await adminSyncOfficialSchools('full');
+      setAdminFeedback(
+        `Synchronized ${result.synced} official Jaystarbliss school(s) (${result.activeOfficialSchools} active).`
+      );
     } catch (err) {
-      setAdminFeedback(err instanceof Error ? err.message : 'Could not add school.');
+      setAdminFeedback(
+        err instanceof Error ? err.message : 'Could not synchronize official schools.'
+      );
     } finally {
-      setIsSavingSchool(false);
+      setIsSyncingSchools(false);
     }
   };
 
-  const handleRemoveSchoolClick = async (schoolName: string) => {
-    setIsSavingSchool(true);
+  const handleUpdateReviewRequest = async (
+    requestId: string,
+    status: 'approved' | 'rejected' | 'pending'
+  ) => {
+    setUpdatingReviewId(requestId);
     setAdminFeedback(null);
     try {
-      const updated = await adminRemoveRegisteredSchool(schoolName, registeredSchools);
-      setRegisteredSchools(updated);
-      setAdminFeedback(`Removed "${schoolName}" from the student school dropdown.`);
+      await adminUpdateSchoolReviewRequestStatus({ requestId, status });
+      setAdminFeedback(`Marked school review request as ${status}.`);
     } catch (err) {
-      setAdminFeedback(err instanceof Error ? err.message : 'Could not remove school.');
+      setAdminFeedback(
+        err instanceof Error ? err.message : 'Could not update school review request.'
+      );
     } finally {
-      setIsSavingSchool(false);
+      setUpdatingReviewId(null);
     }
   };
 
@@ -1875,72 +1889,141 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
             )}
 
             {/* ==============================================================
-                TAB 3: REGISTERED SCHOOLS CONFIGURATION (Super Admin Only)
+                TAB 3: OFFICIAL JAYSTARBLISS SCHOOL DIRECTORY (Read-Only Sync)
                 ============================================================== */}
             {normalizedTab === 'schools' && isSuperAdmin && (
               <div className="space-y-5 max-w-3xl">
-                <div className="pb-4 border-b border-white/10">
-                  <h3 className="text-base font-semibold text-white">
-                    Registered Schools Dropdown Configuration
-                  </h3>
-                  <p className="text-xs text-white/50 mt-0.5">
-                    Schools added here immediately appear in the dropdown list when students request Private Hub access or update their profile.
-                  </p>
+                <div className="pb-4 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">
+                      Official Jaystarbliss School Directory
+                    </h3>
+                    <p className="text-xs text-white/50 mt-0.5">
+                      Authoritative partner schools are synced automatically from Jaystarbliss Studios. Student dropdowns display only active official schools.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSyncingSchools}
+                    onClick={handleTriggerOfficialSchoolSync}
+                    className="px-3.5 py-2 rounded-md bg-[#FFF025] text-black hover:bg-[#ffe500] text-xs font-semibold cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                  >
+                    <RotateCw className={`w-3.5 h-3.5 ${isSyncingSchools ? 'animate-spin' : ''}`} />
+                    <span>{isSyncingSchools ? 'Syncing...' : 'Sync from Jaystarbliss'}</span>
+                  </button>
                 </div>
 
-                {/* Add New Registered School Form */}
-                <form
-                  onSubmit={handleAddSchoolSubmit}
-                  className="p-4 rounded-lg border border-white/10 bg-[#13161e] flex flex-col sm:flex-row gap-2.5"
-                >
-                  <input
-                    type="text"
-                    value={newSchoolInput}
-                    onChange={(e) => setNewSchoolInput(e.target.value)}
-                    placeholder="Enter partner school or academy name (e.g. Graceville College)..."
-                    required
-                    className="flex-1 px-3.5 py-2 rounded-md bg-[#0d0f14] border border-white/15 text-xs text-white focus:outline-none focus:border-[#FFF025]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isSavingSchool}
-                    className="px-4 py-2 rounded-md bg-[#FFF025] text-black hover:bg-[#ffe500] text-xs font-semibold cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>{isSavingSchool ? 'Saving...' : 'Add School to Dropdown'}</span>
-                  </button>
-                </form>
-
-                {/* Configured Schools List */}
+                {/* Synchronized Official Schools Directory (Read-Only) */}
                 <div className="border border-white/10 rounded-lg bg-[#13161e] divide-y divide-white/[0.08]">
-                  {registeredSchools.map((school) => {
-                    const count = schoolStudentCounts[school.trim().toLowerCase()] || 0;
-                    return (
-                      <div
-                        key={school}
-                        className="px-4 py-3 flex items-center justify-between gap-3"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs sm:text-sm font-medium text-white truncate">
-                            {school}
+                  {officialSchoolRecords.length === 0 ? (
+                    <div className="px-4 py-6 text-center text-xs text-white/55">
+                      No official Jaystarbliss schools have been synchronized yet. Click{' '}
+                      <strong className="text-white">Sync from Jaystarbliss</strong> above once configured.
+                    </div>
+                  ) : (
+                    officialSchoolRecords.map((school) => {
+                      const count = schoolStudentCounts[school.name.trim().toLowerCase()] || 0;
+                      return (
+                        <div
+                          key={school.id}
+                          className="px-4 py-3 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs sm:text-sm font-medium text-white truncate">
+                                {school.name}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  school.affiliationStatus === 'active'
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : school.affiliationStatus === 'suspended'
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'bg-rose-500/20 text-rose-300'
+                                }`}
+                              >
+                                {school.affiliationStatus}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-white/45 font-mono tabular-nums mt-0.5">
+                              {school.location ? `${school.location} • ` : ''}
+                              {count} registered member{count === 1 ? '' : 's'} • ID: {school.id}
+                            </div>
                           </div>
-                          <div className="text-[11px] text-white/45 font-mono tabular-nums">
-                            {count} registered member{count === 1 ? '' : 's'}
+                          <span className="text-[10px] text-white/40 uppercase font-semibold shrink-0">
+                            Jaystarbliss Official
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Missing School Review Requests Queue */}
+                <div className="border border-white/10 rounded-lg bg-[#13161e] p-4 space-y-3">
+                  <div>
+                    <h4 className="text-xs font-semibold text-white">
+                      Missing School Review Requests ({schoolReviewRequests.length})
+                    </h4>
+                    <p className="text-[11px] text-white/50 mt-0.5">
+                      Student submissions for schools not yet in the official directory. New schools must be onboarded in Jaystarbliss Studios and synced.
+                    </p>
+                  </div>
+                  {schoolReviewRequests.length === 0 ? (
+                    <div className="text-xs text-white/45 py-2">
+                      No missing school review requests submitted yet.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-white/[0.08]">
+                      {schoolReviewRequests.map((reqItem) => (
+                        <div
+                          key={reqItem.id}
+                          className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-semibold text-white">
+                                {reqItem.requestedSchoolName}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  reqItem.status === 'approved'
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : reqItem.status === 'rejected'
+                                      ? 'bg-rose-500/20 text-rose-300'
+                                      : 'bg-[#FFF025]/20 text-[#FFF025]'
+                                }`}
+                              >
+                                {reqItem.status}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-white/50 mt-0.5">
+                              {reqItem.studentFullName || reqItem.requesterEmail}
+                              {reqItem.cityOrLocation ? ` • ${reqItem.cityOrLocation}` : ''}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={updatingReviewId === reqItem.id}
+                              onClick={() => handleUpdateReviewRequest(reqItem.id, 'approved')}
+                              className="px-2.5 py-1 rounded border border-white/15 text-[11px] text-emerald-300 hover:bg-white/[0.06] cursor-pointer disabled:opacity-40"
+                            >
+                              Mark Reviewed
+                            </button>
+                            <button
+                              type="button"
+                              disabled={updatingReviewId === reqItem.id}
+                              onClick={() => handleUpdateReviewRequest(reqItem.id, 'rejected')}
+                              className="px-2.5 py-1 rounded border border-white/15 text-[11px] text-white/60 hover:bg-white/[0.06] cursor-pointer disabled:opacity-40"
+                            >
+                              Dismiss
+                            </button>
                           </div>
                         </div>
-
-                        <button
-                          type="button"
-                          disabled={isSavingSchool || registeredSchools.length <= 1}
-                          onClick={() => handleRemoveSchoolClick(school)}
-                          className="px-2.5 py-1 rounded-md border border-white/15 text-xs text-white/65 hover:text-white hover:bg-white/[0.08] cursor-pointer disabled:opacity-40 inline-flex items-center gap-1"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Remove</span>
-                        </button>
-                      </div>
-                    );
-                  })}
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Support Contact Verification Info */}
@@ -1949,7 +2032,7 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
                     Student Support Notice (Displayed Below School Dropdowns)
                   </div>
                   <p className="text-white/60 leading-relaxed">
-                    When a student checks the dropdown and does not see their school listed, they are instructed to contact support at{' '}
+                    When a student checks the dropdown and does not see their school listed, they can submit a review request or contact support at{' '}
                     <a
                       href={`mailto:${SUPPORT_CONTACT_EMAIL}`}
                       className="text-[#FFF025] underline"
@@ -1964,8 +2047,8 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
                       className="text-[#FFF025] underline"
                     >
                       {SUPPORT_WHATSAPP_DISPLAY} on WhatsApp
-                    </a>{' '}
-                    for verification and school onboarding.
+                    </a>
+                    .
                   </p>
                 </div>
               </div>

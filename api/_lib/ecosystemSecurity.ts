@@ -9,7 +9,7 @@ export const JAYSTARBLISS_SERVICE_ID = 'jaystarbliss-studios';
 export const DEFAULT_TIMESTAMP_SKEW_SECONDS = 300; // 5-minute replay window
 export const DEFAULT_PRODUCTION_ORIGIN = 'https://buildbuds.jaystarblissstudios.com';
 
-// Canonical V1.1 shared HMAC test vector (documented in docs/BUILD-BUDS-ECOSYSTEM-INTEGRATION.md)
+// Canonical V1.1 shared HMAC test vector — Service Requests (7-line payload + v1=<hex>)
 export const CANONICAL_HMAC_TEST_VECTOR = {
   secret: 'jbs-v1-test-vector-secret-2026',
   serviceId: BUILD_BUDS_SERVICE_ID,
@@ -21,6 +21,19 @@ export const CANONICAL_HMAC_TEST_VECTOR = {
   rawBody: '{"jaystarblissStudentId":"stu_001","buildBudsUid":"jbs_uid_001","action":"publish_post"}',
 } as const;
 
+// Canonical V1.1 shared HMAC test vector — Dedicated Webhooks (6-line payload + v1=<hex>)
+export const CANONICAL_WEBHOOK_TEST_VECTOR = {
+  secret: 'jbs-v1-test-vector-secret-2026',
+  serviceId: JAYSTARBLISS_SERVICE_ID,
+  keyId: 'jbs-v1',
+  timestamp: '1765450000',
+  nonce: 'fedcba9876543210fedcba9876543210',
+  eventId: 'evt_vector_school_001',
+  deliveryId: 'dlv_vector_001',
+  rawBody:
+    '{"apiVersion":"v1","eventId":"evt_vector_school_001","eventType":"school.approved","payload":{"id":"sch_001","name":"Sunrise STEM Academy"}}',
+} as const;
+
 // Bounded in-memory replay nonce store (nonce -> expiresAtMs)
 const replayNonceCache = new Map<string, number>();
 const MAX_NONCE_CACHE_SIZE = 10_000;
@@ -30,49 +43,113 @@ const rateLimitBuckets = new Map<string, number[]>();
 const MAX_RATE_BUCKETS = 5_000;
 
 export function getBuildBudsServiceId(): string {
-  return (process.env.JBS_INTEGRATION_SERVICE_ID || BUILD_BUDS_SERVICE_ID).trim() || BUILD_BUDS_SERVICE_ID;
+  return (
+    (process.env.JBS_INTEGRATION_SERVICE_ID || BUILD_BUDS_SERVICE_ID).trim().toLowerCase() ||
+    BUILD_BUDS_SERVICE_ID
+  );
+}
+
+export function getOutboundKeyId(): string {
+  return (
+    (process.env.JBS_OUTBOUND_KEY_ID || process.env.JBS_INTEGRATION_KEY_ID || 'bb-v1').trim() ||
+    'bb-v1'
+  );
+}
+
+export function getExplicitInboundExpectedKeyId(): string {
+  return (
+    process.env.JBS_INBOUND_KEY_ID ||
+    process.env.JBS_INBOUND_WEBHOOK_KEY_ID ||
+    ''
+  ).trim();
+}
+
+export function getInboundKeyIdDisplay(): string {
+  return (
+    process.env.JBS_INBOUND_KEY_ID ||
+    process.env.JBS_INBOUND_WEBHOOK_KEY_ID ||
+    'jbs-v1'
+  ).trim();
 }
 
 export function computeBodySha256(rawBody: string | Buffer): string {
-  return crypto.createHash('sha256').update(rawBody || '').digest('hex');
+  return crypto.createHash('sha256').update(rawBody || '').digest('hex').toLowerCase();
 }
 
 /**
- * Canonical V1.1 8-field newline-delimited signing payload:
- *   v1\n<serviceId>\n<keyId>\n<timestamp>\n<nonce>\n<METHOD>\n<path>\n<bodySha256>
+ * Canonical V1.1 7-line Service-Request signing payload:
+ *   METHOD
+ *   CANONICAL_PATH
+ *   TIMESTAMP
+ *   NONCE
+ *   SHA256_OF_EXACT_RAW_BODY
+ *   SERVICE_ID
+ *   KEY_ID
  */
 export function buildCanonicalSignaturePayload(params: {
-  serviceId: string;
-  keyId: string;
-  timestamp: string;
-  nonce: string;
   method: string;
   path: string;
+  timestamp: string;
+  nonce: string;
   bodySha256: string;
-  apiVersion?: string;
+  serviceId: string;
+  keyId: string;
 }): string {
-  const version = String(params.apiVersion || ECOSYSTEM_API_VERSION).trim();
-  const cleanMethod = String(params.method || 'GET').toUpperCase();
-  const cleanPath = String(params.path || '/').split('?')[0];
+  const cleanMethod = String(params.method || 'GET').trim().toUpperCase();
+  const cleanPath = String(params.path || '/').split('?')[0].trim() || '/';
   return [
-    version,
-    params.serviceId.trim(),
-    params.keyId.trim(),
-    params.timestamp.trim(),
-    params.nonce.trim(),
     cleanMethod,
     cleanPath,
-    params.bodySha256.toLowerCase(),
+    String(params.timestamp || '').trim(),
+    String(params.nonce || '').trim(),
+    String(params.bodySha256 || '').trim().toLowerCase(),
+    String(params.serviceId || '').trim().toLowerCase(),
+    String(params.keyId || '').trim(),
+  ].join('\n');
+}
+
+/**
+ * Canonical V1.1 6-line Dedicated Webhook signing payload:
+ *   TIMESTAMP
+ *   NONCE
+ *   EVENT_ID
+ *   SERVICE_ID
+ *   KEY_ID
+ *   SHA256_OF_EXACT_RAW_BODY
+ */
+export function buildCanonicalWebhookPayload(params: {
+  timestamp: string;
+  nonce: string;
+  eventId: string;
+  serviceId: string;
+  keyId: string;
+  bodySha256: string;
+}): string {
+  return [
+    String(params.timestamp || '').trim(),
+    String(params.nonce || '').trim(),
+    String(params.eventId || '').trim(),
+    String(params.serviceId || '').trim().toLowerCase(),
+    String(params.keyId || '').trim(),
+    String(params.bodySha256 || '').trim().toLowerCase(),
   ].join('\n');
 }
 
 export function computeHmacSha256Hex(payload: string, secret: string): string {
-  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex').toLowerCase();
+}
+
+export function formatV1Signature(hmacHex: string): string {
+  return `v1=${String(hmacHex || '').trim().toLowerCase()}`;
+}
+
+export function isValidV1SignatureFormat(headerVal: string): boolean {
+  return /^v1=[0-9a-f]{64}$/.test(String(headerVal || '').trim());
 }
 
 export function safeTimingEqualHex(a: string, b: string): boolean {
-  const normA = String(a || '').trim().toLowerCase();
-  const normB = String(b || '').trim().toLowerCase();
+  const normA = String(a || '').trim();
+  const normB = String(b || '').trim();
   if (!normA || !normB || normA.length !== normB.length) {
     return false;
   }
@@ -103,28 +180,73 @@ export function signServiceRequest(params: {
   'X-JBS-Nonce': string;
   'X-JBS-Signature': string;
 } {
-  const serviceId = (params.serviceId || getBuildBudsServiceId()).trim();
-  const keyId = (params.keyId || process.env.JBS_INTEGRATION_KEY_ID || 'bb-v1').trim();
+  const serviceId = (params.serviceId || getBuildBudsServiceId()).trim().toLowerCase();
+  const keyId = (params.keyId || getOutboundKeyId()).trim();
   const timestamp = params.timestamp || String(Math.floor(Date.now() / 1000));
   const nonce = params.nonce || crypto.randomBytes(16).toString('hex');
   const bodySha256 = computeBodySha256(params.body || '');
   const canonical = buildCanonicalSignaturePayload({
-    apiVersion: ECOSYSTEM_API_VERSION,
-    serviceId,
-    keyId,
-    timestamp,
-    nonce,
     method: params.method,
     path: params.path,
+    timestamp,
+    nonce,
     bodySha256,
+    serviceId,
+    keyId,
   });
-  const signature = computeHmacSha256Hex(canonical, params.secret);
+  const signature = formatV1Signature(computeHmacSha256Hex(canonical, params.secret));
   return {
     'X-JBS-API-Version': ECOSYSTEM_API_VERSION,
     'X-JBS-Service-Id': serviceId,
     'X-JBS-Key-Id': keyId,
     'X-JBS-Timestamp': timestamp,
     'X-JBS-Nonce': nonce,
+    'X-JBS-Signature': signature,
+  };
+}
+
+export function signWebhookRequest(params: {
+  eventId: string;
+  deliveryId?: string;
+  body: string;
+  secret: string;
+  serviceId?: string;
+  keyId?: string;
+  timestamp?: string;
+  nonce?: string;
+}): {
+  'X-JBS-API-Version': string;
+  'X-JBS-Service-Id': string;
+  'X-JBS-Key-Id': string;
+  'X-JBS-Timestamp': string;
+  'X-JBS-Nonce': string;
+  'X-JBS-Event-Id': string;
+  'X-JBS-Delivery-Id': string;
+  'X-JBS-Signature': string;
+} {
+  const serviceId = (params.serviceId || JAYSTARBLISS_SERVICE_ID).trim().toLowerCase();
+  const keyId = (params.keyId || getInboundKeyIdDisplay()).trim();
+  const timestamp = params.timestamp || String(Math.floor(Date.now() / 1000));
+  const nonce = params.nonce || crypto.randomBytes(16).toString('hex');
+  const deliveryId = (params.deliveryId || `dlv_${crypto.randomBytes(12).toString('hex')}`).trim();
+  const bodySha256 = computeBodySha256(params.body || '');
+  const canonical = buildCanonicalWebhookPayload({
+    timestamp,
+    nonce,
+    eventId: params.eventId,
+    serviceId,
+    keyId,
+    bodySha256,
+  });
+  const signature = formatV1Signature(computeHmacSha256Hex(canonical, params.secret));
+  return {
+    'X-JBS-API-Version': ECOSYSTEM_API_VERSION,
+    'X-JBS-Service-Id': serviceId,
+    'X-JBS-Key-Id': keyId,
+    'X-JBS-Timestamp': timestamp,
+    'X-JBS-Nonce': nonce,
+    'X-JBS-Event-Id': params.eventId.trim(),
+    'X-JBS-Delivery-Id': deliveryId,
     'X-JBS-Signature': signature,
   };
 }
@@ -198,31 +320,32 @@ export interface HmacVerificationResult {
   usedPreviousSecret?: boolean;
   nonce?: string;
   timestamp?: number;
+  eventId?: string;
+  deliveryId?: string;
 }
 
-/**
- * Verifies an incoming canonical V1.1 HMAC-SHA256 service-to-service or webhook request.
- * Enforces:
- *  - X-JBS-API-Version === 'v1'
- *  - X-JBS-Service-Id === expectedServiceId (defaults to 'jaystarbliss-studios')
- *  - X-JBS-Key-Id present
- *  - Timestamp freshness within ±300s
- *  - Constant-time HMAC verification (primary + previous rotation secret)
- *  - In-memory replay nonce protection
- */
-export function verifyServiceRequestSignature(params: {
+function verifyCommonHmacHeaders(params: {
   headers: Record<string, string | string[] | undefined>;
-  method: string;
-  path: string;
-  rawBody: string;
   expectedServiceId?: string;
+  expectedKeyId?: string;
   primarySecret?: string;
   previousSecret?: string;
   maxSkewSeconds?: number;
   nowSeconds?: number;
-  replayNamespace?: string;
-  skipReplayCheck?: boolean;
-}): HmacVerificationResult {
+}): {
+  ok: true;
+  primary: string;
+  previous: string;
+  versionHeader: string;
+  serviceIdHeader: string;
+  keyIdHeader: string;
+  timestampHeader: string;
+  parsedTs: number;
+  nonceHeader: string;
+  signatureHeader: string;
+  nowSec: number;
+  maxSkew: number;
+} | { ok: false; error: string } {
   const primary = (params.primarySecret ?? process.env.JBS_INTEGRATION_HMAC_SECRET ?? '').trim();
   const previous = (
     params.previousSecret ??
@@ -232,13 +355,13 @@ export function verifyServiceRequestSignature(params: {
 
   if (!primary) {
     return {
-      valid: false,
+      ok: false,
       error: 'Integration HMAC signing secret is not configured on this server.',
     };
   }
 
   const versionHeader = getHeaderValue(params.headers, 'x-jbs-api-version');
-  const serviceIdHeader = getHeaderValue(params.headers, 'x-jbs-service-id');
+  const serviceIdHeader = getHeaderValue(params.headers, 'x-jbs-service-id').toLowerCase();
   const keyIdHeader = getHeaderValue(params.headers, 'x-jbs-key-id');
   const timestampHeader = getHeaderValue(params.headers, 'x-jbs-timestamp');
   const nonceHeader = getHeaderValue(params.headers, 'x-jbs-nonce');
@@ -253,7 +376,7 @@ export function verifyServiceRequestSignature(params: {
     !signatureHeader
   ) {
     return {
-      valid: false,
+      ok: false,
       error:
         'Missing required authentication headers (X-JBS-API-Version, X-JBS-Service-Id, X-JBS-Key-Id, X-JBS-Timestamp, X-JBS-Nonce, X-JBS-Signature).',
     };
@@ -261,56 +384,110 @@ export function verifyServiceRequestSignature(params: {
 
   if (versionHeader !== ECOSYSTEM_API_VERSION) {
     return {
-      valid: false,
+      ok: false,
       error: `Unsupported X-JBS-API-Version "${versionHeader}". Expected "${ECOSYSTEM_API_VERSION}".`,
     };
   }
 
-  const expectedService = (params.expectedServiceId || JAYSTARBLISS_SERVICE_ID).trim();
+  const expectedService = (params.expectedServiceId || JAYSTARBLISS_SERVICE_ID)
+    .trim()
+    .toLowerCase();
   if (serviceIdHeader !== expectedService) {
     return {
-      valid: false,
+      ok: false,
       error: `Unauthorized X-JBS-Service-Id "${serviceIdHeader}". Expected "${expectedService}".`,
+    };
+  }
+
+  const expectedKey = (params.expectedKeyId ?? getExplicitInboundExpectedKeyId()).trim();
+  if (expectedKey && keyIdHeader !== expectedKey) {
+    return {
+      ok: false,
+      error: `Unauthorized X-JBS-Key-Id "${keyIdHeader}". Expected "${expectedKey}".`,
     };
   }
 
   const parsedTs = Number(timestampHeader);
   if (!Number.isFinite(parsedTs) || parsedTs <= 0 || !Number.isInteger(parsedTs)) {
-    return { valid: false, error: 'Invalid X-JBS-Timestamp header.' };
+    return { ok: false, error: 'Invalid X-JBS-Timestamp header.' };
   }
 
   const nowSec = params.nowSeconds ?? Math.floor(Date.now() / 1000);
   const maxSkew = params.maxSkewSeconds ?? DEFAULT_TIMESTAMP_SKEW_SECONDS;
   if (Math.abs(nowSec - parsedTs) > maxSkew) {
     return {
-      valid: false,
+      ok: false,
       error: 'Request timestamp is outside the permitted freshness window.',
     };
   }
 
   if (nonceHeader.length < 8 || nonceHeader.length > 128) {
-    return { valid: false, error: 'Invalid X-JBS-Nonce header.' };
+    return { ok: false, error: 'Invalid X-JBS-Nonce header.' };
+  }
+
+  if (!isValidV1SignatureFormat(signatureHeader)) {
+    return {
+      ok: false,
+      error: 'Invalid X-JBS-Signature format. Expected v1=<64-char-lowercase-hex>.',
+    };
+  }
+
+  return {
+    ok: true,
+    primary,
+    previous,
+    versionHeader,
+    serviceIdHeader,
+    keyIdHeader,
+    timestampHeader,
+    parsedTs,
+    nonceHeader,
+    signatureHeader,
+    nowSec,
+    maxSkew,
+  };
+}
+
+/**
+ * Verifies an incoming canonical V1.1 HMAC-SHA256 service-to-service request (7-line payload + v1=<hex>).
+ */
+export function verifyServiceRequestSignature(params: {
+  headers: Record<string, string | string[] | undefined>;
+  method: string;
+  path: string;
+  rawBody: string;
+  expectedServiceId?: string;
+  expectedKeyId?: string;
+  primarySecret?: string;
+  previousSecret?: string;
+  maxSkewSeconds?: number;
+  nowSeconds?: number;
+  replayNamespace?: string;
+  skipReplayCheck?: boolean;
+}): HmacVerificationResult {
+  const common = verifyCommonHmacHeaders(params);
+  if (!common.ok) {
+    return { valid: false, error: common.error };
   }
 
   const bodySha256 = computeBodySha256(params.rawBody || '');
   const canonical = buildCanonicalSignaturePayload({
-    apiVersion: versionHeader,
-    serviceId: serviceIdHeader,
-    keyId: keyIdHeader,
-    timestamp: timestampHeader,
-    nonce: nonceHeader,
     method: params.method,
     path: params.path,
+    timestamp: common.timestampHeader,
+    nonce: common.nonceHeader,
     bodySha256,
+    serviceId: common.serviceIdHeader,
+    keyId: common.keyIdHeader,
   });
 
-  const expectedPrimary = computeHmacSha256Hex(canonical, primary);
-  let matched = safeTimingEqualHex(signatureHeader, expectedPrimary);
+  const expectedPrimary = formatV1Signature(computeHmacSha256Hex(canonical, common.primary));
+  let matched = safeTimingEqualHex(common.signatureHeader, expectedPrimary);
   let usedPreviousSecret = false;
 
-  if (!matched && previous) {
-    const expectedPrevious = computeHmacSha256Hex(canonical, previous);
-    if (safeTimingEqualHex(signatureHeader, expectedPrevious)) {
+  if (!matched && common.previous) {
+    const expectedPrevious = formatV1Signature(computeHmacSha256Hex(canonical, common.previous));
+    if (safeTimingEqualHex(common.signatureHeader, expectedPrevious)) {
       matched = true;
       usedPreviousSecret = true;
     }
@@ -323,9 +500,9 @@ export function verifyServiceRequestSignature(params: {
   if (!params.skipReplayCheck) {
     const fresh = consumeReplayNonce(
       params.replayNamespace || 'jbs_hmac',
-      nonceHeader,
-      maxSkew * 2,
-      nowSec * 1000
+      common.nonceHeader,
+      common.maxSkew * 2,
+      common.nowSec * 1000
     );
     if (!fresh) {
       return {
@@ -337,36 +514,113 @@ export function verifyServiceRequestSignature(params: {
 
   return {
     valid: true,
-    serviceId: serviceIdHeader,
-    keyId: keyIdHeader,
+    serviceId: common.serviceIdHeader,
+    keyId: common.keyIdHeader,
     usedPreviousSecret,
-    nonce: nonceHeader,
-    timestamp: parsedTs,
+    nonce: common.nonceHeader,
+    timestamp: common.parsedTs,
   };
 }
 
 /**
- * Verifies canonical V1.1 HMAC signature AND enforces persistent cross-instance replay protection
- * via Firestore `integrationReplayNonces/{namespace}_{nonce}` atomic create-if-absent.
+ * Verifies an incoming canonical V1.1 dedicated webhook request (6-line payload + v1=<hex>).
+ * Requires `X-JBS-Event-Id` and `X-JBS-Delivery-Id`.
  */
-export async function verifyServiceRequestSignaturePersistent(params: {
+export function verifyWebhookSignature(params: {
   headers: Record<string, string | string[] | undefined>;
-  method: string;
-  path: string;
   rawBody: string;
   expectedServiceId?: string;
+  expectedKeyId?: string;
+  expectedEventId?: string;
   primarySecret?: string;
   previousSecret?: string;
   maxSkewSeconds?: number;
   nowSeconds?: number;
   replayNamespace?: string;
-  persistReplayFn?: (docId: string, data: Record<string, unknown>) => Promise<{ created: boolean }>;
-}): Promise<HmacVerificationResult> {
-  const result = verifyServiceRequestSignature({
-    ...params,
-    skipReplayCheck: false,
+  skipReplayCheck?: boolean;
+}): HmacVerificationResult {
+  const common = verifyCommonHmacHeaders(params);
+  if (!common.ok) {
+    return { valid: false, error: common.error };
+  }
+
+  const eventIdHeader = getHeaderValue(params.headers, 'x-jbs-event-id');
+  const deliveryIdHeader = getHeaderValue(params.headers, 'x-jbs-delivery-id');
+
+  if (!eventIdHeader) {
+    return { valid: false, error: 'Missing required webhook header X-JBS-Event-Id.' };
+  }
+  if (!deliveryIdHeader) {
+    return { valid: false, error: 'Missing required webhook header X-JBS-Delivery-Id.' };
+  }
+  if (params.expectedEventId && eventIdHeader !== params.expectedEventId.trim()) {
+    return {
+      valid: false,
+      error: `X-JBS-Event-Id "${eventIdHeader}" does not match payload eventId "${params.expectedEventId}".`,
+    };
+  }
+
+  const bodySha256 = computeBodySha256(params.rawBody || '');
+  const canonical = buildCanonicalWebhookPayload({
+    timestamp: common.timestampHeader,
+    nonce: common.nonceHeader,
+    eventId: eventIdHeader,
+    serviceId: common.serviceIdHeader,
+    keyId: common.keyIdHeader,
+    bodySha256,
   });
 
+  const expectedPrimary = formatV1Signature(computeHmacSha256Hex(canonical, common.primary));
+  let matched = safeTimingEqualHex(common.signatureHeader, expectedPrimary);
+  let usedPreviousSecret = false;
+
+  if (!matched && common.previous) {
+    const expectedPrevious = formatV1Signature(computeHmacSha256Hex(canonical, common.previous));
+    if (safeTimingEqualHex(common.signatureHeader, expectedPrevious)) {
+      matched = true;
+      usedPreviousSecret = true;
+    }
+  }
+
+  if (!matched) {
+    return { valid: false, error: 'Invalid webhook HMAC signature.' };
+  }
+
+  if (!params.skipReplayCheck) {
+    const fresh = consumeReplayNonce(
+      params.replayNamespace || 'jbs_webhook',
+      common.nonceHeader,
+      common.maxSkew * 2,
+      common.nowSec * 1000
+    );
+    if (!fresh) {
+      return {
+        valid: false,
+        error: 'Replay detected: webhook nonce has already been used.',
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    serviceId: common.serviceIdHeader,
+    keyId: common.keyIdHeader,
+    usedPreviousSecret,
+    nonce: common.nonceHeader,
+    timestamp: common.parsedTs,
+    eventId: eventIdHeader,
+    deliveryId: deliveryIdHeader,
+  };
+}
+
+async function persistReplayNonceResult(params: {
+  result: HmacVerificationResult;
+  replayNamespace?: string;
+  maxSkewSeconds?: number;
+  nowSeconds?: number;
+  persistReplayFn?: (docId: string, data: Record<string, unknown>) => Promise<{ created: boolean }>;
+}): Promise<HmacVerificationResult> {
+  const { result } = params;
   if (!result.valid || !result.nonce) {
     return result;
   }
@@ -381,6 +635,8 @@ export async function verifyServiceRequestSignaturePersistent(params: {
     nonce: result.nonce,
     serviceId: result.serviceId || JAYSTARBLISS_SERVICE_ID,
     keyId: result.keyId || 'unknown',
+    ...(result.eventId ? { eventId: result.eventId } : {}),
+    ...(result.deliveryId ? { deliveryId: result.deliveryId } : {}),
     createdAt: new Date(nowSec * 1000).toISOString(),
     expiresAt: new Date((nowSec + maxSkew * 2) * 1000).toISOString(),
   };
@@ -410,6 +666,65 @@ export async function verifyServiceRequestSignaturePersistent(params: {
   }
 
   return result;
+}
+
+/**
+ * Verifies canonical V1.1 service-request HMAC signature AND enforces persistent cross-instance replay protection.
+ */
+export async function verifyServiceRequestSignaturePersistent(params: {
+  headers: Record<string, string | string[] | undefined>;
+  method: string;
+  path: string;
+  rawBody: string;
+  expectedServiceId?: string;
+  expectedKeyId?: string;
+  primarySecret?: string;
+  previousSecret?: string;
+  maxSkewSeconds?: number;
+  nowSeconds?: number;
+  replayNamespace?: string;
+  persistReplayFn?: (docId: string, data: Record<string, unknown>) => Promise<{ created: boolean }>;
+}): Promise<HmacVerificationResult> {
+  const result = verifyServiceRequestSignature({
+    ...params,
+    skipReplayCheck: false,
+  });
+  return persistReplayNonceResult({
+    result,
+    replayNamespace: params.replayNamespace || 'jbs_hmac',
+    maxSkewSeconds: params.maxSkewSeconds,
+    nowSeconds: params.nowSeconds,
+    persistReplayFn: params.persistReplayFn,
+  });
+}
+
+/**
+ * Verifies canonical V1.1 dedicated 6-line webhook HMAC signature AND enforces persistent cross-instance replay protection.
+ */
+export async function verifyWebhookSignaturePersistent(params: {
+  headers: Record<string, string | string[] | undefined>;
+  rawBody: string;
+  expectedServiceId?: string;
+  expectedKeyId?: string;
+  expectedEventId?: string;
+  primarySecret?: string;
+  previousSecret?: string;
+  maxSkewSeconds?: number;
+  nowSeconds?: number;
+  replayNamespace?: string;
+  persistReplayFn?: (docId: string, data: Record<string, unknown>) => Promise<{ created: boolean }>;
+}): Promise<HmacVerificationResult> {
+  const result = verifyWebhookSignature({
+    ...params,
+    skipReplayCheck: false,
+  });
+  return persistReplayNonceResult({
+    result,
+    replayNamespace: params.replayNamespace || 'jbs_webhook',
+    maxSkewSeconds: params.maxSkewSeconds,
+    nowSeconds: params.nowSeconds,
+    persistReplayFn: params.persistReplayFn,
+  });
 }
 
 /**
@@ -535,7 +850,7 @@ export function applyStrictCorsHeaders(
   res.setHeader('Access-Control-Allow-Methods', methods);
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Idempotency-Key, X-JBS-Timestamp, X-JBS-Nonce, X-JBS-Signature, X-JBS-Key-Id, X-JBS-Service-Id, X-JBS-API-Version'
+    'Content-Type, Authorization, Idempotency-Key, X-JBS-Timestamp, X-JBS-Nonce, X-JBS-Signature, X-JBS-Key-Id, X-JBS-Service-Id, X-JBS-API-Version, X-JBS-Delivery-Id, X-JBS-Event-Id'
   );
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');

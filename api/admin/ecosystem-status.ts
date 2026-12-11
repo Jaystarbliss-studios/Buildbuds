@@ -3,6 +3,7 @@ import { verifyFirebaseIdTokenOptional } from '../_lib/firebaseAuthVerifier.ts';
 import {
   applyStrictCorsHeaders,
   ECOSYSTEM_API_VERSION,
+  ECOSYSTEM_CONTRACT_VERSION,
   getBuildBudsServiceId,
 } from '../_lib/ecosystemSecurity.ts';
 import {
@@ -22,17 +23,21 @@ import type {
   OfficialAffiliatedSchool,
 } from '../../src/types/ecosystem.ts';
 
+const SCHOOL_DIRECTORY_STALE_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Computes an honest integration health status:
  * - NEVER reports `connected` merely because env vars exist.
  * - Requires at least one verified authenticated communication (`lastVerifiedCommunicationAt`)
  *   to report `connected`; otherwise reports `configured_unverified`.
+ * - Reports `degraded` if required config is incomplete or active sync failures exist.
  */
 export function computeHonestIntegrationHealthStatus(params: {
   jaystarblissApiConfigured: boolean;
   firebaseAdminConfigured: boolean;
   cloudinaryConfigured: boolean;
   lastVerifiedCommunicationAt: string | null;
+  hasActiveFailure?: boolean;
 }): IntegrationConnectionSummary['healthStatus'] {
   if (!params.jaystarblissApiConfigured && !params.firebaseAdminConfigured) {
     return 'waiting_for_configuration';
@@ -46,6 +51,9 @@ export function computeHonestIntegrationHealthStatus(params: {
   }
   if (!params.lastVerifiedCommunicationAt) {
     return 'configured_unverified';
+  }
+  if (params.hasActiveFailure) {
+    return 'degraded';
   }
   return 'connected';
 }
@@ -84,11 +92,23 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   let lastSchoolSyncAt: string | null = null;
   let lastSchoolSyncStatus = 'never_synced';
   let lastSchoolSyncCount = 0;
+  let lastSchoolSyncError: string | null = null;
+  let lastSchoolSyncErrorAt: string | null = null;
   let lastWebhookReceivedAt: string | null = null;
+  let lastWebhookSuccessAt: string | null = null;
+  let lastWebhookError: string | null = null;
+  let lastWebhookErrorAt: string | null = null;
   let lastEntitlementCheckAt: string | null = null;
+  let lastEntitlementError: string | null = null;
+  let lastEntitlementErrorAt: string | null = null;
+  let lastVerifiedStudentAuthAt: string | null = null;
+  let ssoConfirmedAt: string | null = null;
   let lastForwardAttemptAt: string | null = null;
   let lastStatisticsServedAt: string | null = null;
   let lastVerifiedCommunicationAt: string | null = null;
+  let failedWebhookCount = 0;
+  let failedEntitlementCount = 0;
+  let failedSchoolSyncCount = 0;
 
   let officialSchools: OfficialAffiliatedSchool[] = [];
   let showcaseForwards: JaystarblissShowcaseForward[] = [];
@@ -104,35 +124,32 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       ]);
 
       if (statusSnap.exists && statusSnap.data) {
-        lastSchoolSyncAt =
-          typeof statusSnap.data.lastSchoolSyncAt === 'string'
-            ? statusSnap.data.lastSchoolSyncAt
-            : null;
+        const strOrNull = (val: unknown): string | null =>
+          typeof val === 'string' && val.trim() ? val : null;
+
+        lastSchoolSyncAt = strOrNull(statusSnap.data.lastSchoolSyncAt);
         lastSchoolSyncStatus =
           typeof statusSnap.data.lastSchoolSyncStatus === 'string'
             ? statusSnap.data.lastSchoolSyncStatus
             : 'never_synced';
         lastSchoolSyncCount = Number(statusSnap.data.lastSchoolSyncCount) || 0;
-        lastWebhookReceivedAt =
-          typeof statusSnap.data.lastWebhookReceivedAt === 'string'
-            ? statusSnap.data.lastWebhookReceivedAt
-            : null;
-        lastEntitlementCheckAt =
-          typeof statusSnap.data.lastEntitlementCheckAt === 'string'
-            ? statusSnap.data.lastEntitlementCheckAt
-            : null;
-        lastForwardAttemptAt =
-          typeof statusSnap.data.lastForwardAttemptAt === 'string'
-            ? statusSnap.data.lastForwardAttemptAt
-            : null;
-        lastStatisticsServedAt =
-          typeof statusSnap.data.lastStatisticsServedAt === 'string'
-            ? statusSnap.data.lastStatisticsServedAt
-            : null;
-        lastVerifiedCommunicationAt =
-          typeof statusSnap.data.lastVerifiedCommunicationAt === 'string'
-            ? statusSnap.data.lastVerifiedCommunicationAt
-            : null;
+        lastSchoolSyncError = strOrNull(statusSnap.data.lastSchoolSyncError);
+        lastSchoolSyncErrorAt = strOrNull(statusSnap.data.lastSchoolSyncErrorAt);
+        lastWebhookReceivedAt = strOrNull(statusSnap.data.lastWebhookReceivedAt);
+        lastWebhookSuccessAt = strOrNull(statusSnap.data.lastWebhookSuccessAt);
+        lastWebhookError = strOrNull(statusSnap.data.lastWebhookError);
+        lastWebhookErrorAt = strOrNull(statusSnap.data.lastWebhookErrorAt);
+        lastEntitlementCheckAt = strOrNull(statusSnap.data.lastEntitlementCheckAt);
+        lastEntitlementError = strOrNull(statusSnap.data.lastEntitlementError);
+        lastEntitlementErrorAt = strOrNull(statusSnap.data.lastEntitlementErrorAt);
+        lastVerifiedStudentAuthAt = strOrNull(statusSnap.data.lastVerifiedStudentAuthAt);
+        ssoConfirmedAt = strOrNull(statusSnap.data.ssoConfirmedAt) || lastVerifiedStudentAuthAt;
+        lastForwardAttemptAt = strOrNull(statusSnap.data.lastForwardAttemptAt);
+        lastStatisticsServedAt = strOrNull(statusSnap.data.lastStatisticsServedAt);
+        lastVerifiedCommunicationAt = strOrNull(statusSnap.data.lastVerifiedCommunicationAt);
+        failedWebhookCount = Number(statusSnap.data.failedWebhookCount) || 0;
+        failedEntitlementCount = Number(statusSnap.data.failedEntitlementCount) || 0;
+        failedSchoolSyncCount = Number(statusSnap.data.failedSchoolSyncCount) || 0;
       }
 
       officialSchools = schoolsDocs
@@ -166,20 +183,37 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     (d) => d.status === 'failed' || d.status === 'denied'
   ).length;
 
+  const activeOfficialCount = officialSchools.filter(
+    (s) => s.affiliationStatus === 'active'
+  ).length;
+  const lastSchoolSyncMs = lastSchoolSyncAt ? Date.parse(lastSchoolSyncAt) : NaN;
+  const schoolDirectoryStale =
+    lastSchoolSyncStatus === 'failed' ||
+    activeOfficialCount === 0 ||
+    !Number.isFinite(lastSchoolSyncMs) ||
+    Date.now() - lastSchoolSyncMs > SCHOOL_DIRECTORY_STALE_MS;
+
   const healthStatus = computeHonestIntegrationHealthStatus({
     jaystarblissApiConfigured: jbsCfg.configured,
     firebaseAdminConfigured: adminReady,
     cloudinaryConfigured,
     lastVerifiedCommunicationAt,
+    hasActiveFailure: Boolean(lastSchoolSyncError || lastSchoolSyncStatus === 'failed'),
   });
 
   const connection: IntegrationConnectionSummary = {
     apiVersion: ECOSYSTEM_API_VERSION,
+    contractVersion: ECOSYSTEM_CONTRACT_VERSION,
     serviceId: getBuildBudsServiceId(),
     jaystarblissApiConfigured: jbsCfg.configured,
     jaystarblissApiBaseHost: jbsCfg.baseHost,
     hmacSigningConfigured: jbsCfg.hmacSecretConfigured,
     hmacRotationSecretConfigured: jbsCfg.rotationSecretConfigured,
+    outboundKeyConfigured: jbsCfg.outboundKeyConfigured,
+    outboundKeyId: jbsCfg.outboundKeyId,
+    inboundKeyConfigured: jbsCfg.inboundKeyConfigured,
+    inboundKeyId: jbsCfg.inboundKeyId,
+    inboundKeyIdStrict: jbsCfg.inboundKeyIdStrict,
     ssoConfigured: jbsCfg.ssoConfigured,
     firebaseAdminConfigured: adminReady,
     cloudinaryConfigured,
@@ -187,13 +221,25 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     cloudinaryProfilePreset: profilePolicy.uploadPreset,
     lastSchoolSyncAt,
     lastSchoolSyncStatus,
-    lastSchoolSyncCount:
-      officialSchools.filter((s) => s.affiliationStatus === 'active').length || lastSchoolSyncCount,
+    lastSchoolSyncCount: activeOfficialCount || lastSchoolSyncCount,
+    lastSchoolSyncError,
+    lastSchoolSyncErrorAt,
+    schoolDirectoryStale,
     lastWebhookReceivedAt,
+    lastWebhookSuccessAt,
+    lastWebhookError,
+    lastWebhookErrorAt,
     lastEntitlementCheckAt,
+    lastEntitlementError,
+    lastEntitlementErrorAt,
+    lastVerifiedStudentAuthAt,
+    ssoConfirmedAt,
     lastForwardAttemptAt,
     lastStatisticsServedAt,
     lastVerifiedCommunicationAt,
+    failedWebhookCount,
+    failedEntitlementCount,
+    failedSchoolSyncCount,
     failedDiagnosticsCount,
     healthStatus,
   };
