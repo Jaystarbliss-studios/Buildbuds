@@ -9,6 +9,11 @@
   publish = "dist"
   functions = "netlify/functions"
 
+[build.environment]
+  # Omit strictly non-secret public URLs, public HMAC key IDs (not secrets), and public client config
+  # so Netlify Secrets Scanning stays 100% active for all private secrets (HMAC, SSO state, Cloudinary, Firebase Admin, Resend).
+  SECRETS_SCAN_OMIT_KEYS = "JBS_SSO_AUTHORIZE_URL,JBS_OUTBOUND_KEY_ID,JBS_INBOUND_WEBHOOK_KEY_ID,JBS_INTEGRATION_API_BASE_URL,JBS_INTEGRATION_SERVICE_ID,APP_URL,BUILDBUDS_APP_URL,BUILDBUDS_ALLOWED_ORIGINS,BUILDBUDS_FROM_EMAIL,CLOUDINARY_CLOUD_NAME,CLOUDINARY_PROFILE_FOLDER,CLOUDINARY_PROFILE_UPLOAD_PRESET,CLOUDINARY_PROJECT_FOLDER,CLOUDINARY_PROJECT_UPLOAD_PRESET,FIREBASE_PROJECT_ID,FIREBASE_APP_ID,FIREBASE_DATABASE_ID,FIREBASE_MESSAGING_SENDER_ID,FIREBASE_STORAGE_BUCKET"
+
 [functions]
   node_bundler = "esbuild"
   included_files = ["firebase-applet-config.json"]
