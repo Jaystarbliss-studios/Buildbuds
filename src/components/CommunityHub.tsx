@@ -55,6 +55,7 @@ import {
   ArrowUpDown,
   Search,
   MessageSquarePlus,
+  ChevronDown,
 } from 'lucide-react';
 import {
   db,
@@ -134,6 +135,7 @@ import {
   isFocusComposerShortcut,
   shouldShowScrollToBottomButton,
   computeChannelUnreadState,
+  createNewestFirstMessageId,
   reconcileChannelMessagesAfterSnapshot,
   reconcileShowcaseMessages,
   filterCachedChannelMessagesJson,
@@ -143,6 +145,10 @@ import {
   RawPresenceRecord,
   parseHubDeepLinkParams,
   extractReportTimestampMillis,
+  getChatCalendarDayKey,
+  formatChatDateDividerLabel,
+  computeFirstUnreadMessageIndex,
+  filterSubGroupsList,
 } from '../utils/messageGrouping.ts';
 import {
   NotificationPreferences,
@@ -511,6 +517,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
   // Real-time Firestore state (100% real data, zero seed/demo users) + instant optimistic buffer
   const [firestoreMessages, setFirestoreMessages] = useState<HubMessage[]>([]);
+  const [recentGlobalMessages, setRecentGlobalMessages] = useState<HubMessage[]>([]);
   const [optimisticMessages, setOptimisticMessages] = useState<HubMessage[]>([]);
   const [allShowcaseMessages, setAllShowcaseMessages] = useState<HubMessage[]>([]);
   const [lastViewedShowcaseTime, setLastViewedShowcaseTime] = useState<number>(() => {
@@ -675,6 +682,8 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   const [editProfileName, setEditProfileName] = useState<string>('');
   const [editProfileSchool, setEditProfileSchool] = useState<string>('');
   const [isSavingAvatar, setIsSavingAvatar] = useState(false);
+  const [profileModalError, setProfileModalError] = useState<string | null>(null);
+  const [profileSuggestedName, setProfileSuggestedName] = useState<string | null>(null);
 
   // Browser Push Notification Preferences Modal state
   const [showNotificationModal, setShowNotificationModal] = useState(false);
@@ -696,6 +705,11 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   const [hasMoreServerMessages, setHasMoreServerMessages] = useState<boolean>(false);
   const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState<boolean>(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState<boolean>(false);
+  const [streamUnreadAnchorMillis, setStreamUnreadAnchorMillis] = useState<number>(0);
+  const [floatingScrollDate, setFloatingScrollDate] = useState<string>('');
+  const [isFloatingDateVisible, setIsFloatingDateVisible] = useState<boolean>(false);
+  const [isSubGroupsMenuOpen, setIsSubGroupsMenuOpen] = useState<boolean>(false);
+  const [subGroupSearchQuery, setSubGroupSearchQuery] = useState<string>('');
   const [pendingJumpTarget, setPendingJumpTarget] = useState<{
     channelId: string;
     streamId?: string;
@@ -709,6 +723,13 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const chatScrollContainerRef = useRef<HTMLDivElement>(null);
+  const unreadDividerRef = useRef<HTMLDivElement>(null);
+  const subGroupsDropdownRef = useRef<HTMLDivElement>(null);
+  const floatingDateTimeoutRef = useRef<number | null>(null);
+  const hasInitialScrolledStreamRef = useRef<string>('');
+  const hasScrolledToUnreadForStreamRef = useRef<string>('');
+  const channelLastSeenRef = useRef<Record<string, number>>(channelLastSeenMap);
+  channelLastSeenRef.current = channelLastSeenMap;
   const reactingMessageIdsRef = useRef<Set<string>>(new Set());
   const isFetchingOlderBatchRef = useRef<boolean>(false);
   const prevStreamIdForScrollRef = useRef<string>('');
@@ -1410,13 +1431,43 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     return subscribeToMyFollowing(currentUser.uid, setFollowingCreatorIds);
   }, [currentUser?.uid]);
 
+  // Capture the user's previous last-read timestamp BEFORE advancing `channelLastSeenMap`
+  // so opening a room with unread messages displays an Unread Divider and scrolls right to it.
   useEffect(() => {
-    if (viewMode !== 'chat' || !activeChannelId) return;
-    const latestAct = channelActivityMap[activeChannelId]?.lastMessageAtMillis || 0;
+    if (viewMode !== 'chat' || !activeChannelId || !activeStreamId) return;
+
+    const prevMap = channelLastSeenRef.current;
+    const prevStreamSeen = Number(
+      prevMap[activeStreamId] || (!activeSubGroupId ? prevMap[activeChannelId] : 0) || 0
+    );
+    setStreamUnreadAnchorMillis(prevStreamSeen);
+    hasInitialScrolledStreamRef.current = '';
+    hasScrolledToUnreadForStreamRef.current = '';
+    setFloatingScrollDate('');
+    setIsFloatingDateVisible(false);
+    setIsSubGroupsMenuOpen(false);
+    setSubGroupSearchQuery('');
+
+    const latestAct = Math.max(
+      channelActivityMap[activeChannelId]?.lastMessageAtMillis || 0,
+      channelActivityMap[activeStreamId]?.lastMessageAtMillis || 0
+    );
     const seenAt = Math.max(Date.now(), latestAct);
+
     setChannelLastSeenMap((prev) => {
-      if ((prev[activeChannelId] || 0) >= seenAt) return prev;
-      const updated = { ...prev, [activeChannelId]: seenAt };
+      const nextChannelSeen = Math.max(prev[activeChannelId] || 0, seenAt);
+      const nextStreamSeen = Math.max(prev[activeStreamId] || 0, seenAt);
+      if (
+        prev[activeStreamId] === nextStreamSeen &&
+        (activeSubGroupId || prev[activeChannelId] === nextChannelSeen)
+      ) {
+        return prev;
+      }
+      const updated = {
+        ...prev,
+        [activeStreamId]: nextStreamSeen,
+        ...(!activeSubGroupId ? { [activeChannelId]: nextChannelSeen } : {}),
+      };
       try {
         window.localStorage.setItem('buildbuds_hub_channel_last_seen', JSON.stringify(updated));
       } catch {
@@ -1424,7 +1475,77 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       }
       return updated;
     });
-  }, [activeChannelId, viewMode, channelActivityMap]);
+  }, [activeStreamId, activeChannelId, activeSubGroupId, viewMode]);
+
+  // Keep `channelLastSeenMap` fresh as live activity arrives in the currently open channel
+  // without overwriting `streamUnreadAnchorMillis` mid-session.
+  useEffect(() => {
+    if (viewMode !== 'chat' || !activeChannelId) return;
+    const latestAct = channelActivityMap[activeChannelId]?.lastMessageAtMillis || 0;
+    if (!latestAct) return;
+    const seenAt = Math.max(Date.now(), latestAct);
+    setChannelLastSeenMap((prev) => {
+      const needsChannelUpdate = !activeSubGroupId && (prev[activeChannelId] || 0) < seenAt;
+      const needsStreamUpdate = (prev[activeStreamId] || 0) < seenAt;
+      if (!needsChannelUpdate && !needsStreamUpdate) return prev;
+      const updated = {
+        ...prev,
+        ...(needsStreamUpdate ? { [activeStreamId]: seenAt } : {}),
+        ...(needsChannelUpdate ? { [activeChannelId]: seenAt } : {}),
+      };
+      try {
+        window.localStorage.setItem('buildbuds_hub_channel_last_seen', JSON.stringify(updated));
+      } catch {
+        // Ignore storage errors
+      }
+      return updated;
+    });
+  }, [channelActivityMap, activeChannelId, activeStreamId, activeSubGroupId, viewMode]);
+
+  // Close the Sub-Groups switcher popover on outside click or Escape key
+  useEffect(() => {
+    if (!isSubGroupsMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        subGroupsDropdownRef.current &&
+        !subGroupsDropdownRef.current.contains(event.target as Node)
+      ) {
+        setIsSubGroupsMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsSubGroupsMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isSubGroupsMenuOpen]);
+
+  // Close Account & Profile Settings modal cleanly on Escape key (unless actively saving)
+  useEffect(() => {
+    if (!showAvatarModal) return;
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isSavingAvatar) {
+        setShowAvatarModal(false);
+      }
+    };
+    document.addEventListener('keydown', handleEsc);
+    return () => document.removeEventListener('keydown', handleEsc);
+  }, [showAvatarModal, isSavingAvatar]);
+
+  // Clean up floating date hide timer on unmount
+  useEffect(() => {
+    return () => {
+      if (floatingDateTimeoutRef.current !== null) {
+        window.clearTimeout(floatingDateTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const channelUnreadMap = useMemo(() => {
     const map: Record<string, { hasUnread: boolean; hasMention: boolean }> = {};
@@ -1684,11 +1805,99 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         setIsLoadingOlderMessages(false);
         isFetchingOlderBatchRef.current = false;
         console.warn('Channel messages listener warning (using local cache):', error);
+        const errCode = (error as { code?: string } | null)?.code || '';
+        if (isFirestoreQuotaError(error)) {
+          setComposerError(
+            'Daily database read quota reached. Previously loaded messages are shown from cache until quota resets at midnight Pacific.'
+          );
+        } else if (errCode === 'permission-denied') {
+          setComposerError(
+            'Your account does not currently have Student Hub database permission. Please sign in via Jaystarbliss Studios or ask an admin to verify your access.'
+          );
+        }
       }
     );
 
     return () => unsubscribe();
   }, [activeStreamId, firestoreFetchLimit, currentUser?.uid]);
+
+  // Single shared zero-index listener ordered by `createdAtMillis DESC` (no composite index needed).
+  // Guarantees previously sent messages with legacy random Base62 Firestore IDs are ALWAYS recovered
+  // even when a channel exceeds the single-field `where('channelId', '==', ...)` 300-doc window.
+  useEffect(() => {
+    if (!currentUser) {
+      setRecentGlobalMessages([]);
+      return;
+    }
+
+    const qRecent = query(
+      collection(db, 'messages'),
+      orderBy('createdAtMillis', 'desc'),
+      limit(250)
+    );
+
+    const unsubscribe = onSnapshot(
+      qRecent,
+      (snapshot) => {
+        snapshot.docChanges().forEach((change) => {
+          if (change.type === 'removed') {
+            persistDeletedMessageId(change.doc.id);
+          }
+        });
+
+        const recentItems: HubMessage[] = [];
+        snapshot.docs.forEach((docSnap) => {
+          if (deletedMessageIdsRef.current.has(docSnap.id)) return;
+          const data = docSnap.data();
+          if (!data.channelId) return;
+          const createdMillis = extractMessageMillis(data);
+          const dateObj = new Date(createdMillis);
+          const hours = String(dateObj.getHours()).padStart(2, '0');
+          const mins = String(dateObj.getMinutes()).padStart(2, '0');
+          recentItems.push({
+            id: docSnap.id,
+            channelId: data.channelId,
+            authorId: data.authorId,
+            authorName: data.authorName || 'Builder',
+            authorAvatar: data.authorAvatar || '',
+            authorColor: data.authorColor || '#FFF025',
+            authorRole: data.authorRole || 'member',
+            text: data.text || '',
+            hadProfanity: Boolean(data.hadProfanity),
+            isEdited: Boolean(data.isEdited),
+            replyToId: data.replyToId,
+            replyToAuthor: data.replyToAuthor,
+            replyToColor: data.replyToColor,
+            replyToSnippet: data.replyToSnippet,
+            linkUrl: data.linkUrl,
+            linkTitle: data.linkTitle,
+            linkDescription: data.linkDescription,
+            linkCategory: data.linkCategory,
+            linkDomain: data.linkDomain,
+            coverImageUrl: data.coverImageUrl,
+            categoryManuallySet: Boolean(data.categoryManuallySet),
+            showcaseStatus: data.showcaseStatus,
+            publicPostId: data.publicPostId,
+            reactions: data.reactions || {},
+            userReactions: data.userReactions || {},
+            isPinned: Boolean(data.isPinned),
+            pinnedAtMillis: Number(data.pinnedAtMillis || 0),
+            pinnedBy: data.pinnedBy || '',
+            threadCount: Number(data.threadCount || 0),
+            createdAtMillis: createdMillis,
+            timeLabel: `${hours}:${mins}`,
+          });
+        });
+
+        setRecentGlobalMessages(recentItems);
+      },
+      (error) => {
+        console.warn('Recent global messages recovery listener warning:', error);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
 
   // Hydrate ALL Shared Links from localStorage on mount and fetch ONLY link documents once
   // (using `where('linkUrl', '>', '')`) so Shared Links & channel category badges ALWAYS reflect
@@ -2164,22 +2373,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     return () => unsubscribe();
   }, [activeThreadMessage?.id]);
 
-  // Auto-scroll to bottom ONLY when switching channels or when a brand-new message arrives at the end
-  // (never when scrolling up to reveal older messages)
-  useEffect(() => {
-    const newestMsg =
-      firestoreMessages.length > 0 ? firestoreMessages[firestoreMessages.length - 1] : null;
-    const newestId = newestMsg?.id || '';
-    const streamChanged = prevStreamIdForScrollRef.current !== activeStreamId;
-    const newestChanged = newestId !== '' && prevNewestMessageIdRef.current !== newestId;
-
-    prevStreamIdForScrollRef.current = activeStreamId;
-    prevNewestMessageIdRef.current = newestId;
-
-    if ((streamChanged || newestChanged) && !pendingJumpTarget) {
-      messagesEndRef.current?.scrollIntoView({ behavior: streamChanged ? 'auto' : 'smooth' });
-    }
-  }, [firestoreMessages, activeStreamId, pendingJumpTarget]);
+  // Smart auto-scroll is handled below once `groupedMessages` and `streamUnreadBoundary` are computed.
 
   // Helper to broadcast typing status cleanly
   const writeTypingPresence = (isTypingNow: boolean) => {
@@ -2246,24 +2440,36 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   // Save user's Account & Profile Settings (character avatar, badge color, nickname, school)
   const handleSaveSelectedAvatar = async () => {
     if (!currentUser || !builderProfile || !selectedPresetAvatarId) return;
+    setProfileModalError(null);
+    setProfileSuggestedName(null);
+
+    const rawTrimmedName = editProfileName.trim();
+    if (!rawTrimmedName) {
+      setProfileModalError('Please enter a Builder Nickname before saving.');
+      return;
+    }
+
     setIsSavingAvatar(true);
-    const cleanedName = filterProfanity(
-      editProfileName.trim() || builderProfile.displayName || 'Builder'
-    ).filteredText.slice(0, 60);
+    const cleanedName = filterProfanity(rawTrimmedName).filteredText.slice(0, 60);
+    const existingDisplayName = (builderProfile.displayName || '').trim();
+    const nameChanged = cleanedName.toLowerCase() !== existingDisplayName.toLowerCase();
     const cleanedSchool = filterProfanity(
       editProfileSchool.trim() ||
         (!isPlaceholderSchoolName(builderProfile.schoolName) ? builderProfile.schoolName : '')
     ).filteredText.slice(0, 100);
 
     try {
-      // Enforce unique username across the platform when changing display name
-      const availability = await checkUsernameAvailability(cleanedName, currentUser.uid);
-      if (!availability.available) {
-        setComposerError(
-          `The username "${cleanedName}" is already taken by another member. Try "${availability.suggestion}" instead.`
-        );
-        setIsSavingAvatar(false);
-        return;
+      // Only query username uniqueness when the user actually changed their nickname
+      if (nameChanged) {
+        const availability = await checkUsernameAvailability(cleanedName, currentUser.uid);
+        if (!availability.available) {
+          setProfileModalError(
+            `"${cleanedName}" is already taken by another builder. Pick another name or tap the suggestion below.`
+          );
+          setProfileSuggestedName(availability.suggestion);
+          setIsSavingAvatar(false);
+          return;
+        }
       }
 
       const updated = await ensureBuilderProfile(
@@ -2274,27 +2480,28 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
           avatarUrl: selectedPresetAvatarId,
           avatarColor: selectedAccentColor,
         },
-        { strictUniqueName: true }
+        { strictUniqueName: nameChanged }
       );
       onProfileUpdated(updated);
 
-      // Immediately sync updated profile to live presence document
-      await setDoc(doc(db, 'presence', currentUser.uid), {
+      // Sync updated profile to live presence in the background so saving feels instantaneous
+      void setDoc(doc(db, 'presence', currentUser.uid), {
         uid: currentUser.uid,
         displayName: (updated.displayName || 'Builder').slice(0, 60),
         avatarColor: (updated.avatarColor || '#FFF025').slice(0, 30),
         avatarUrl: selectedPresetAvatarId.slice(0, 4000),
         activeChannelId: activeStreamId.slice(0, 128),
         isTyping: isCurrentlyTypingRef.current,
+        isOnline: true,
         lastSeen: serverTimestamp(),
       }).catch(() => {});
 
       setShowAvatarModal(false);
-      setComposerNotice('Your profile settings and character avatar have been saved!');
+      setComposerNotice('Your profile settings have been saved!');
       window.setTimeout(() => setComposerNotice(null), 3500);
     } catch (err) {
       console.warn('Failed to save profile settings:', err);
-      setComposerError(
+      setProfileModalError(
         err instanceof Error
           ? err.message
           : 'Could not save profile changes. Please try again.'
@@ -2640,8 +2847,9 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       }
     }
 
-    // Pre-generate document ref and render optimistically in 0ms so messages NEVER fail to appear
-    const newMsgRef = doc(collection(db, 'messages'));
+    // Pre-generate a reverse-timestamp document ID so newest messages always sort first in
+    // single-field `where('channelId', '==', ...)` + `limit(N)` queries even past 300+ messages
+    const newMsgRef = doc(collection(db, 'messages'), createNewestFirstMessageId(nowMillis));
     const nowDateObj = new Date(nowMillis);
     const optimisticItem: HubMessage = {
       id: newMsgRef.id,
@@ -2742,11 +2950,18 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
       try {
         await setDoc(newMsgRef, payload);
-      } catch (firstErr) {
+      } catch {
         // Automatic 1x retry if transient connection glitch occurred
         await new Promise((r) => setTimeout(r, 350));
         await setDoc(newMsgRef, payload);
       }
+
+      // Immediately confirm the written message in live channel state so it cannot flicker before onSnapshot arrives
+      setStreamUnreadAnchorMillis(0);
+      setFirestoreMessages((prev) => {
+        if (prev.some((m) => m.id === optimisticItem.id)) return prev;
+        return [...prev, optimisticItem].sort((a, b) => a.createdAtMillis - b.createdAtMillis);
+      });
 
       // If user sent a link before the live OG preview finished resolving, enrich the message in the background
       if (needsAsyncPreviewFetch && normalizedHubLinkUrl) {
@@ -2773,6 +2988,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
             const applyEnrich = (item: HubMessage): HubMessage =>
               item.id === newMsgRef.id ? { ...item, ...localPatch } : item;
             setFirestoreMessages((prev) => prev.map(applyEnrich));
+            setRecentGlobalMessages((prev) => prev.map(applyEnrich));
             setOptimisticMessages((prev) => prev.map(applyEnrich));
             setAllShowcaseMessages((prev) => prev.map(applyEnrich));
           }
@@ -2822,17 +3038,28 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         window.setTimeout(() => setComposerNotice(null), 4000);
       }
     } catch (error) {
-      if (isFirestoreQuotaError(error)) {
-        // Keep optimistic message visible in stream & local cache while Firestore daily quota resets
-        console.warn('Firestore quota reached during send, keeping message in local stream:', error);
-        return;
-      }
-      // Remove optimistic item and restore draft if write genuinely failed
+      const errCode = (error as { code?: string } | null)?.code || '';
+      const errMsg = error instanceof Error ? error.message : String(error || '');
+      // Remove optimistic item and restore draft so the user knows the write did not save
       setOptimisticMessages((prev) => prev.filter((m) => m.id !== newMsgRef.id));
       setMessageText(rawText);
       setReplyingTo(previousReply);
-      setComposerError('Could not send your message. Please check your connection and try again.');
-      handleFirestoreError(error, OperationType.CREATE, 'messages');
+      if (isFirestoreQuotaError(error)) {
+        setComposerError(
+          'Message could not be saved: the Firestore daily free quota has been reached (resets at midnight Pacific).'
+        );
+      } else if (errCode === 'permission-denied' || /permission/i.test(errMsg)) {
+        setComposerError(
+          'Message blocked by database permissions. Please sign in with a verified Jaystarbliss Student Hub account or ask an admin to confirm your access.'
+        );
+      } else {
+        setComposerError('Could not send your message. Please check your connection and try again.');
+      }
+      try {
+        handleFirestoreError(error, OperationType.CREATE, 'messages');
+      } catch {
+        // Structured error already logged by handleFirestoreError; surfaced via composerError above
+      }
     }
   };
 
@@ -3443,7 +3670,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         payload.coverImageUrl = resolvedLink.coverImageUrl.slice(0, 350000);
       }
 
-      const newMsgRef = doc(collection(db, 'messages'));
+      const newMsgRef = doc(collection(db, 'messages'), createNewestFirstMessageId(nowMillis));
       const nowDateObj = new Date(nowMillis);
       const optimisticForward: HubMessage = {
         id: newMsgRef.id,
@@ -3775,6 +4002,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         }
         return next;
       });
+      setRecentGlobalMessages((prev) => prev.filter((m) => m.id !== msg.id));
       setOptimisticMessages((prev) => prev.filter((m) => m.id !== msg.id));
       setAllShowcaseMessages((prev) => {
         const next = prev.filter((m) => m.id !== msg.id);
@@ -4443,18 +4671,46 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     (m) => m.activeChannelId === activeStreamId || m.activeChannelId.startsWith(activeChannelId)
   ).length;
 
-  // Merge Firestore snapshot messages with instant optimistic messages strictly scoped to `activeStreamId`
+  // Merge channel-scoped Firestore messages, index-free recent-global recovery messages
+  // (which surface any previously sent legacy random-ID messages), and instant optimistic messages
   const combinedChannelMessages = React.useMemo(() => {
-    const streamConfirmed = firestoreMessages.filter((m) => m.channelId === activeStreamId);
-    const existingIds = new Set(streamConfirmed.map((m) => m.id));
-    const pendingForStream = optimisticMessages.filter(
-      (m) => m.channelId === activeStreamId && !existingIds.has(m.id)
-    );
-    if (pendingForStream.length === 0) return streamConfirmed;
-    return [...streamConfirmed, ...pendingForStream].sort(
-      (a, b) => a.createdAtMillis - b.createdAtMillis
-    );
-  }, [firestoreMessages, optimisticMessages, activeStreamId]);
+    const byId = new Map<string, HubMessage>();
+
+    for (const m of firestoreMessages) {
+      if (m.channelId !== activeStreamId) continue;
+      if (deletedMessageIdsRef.current.has(m.id)) continue;
+      byId.set(m.id, m);
+    }
+
+    for (const m of recentGlobalMessages) {
+      if (m.channelId !== activeStreamId) continue;
+      if (deletedMessageIdsRef.current.has(m.id)) continue;
+      if (!byId.has(m.id)) {
+        byId.set(m.id, m);
+      }
+    }
+
+    for (const m of optimisticMessages) {
+      if (m.channelId !== activeStreamId) continue;
+      if (deletedMessageIdsRef.current.has(m.id)) continue;
+      if (!byId.has(m.id)) {
+        byId.set(m.id, m);
+      }
+    }
+
+    return Array.from(byId.values()).sort((a, b) => a.createdAtMillis - b.createdAtMillis);
+  }, [firestoreMessages, recentGlobalMessages, optimisticMessages, activeStreamId]);
+
+  // Compute unread boundary for the currently open stream against the snapshot taken on room entry
+  const streamUnreadBoundary = React.useMemo(
+    () =>
+      computeFirstUnreadMessageIndex(
+        combinedChannelMessages,
+        streamUnreadAnchorMillis,
+        currentUser?.uid
+      ),
+    [combinedChannelMessages, streamUnreadAnchorMillis, currentUser?.uid]
+  );
 
   // Automatically hydrate real OG preview images for visible links across chat and directories
   useEffect(() => {
@@ -4516,16 +4772,33 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     [combinedChannelMessages]
   );
 
-  // Progressive window of visible messages: only show the last few messages initially,
-  // and reveal older batches one after another as the user scrolls up.
+  // Progressive window of visible messages: show the latest messages initially, automatically
+  // expanding if needed so all unread messages (plus 3 messages of context above the divider) are visible.
+  const effectiveVisibleMessageCount = React.useMemo(() => {
+    if (
+      streamUnreadBoundary.unreadCount > 0 &&
+      streamUnreadBoundary.firstUnreadIndex >= 0
+    ) {
+      const requiredForUnread =
+        combinedChannelMessages.length - streamUnreadBoundary.firstUnreadIndex + 3;
+      return Math.max(visibleMessageCount, Math.min(100, requiredForUnread));
+    }
+    return visibleMessageCount;
+  }, [
+    visibleMessageCount,
+    streamUnreadBoundary.unreadCount,
+    streamUnreadBoundary.firstUnreadIndex,
+    combinedChannelMessages.length,
+  ]);
+
   const visibleMessageWindow = React.useMemo(
     () =>
       computeVisibleMessageWindow(
         combinedChannelMessages,
-        visibleMessageCount,
+        effectiveVisibleMessageCount,
         SCROLL_UP_LOAD_BATCH_SIZE
       ),
-    [combinedChannelMessages, visibleMessageCount]
+    [combinedChannelMessages, effectiveVisibleMessageCount]
   );
 
   const canLoadOlderMessages =
@@ -4573,6 +4846,30 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     setShowScrollToBottom(
       shouldShowScrollToBottomButton(el.scrollHeight, el.scrollTop, el.clientHeight)
     );
+
+    // Update WhatsApp-style floating sticky date indicator based on the message at the top of the viewport
+    const containerTop = el.getBoundingClientRect().top;
+    const dateNodes = el.querySelectorAll<HTMLElement>('[data-msg-date-label]');
+    let topVisibleDate = '';
+    for (let i = 0; i < dateNodes.length; i++) {
+      const node = dateNodes[i];
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > containerTop + 8) {
+        topVisibleDate = node.dataset.msgDateLabel || '';
+        break;
+      }
+    }
+    if (topVisibleDate) {
+      setFloatingScrollDate(topVisibleDate);
+      setIsFloatingDateVisible(true);
+      if (floatingDateTimeoutRef.current !== null) {
+        window.clearTimeout(floatingDateTimeoutRef.current);
+      }
+      floatingDateTimeoutRef.current = window.setTimeout(() => {
+        setIsFloatingDateVisible(false);
+      }, 1800);
+    }
+
     if (el.scrollTop <= 48 && canLoadOlderMessages && !isFetchingOlderBatchRef.current) {
       handleLoadOlderMessages();
     }
@@ -4792,6 +5089,80 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     [visibleMessageWindow.visibleMessages]
   );
 
+  // Smart auto-scroll:
+  // 1) When opening a channel or sub-group: scroll straight to the Unread Messages divider if unread
+  //    messages exist (so unread sits at the top and messages flow downward), otherwise jump straight
+  //    to the latest message at the bottom.
+  // 2) When a brand-new message arrives live: smoothly scroll to the bottom if it's our own message
+  //    or if the user is already near the bottom (never yanking users reading older history).
+  useEffect(() => {
+    if (viewMode !== 'chat' || pendingJumpTarget) return;
+    if (groupedMessages.length === 0) return;
+
+    const newestMsg = groupedMessages[groupedMessages.length - 1]?.message || null;
+    const newestId = newestMsg?.id || '';
+    const isInitialForStream = hasInitialScrolledStreamRef.current !== activeStreamId;
+    const shouldAlignToUnreadNow = Boolean(
+      streamUnreadBoundary.firstUnreadMessageId &&
+        hasScrolledToUnreadForStreamRef.current !== activeStreamId
+    );
+    const newestChanged =
+      prevStreamIdForScrollRef.current === activeStreamId &&
+      newestId !== '' &&
+      prevNewestMessageIdRef.current !== newestId;
+
+    prevStreamIdForScrollRef.current = activeStreamId;
+    prevNewestMessageIdRef.current = newestId;
+
+    if (shouldAlignToUnreadNow || isInitialForStream) {
+      hasInitialScrolledStreamRef.current = activeStreamId;
+      if (shouldAlignToUnreadNow) {
+        hasScrolledToUnreadForStreamRef.current = activeStreamId;
+      }
+      window.requestAnimationFrame(() => {
+        const container = chatScrollContainerRef.current;
+        if (
+          streamUnreadBoundary.firstUnreadMessageId &&
+          unreadDividerRef.current &&
+          container
+        ) {
+          const containerRect = container.getBoundingClientRect();
+          const dividerRect = unreadDividerRef.current.getBoundingClientRect();
+          const targetTop = container.scrollTop + (dividerRect.top - containerRect.top) - 20;
+          container.scrollTop = Math.max(0, targetTop);
+        } else if (container) {
+          container.scrollTop = container.scrollHeight;
+        } else {
+          messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+        }
+      });
+      return;
+    }
+
+    if (newestChanged) {
+      const isOwnNewMessage = Boolean(currentUser && newestMsg?.authorId === currentUser.uid);
+      const container = chatScrollContainerRef.current;
+      const isNearBottom = container
+        ? !shouldShowScrollToBottomButton(
+            container.scrollHeight,
+            container.scrollTop,
+            container.clientHeight,
+            220
+          )
+        : true;
+      if (isOwnNewMessage || isNearBottom) {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }
+    }
+  }, [
+    groupedMessages,
+    activeStreamId,
+    viewMode,
+    pendingJumpTarget,
+    streamUnreadBoundary.firstUnreadMessageId,
+    currentUser?.uid,
+  ]);
+
   // Typing users in current stream (excluding self)
   const typingUsersInChannel = effectiveOnlineMembers.filter(
     (p) => p.activeChannelId === activeStreamId && p.isTyping && p.uid !== currentUser?.uid
@@ -4833,6 +5204,8 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     setEditProfileSchool(activeMatch || '');
     setShowHubSchoolReviewForm(false);
     setHubSchoolReviewFeedback(null);
+    setProfileModalError(null);
+    setProfileSuggestedName(null);
     setSelectedAccentColor(builderProfile.avatarColor || '#FFF025');
     const matchedPreset = findPresetAvatar(builderProfile.avatarUrl);
     setSelectedPresetAvatarId(
@@ -5510,9 +5883,9 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                             </div>
                           </button>
 
-                          {/* Nested Sub-Groups under the currently active channel */}
+                          {/* Nested Sub-Groups under the currently active channel (bounded height so many sub-groups never overflow sidebar) */}
                           {isSelected && visibleSubGroups.length > 0 && (
-                            <div className="pl-5 pr-1 py-1 space-y-0.5 border-l border-white/[0.08] ml-3.5">
+                            <div className="pl-5 pr-1 py-1 space-y-0.5 border-l border-white/[0.08] ml-3.5 max-h-44 overflow-y-auto hub-scroll">
                               {visibleSubGroups.map((grp) => {
                                 const isGrpSelected = activeSubGroupId === grp.id;
                                 return (
@@ -5531,7 +5904,11 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                                     }`}
                                   >
                                     <span className="truncate flex items-center gap-1.5">
-                                      <span className="text-[11px]">{grp.isPrivate ? '🔒' : '👥'}</span>
+                                      {grp.isPrivate ? (
+                                        <Lock className="w-3 h-3 shrink-0 opacity-75" />
+                                      ) : (
+                                        <Users className="w-3 h-3 shrink-0 opacity-70" />
+                                      )}
                                       <span className="truncate">{grp.name}</span>
                                     </span>
                                     <span className="text-[10px] font-mono opacity-55 tabular-nums">
@@ -5986,42 +6363,198 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
           ) : (
             /* DISCORD-STYLE REAL-TIME CHAT FEED */
             <>
-              {/* SUB-GROUPS & CHANNEL ROOMS BAR */}
-              <div className="bg-[#101218] border-b border-white/[0.07] px-3 sm:px-4 py-2 flex items-center justify-between gap-2 overflow-x-auto no-scrollbar shrink-0">
-                <div className="flex items-center gap-1.5 py-0.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setActiveSubGroupId(null)}
-                    className={`px-2.5 sm:px-3 py-1 rounded-lg text-xs transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
-                      !activeSubGroupId
-                        ? 'bg-[#FFF025] text-black font-semibold'
-                        : 'bg-white/[0.04] text-white/65 hover:bg-white/[0.08] hover:text-white font-medium'
-                    }`}
-                  >
-                    # Main Channel
-                  </button>
-
-                  {visibleSubGroups.map((grp) => (
+              {/* COMPACT SCALABLE ROOM & SUB-GROUPS SWITCHER BAR (replaces sprawling horizontal tabs) */}
+              <div className="bg-[#101218] border-b border-white/[0.07] px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 shrink-0 relative z-20">
+                <div className="flex items-center gap-1.5 min-w-0" ref={subGroupsDropdownRef}>
+                  {activeSubGroupId && (
                     <button
-                      key={grp.id}
                       type="button"
                       onClick={() => {
-                        setActiveSubGroupId(grp.id);
-                        setViewMode('chat');
+                        setActiveSubGroupId(null);
+                        setIsSubGroupsMenuOpen(false);
                       }}
-                      className={`px-2.5 sm:px-3 py-1 rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
-                        activeSubGroupId === grp.id
-                          ? 'bg-[#FFF025] text-black font-semibold'
-                          : 'bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white font-medium'
+                      title="Back to Main Channel"
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs font-medium text-white/75 hover:text-white transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Main</span>
+                    </button>
+                  )}
+
+                  <div className="relative min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setIsSubGroupsMenuOpen((prev) => !prev)}
+                      aria-haspopup="listbox"
+                      aria-expanded={isSubGroupsMenuOpen}
+                      className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors cursor-pointer max-w-[230px] sm:max-w-[300px] ${
+                        isSubGroupsMenuOpen || activeSubGroupId
+                          ? 'bg-white/[0.07] border-white/[0.14] text-white font-semibold'
+                          : 'bg-white/[0.04] border-white/[0.08] text-white/85 hover:bg-white/[0.08] font-medium'
                       }`}
                     >
-                      <span>{grp.isPrivate ? '🔒' : '👥'}</span>
-                      <span>{grp.name}</span>
-                      <span className="text-[10px] font-mono opacity-65 tabular-nums">
-                        {grp.memberIds.length}
+                      {activeSubGroup ? (
+                        activeSubGroup.isPrivate ? (
+                          <Lock className="w-3.5 h-3.5 text-[#FFF025] shrink-0" />
+                        ) : (
+                          <Users className="w-3.5 h-3.5 text-[#FFF025] shrink-0" />
+                        )
+                      ) : (
+                        <Users className="w-3.5 h-3.5 text-white/55 shrink-0" />
+                      )}
+
+                      <span className="truncate">
+                        {activeSubGroup ? activeSubGroup.name : 'Sub-Groups'}
                       </span>
+
+                      <span className="text-[10px] font-mono text-white/55 tabular-nums shrink-0">
+                        ({visibleSubGroups.length})
+                      </span>
+
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-white/55 shrink-0 transition-transform ${
+                          isSubGroupsMenuOpen ? 'rotate-180' : ''
+                        }`}
+                      />
                     </button>
-                  ))}
+
+                    {/* Clean Vertical Sub-Groups Popover List (scales smoothly to 100+ sub-groups) */}
+                    {isSubGroupsMenuOpen && (() => {
+                      const filteredSubGroups = filterSubGroupsList(
+                        visibleSubGroups,
+                        subGroupSearchQuery
+                      );
+                      return (
+                        <div
+                          role="listbox"
+                          aria-label={`Sub-groups in #${activeChannel.name}`}
+                          className="absolute left-0 top-full mt-1.5 w-[min(calc(100vw-1.5rem),21rem)] rounded-xl bg-[#161820] border border-white/[0.12] shadow-[0_18px_48px_rgba(0,0,0,0.75)] overflow-hidden z-50"
+                        >
+                          <div className="px-3 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2">
+                            <div className="text-xs font-semibold text-white truncate">
+                              #{activeChannel.name} Rooms
+                            </div>
+                            <span className="text-[10px] font-mono text-white/45 tabular-nums shrink-0">
+                              {visibleSubGroups.length}{' '}
+                              {visibleSubGroups.length === 1 ? 'sub-group' : 'sub-groups'}
+                            </span>
+                          </div>
+
+                          {visibleSubGroups.length >= 4 && (
+                            <div className="p-2 border-b border-white/[0.07]">
+                              <div className="relative">
+                                <Search className="w-3.5 h-3.5 text-white/40 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                <input
+                                  type="search"
+                                  value={subGroupSearchQuery}
+                                  onChange={(e) => setSubGroupSearchQuery(e.target.value)}
+                                  placeholder="Search sub-groups..."
+                                  autoFocus
+                                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-[#101218] border border-white/[0.1] focus:border-[#FFF025] text-xs text-white placeholder:text-white/40 focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="max-h-72 overflow-y-auto hub-scroll p-1.5 space-y-0.5">
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={!activeSubGroupId}
+                              onClick={() => {
+                                setActiveSubGroupId(null);
+                                setViewMode('chat');
+                                setIsSubGroupsMenuOpen(false);
+                              }}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
+                                !activeSubGroupId
+                                  ? 'bg-[#FFF025]/15 text-[#FFF025] font-semibold'
+                                  : 'text-white/80 hover:bg-white/[0.06] hover:text-white font-medium'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span className="font-mono text-white/45">#</span>
+                                <span className="truncate">Main Channel</span>
+                              </span>
+                              {!activeSubGroupId && <Check className="w-3.5 h-3.5 shrink-0" />}
+                            </button>
+
+                            <div className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-white/40">
+                              Sub-Groups
+                            </div>
+
+                            {filteredSubGroups.length === 0 ? (
+                              <div className="px-3 py-4 text-center text-xs text-white/45">
+                                {visibleSubGroups.length === 0
+                                  ? 'No sub-groups created in this channel yet.'
+                                  : 'No sub-groups match your search.'}
+                              </div>
+                            ) : (
+                              filteredSubGroups.map((grp) => {
+                                const isGrpSelected = activeSubGroupId === grp.id;
+                                return (
+                                  <button
+                                    key={grp.id}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isGrpSelected}
+                                    onClick={() => {
+                                      setActiveSubGroupId(grp.id);
+                                      setViewMode('chat');
+                                      setIsSubGroupsMenuOpen(false);
+                                    }}
+                                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
+                                      isGrpSelected
+                                        ? 'bg-[#FFF025]/15 text-[#FFF025] font-semibold'
+                                        : 'text-white/80 hover:bg-white/[0.06] hover:text-white font-medium'
+                                    }`}
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0 flex-1">
+                                      {grp.isPrivate ? (
+                                        <Lock className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                                      ) : (
+                                        <Users className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                                      )}
+                                      <span className="min-w-0 flex-1">
+                                        <span className="block truncate">{grp.name}</span>
+                                        {grp.description && (
+                                          <span className="block text-[10px] text-white/45 font-normal truncate">
+                                            {grp.description}
+                                          </span>
+                                        )}
+                                      </span>
+                                    </span>
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      <span className="text-[10px] font-mono text-white/45 tabular-nums">
+                                        {grp.memberIds.length}
+                                      </span>
+                                      {isGrpSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                    </span>
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+
+                          {currentUser && canUserCreateSubGroup && (
+                            <div className="p-1.5 border-t border-white/[0.08]">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsSubGroupsMenuOpen(false);
+                                  setShowCreateGroupModal(true);
+                                }}
+                                className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-[#FFF025] transition-colors cursor-pointer"
+                              >
+                                <FolderPlus className="w-3.5 h-3.5" />
+                                <span>Create New Sub-Group</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -6029,7 +6562,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowManageGroupModal(true)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-xs font-medium text-white/85 cursor-pointer whitespace-nowrap transition-colors"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-xs font-medium text-white/85 cursor-pointer whitespace-nowrap transition-colors"
                     >
                       <Users className="w-3.5 h-3.5 text-[#FFF025]/85" />
                       <span className="hidden sm:inline">Members</span>
@@ -6043,10 +6576,11 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowCreateGroupModal(true)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-xs font-medium text-[#FFF025] cursor-pointer shrink-0 whitespace-nowrap transition-colors"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-xs font-medium text-[#FFF025] cursor-pointer shrink-0 whitespace-nowrap transition-colors"
                     >
                       <FolderPlus className="w-3.5 h-3.5" />
-                      <span>New Sub-Group</span>
+                      <span className="hidden sm:inline">New Sub-Group</span>
+                      <span className="sm:hidden">New</span>
                     </button>
                   )}
                 </div>
@@ -6531,8 +7065,22 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                   </div>
                 </div>
               ) : (
-                /* Scrollable Real-Time Message Stream with Progressive Scroll-Up Loading & Floating Scroll-to-Bottom Button */
+                /* Scrollable Real-Time Message Stream with WhatsApp-Style Date Dividers, Unread Marker & Floating Scroll Date */
                 <div className="relative flex-1 min-h-0 flex flex-col">
+                {/* Floating Sticky Date Indicator while scrolling through message history */}
+                {floatingScrollDate && groupedMessages.length > 0 && (
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 z-20 transition-opacity duration-200 ${
+                      isFloatingDateVisible ? 'opacity-100' : 'opacity-0'
+                    }`}
+                  >
+                    <span className="inline-block px-3 py-1 rounded-full bg-[#161820]/95 backdrop-blur-md border border-white/[0.12] shadow-md text-[11px] font-medium text-white/85 tabular-nums whitespace-nowrap">
+                      {floatingScrollDate}
+                    </span>
+                  </div>
+                )}
+
                 <div
                   ref={chatScrollContainerRef}
                   onScroll={handleMessageStreamScroll}
@@ -6582,7 +7130,20 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                           </span>
                         </div>
                       ) : null}
-                      {groupedMessages.map(({ message: msg, isFirstInGroup }) => {
+                      {groupedMessages.map(({ message: msg, isFirstInGroup: rawIsFirstInGroup }, msgIdx) => {
+                        const currentDayKey = getChatCalendarDayKey(msg.createdAtMillis);
+                        const prevDayKey =
+                          msgIdx > 0
+                            ? getChatCalendarDayKey(groupedMessages[msgIdx - 1].message.createdAtMillis)
+                            : null;
+                        const showDateDivider = msgIdx === 0 || currentDayKey !== prevDayKey;
+                        const dateLabel = formatChatDateDividerLabel(msg.createdAtMillis);
+                        const isFirstUnread = Boolean(
+                          streamUnreadBoundary.firstUnreadMessageId &&
+                            msg.id === streamUnreadBoundary.firstUnreadMessageId
+                        );
+                        const isFirstInGroup =
+                          rawIsFirstInGroup || showDateDivider || isFirstUnread;
                         const isOwnMessage = currentUser?.uid === msg.authorId;
                         const resolvedAvatarUrl = getLiveUserAvatarUrl(
                           msg.authorId,
@@ -6618,11 +7179,45 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                         );
 
                         return (
-                          <div
-                            key={msg.id}
-                            id={`chat-msg-${msg.id}`}
-                            data-grouped={isFirstInGroup ? 'false' : 'true'}
-                            onContextMenu={(e) => {
+                          <React.Fragment key={msg.id}>
+                            {/* WhatsApp-style Calendar Date Separator */}
+                            {showDateDivider && (
+                              <div
+                                data-chat-date-label={dateLabel}
+                                className="flex items-center gap-3 py-3 select-none"
+                              >
+                                <span className="h-px flex-1 bg-white/[0.07]" />
+                                <span className="px-3 py-0.5 rounded-full bg-[#161820] border border-white/[0.08] text-[11px] font-medium text-white/65 tabular-nums whitespace-nowrap">
+                                  {dateLabel}
+                                </span>
+                                <span className="h-px flex-1 bg-white/[0.07]" />
+                              </div>
+                            )}
+
+                            {/* Unread Messages Divider Banner */}
+                            {isFirstUnread && streamUnreadBoundary.unreadCount > 0 && (
+                              <div
+                                ref={unreadDividerRef}
+                                role="status"
+                                aria-label={`${streamUnreadBoundary.unreadCount} unread messages`}
+                                className="flex items-center gap-3 py-2.5 select-none"
+                              >
+                                <span className="h-px flex-1 bg-[#FFF025]/35" />
+                                <span className="px-3 py-0.5 rounded-full bg-[#FFF025]/12 border border-[#FFF025]/35 text-[11px] font-semibold text-[#FFF025] tabular-nums whitespace-nowrap">
+                                  {streamUnreadBoundary.unreadCount}{' '}
+                                  {streamUnreadBoundary.unreadCount === 1
+                                    ? 'Unread Message'
+                                    : 'Unread Messages'}
+                                </span>
+                                <span className="h-px flex-1 bg-[#FFF025]/35" />
+                              </div>
+                            )}
+
+                            <div
+                              id={`chat-msg-${msg.id}`}
+                              data-grouped={isFirstInGroup ? 'false' : 'true'}
+                              data-msg-date-label={dateLabel}
+                              onContextMenu={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
                               setContextMenuState({
@@ -7391,7 +7986,8 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                               </div>
                             </div>
 
-                          </div>
+                            </div>
+                          </React.Fragment>
                         );
                       })}
                     </div>
@@ -8589,418 +9185,514 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         </div>
       )}
 
-      {/* UNIFIED ACCOUNT & PROFILE SETTINGS MODAL (OPENED BY CLICKING ACCOUNT ICON) */}
+      {/* UNIFIED ACCOUNT & PROFILE SETTINGS MODAL (MOBILE BOTTOM-SHEET + DESKTOP DIALOG, ZERO CLIPPING) */}
       {showAvatarModal && currentUser && builderProfile && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Account & Profile Settings"
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isSavingAvatar) {
+              setShowAvatarModal(false);
+            }
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
         >
-          <div className="w-full max-w-2xl rounded-3xl bg-[#14161f] border-2 border-white/20 p-4 sm:p-6 space-y-4 shadow-2xl max-h-[92vh] flex flex-col">
-            <div className="flex items-center justify-between border-b border-white/10 pb-3">
-              <div>
-                <div className="flex items-center gap-2 text-[#FFF025] font-black text-xs uppercase tracking-wider">
-                  <UserCog className="w-4 h-4" />
-                  <span>Account & Profile Settings</span>
-                </div>
-                <h3 className="font-chewy text-xl sm:text-2xl text-white mt-0.5">
-                  Customize Your Builder Profile
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowAvatarModal(false)}
-                aria-label="Close Account Settings"
-                className="p-1.5 rounded-xl bg-white/5 text-white/60 hover:text-white hover:bg-white/10 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+          <div className="w-full sm:max-w-xl h-[92dvh] sm:h-auto sm:max-h-[86dvh] rounded-t-3xl sm:rounded-2xl bg-[#14161f] border-t sm:border border-white/[0.14] shadow-2xl flex flex-col overflow-hidden">
+            {/* Mobile Sheet Drag Handle */}
+            <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0">
+              <span className="w-10 h-1 rounded-full bg-white/20" />
             </div>
 
-            {/* Settings Tabs: Profile & Avatar vs Push Notifications */}
-            <div className="flex items-center gap-2 border-b border-white/10 pb-2.5">
-              <button
-                type="button"
-                onClick={() => setProfileModalTab('profile')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-black cursor-pointer transition-colors ${
-                  profileModalTab === 'profile'
-                    ? 'bg-[#FFF025] text-black'
-                    : 'bg-white/5 text-white/70 hover:text-white'
-                }`}
-              >
-                Profile & Character Avatar
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setBrowserPermission(getBrowserNotificationPermission());
-                  setProfileModalTab('notifications');
-                }}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-black cursor-pointer transition-colors flex items-center gap-1.5 ${
-                  profileModalTab === 'notifications'
-                    ? 'bg-[#FFF025] text-black'
-                    : 'bg-white/5 text-white/70 hover:text-white'
-                }`}
-              >
-                <Bell className="w-3.5 h-3.5" />
-                <span>Notifications</span>
-              </button>
+            {/* Compact Pinned Header */}
+            <div className="shrink-0 px-4 sm:px-5 pt-2 sm:pt-4 pb-3 border-b border-white/[0.08] space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#FFF025]/12 border border-[#FFF025]/25 flex items-center justify-center text-[#FFF025] shrink-0">
+                    <UserCog className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm sm:text-base font-semibold text-white tracking-tight truncate">
+                      Profile & Settings
+                    </h3>
+                    <p className="text-[11px] text-white/45 truncate">
+                      {currentUser.email || 'Authenticated Builder'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSavingAvatar}
+                  onClick={() => setShowAvatarModal(false)}
+                  aria-label="Close Account Settings"
+                  className="min-w-[40px] min-h-[40px] rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-white/70 hover:text-white flex items-center justify-center cursor-pointer transition-colors shrink-0 disabled:opacity-50"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Clean Segmented Tabs */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#0e1017] border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => setProfileModalTab('profile')}
+                  className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors flex items-center justify-center gap-1.5 ${
+                    profileModalTab === 'profile'
+                      ? 'bg-[#FFF025] text-black'
+                      : 'text-white/65 hover:text-white'
+                  }`}
+                >
+                  <span>Profile & Avatar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBrowserPermission(getBrowserNotificationPermission());
+                    setProfileModalTab('notifications');
+                  }}
+                  className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors flex items-center justify-center gap-1.5 ${
+                    profileModalTab === 'notifications'
+                      ? 'bg-[#FFF025] text-black'
+                      : 'text-white/65 hover:text-white'
+                  }`}
+                >
+                  <Bell className="w-3.5 h-3.5" />
+                  <span>Notifications</span>
+                </button>
+              </div>
             </div>
 
             {profileModalTab === 'profile' ? (
               <>
-                {/* Editable Nickname & School + Live Avatar Preview */}
-                {(() => {
-                  const activePreset =
-                    findPresetAvatar(selectedPresetAvatarId) ||
-                    getDefaultPresetAvatar(currentUser.uid);
-                  return (
-                    <div className="p-3.5 sm:p-4 rounded-2xl bg-[#0e1017] border border-white/15 space-y-3.5">
-                      <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-                        <div className="flex items-center gap-3.5 w-full sm:w-auto">
+                {/* Single Unified Smooth Scrollable Body (Zero Nested Scroll Traps!) */}
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain hub-scroll px-4 sm:px-5 py-4 space-y-5">
+                  {/* Inline Validation / Save Error Banner (Always Visible Inside Modal) */}
+                  {profileModalError && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-100 space-y-2"
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                        <span className="leading-relaxed">{profileModalError}</span>
+                      </div>
+                      {profileSuggestedName && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditProfileName(profileSuggestedName);
+                            setProfileModalError(null);
+                            setProfileSuggestedName(null);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[#FFF025] text-xs font-semibold cursor-pointer"
+                        >
+                          <span>Use &ldquo;{profileSuggestedName}&rdquo;</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Compact Live Identity Preview + Accent Color Picker */}
+                  {(() => {
+                    const activePreset =
+                      findPresetAvatar(selectedPresetAvatarId) ||
+                      getDefaultPresetAvatar(currentUser.uid);
+                    return (
+                      <div className="p-3.5 rounded-xl bg-[#0e1017] border border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+                        <div className="flex items-center gap-3 min-w-0">
                           <img
                             src={activePreset.dataUrl}
                             alt={activePreset.name}
-                            className="w-14 h-14 sm:w-16 sm:h-16 rounded-full object-cover border-2 border-[#FFF025] shadow-lg shrink-0"
+                            className="w-12 h-12 rounded-full object-cover border-2 border-[#FFF025] shrink-0"
                           />
                           <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
+                            <div className="flex items-center gap-2">
                               <span
-                                className="font-mono font-bold text-base truncate"
+                                className="font-mono font-bold text-sm sm:text-base truncate"
                                 style={{ color: selectedAccentColor }}
                               >
                                 {editProfileName.trim() || builderProfile.displayName}
                               </span>
-                              <span className="px-2 py-0.5 rounded-md bg-white/10 text-[10px] font-black text-[#FFF025] uppercase">
+                              <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-[10px] font-semibold text-white/80 uppercase shrink-0">
                                 {activePreset.name}
                               </span>
                             </div>
-                            <p className="text-xs text-white/65 mt-0.5">{activePreset.tagline}</p>
-                            <p className="text-[11px] text-white/40 mt-0.5 truncate">
-                              {currentUser.email || 'Authenticated Builder'}
+                            <p className="text-xs text-white/50 truncate mt-0.5">
+                              {activePreset.tagline}
                             </p>
                           </div>
                         </div>
 
-                        {/* Name Color Accent Picker */}
-                        <div className="flex flex-col items-start sm:items-end gap-1.5 w-full sm:w-auto">
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-white/50">
-                            Name Accent Color
+                        <div className="flex items-center justify-between sm:flex-col sm:items-end gap-1.5 pt-2.5 sm:pt-0 border-t sm:border-t-0 border-white/[0.07]">
+                          <span className="text-[11px] font-medium text-white/50">
+                            Name Color
                           </span>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-2">
                             {AVATAR_COLORS.map((color) => (
                               <button
                                 key={color}
                                 type="button"
                                 onClick={() => setSelectedAccentColor(color)}
                                 aria-label={`Select accent color ${color}`}
-                                className={`w-6 h-6 rounded-full border-2 cursor-pointer transition-transform ${
+                                className={`w-8 h-8 rounded-full border-2 cursor-pointer transition-transform flex items-center justify-center ${
                                   selectedAccentColor === color
-                                    ? 'scale-115 border-white ring-2 ring-[#FFF025]'
-                                    : 'border-black/50 opacity-75 hover:opacity-100'
+                                    ? 'border-white ring-2 ring-[#FFF025]/80'
+                                    : 'border-black/40 opacity-80 hover:opacity-100'
                                 }`}
                                 style={{ backgroundColor: color }}
-                              />
+                              >
+                                {selectedAccentColor === color && (
+                                  <Check className="w-3.5 h-3.5 text-black drop-shadow" />
+                                )}
+                              </button>
                             ))}
                           </div>
                         </div>
                       </div>
+                    );
+                  })()}
 
-                      {/* Nickname & School Inputs */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-white/10">
-                        <div>
-                          <label className="block text-[10px] font-bold uppercase tracking-wider text-white/55 mb-1">
-                            Builder Nickname
-                          </label>
+                  {/* Nickname & School Fields (16px on mobile to prevent iOS Safari auto-zoom) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div>
+                      <label
+                        htmlFor="profile-nickname-input"
+                        className="block text-xs font-medium text-white/75 mb-1.5"
+                      >
+                        Builder Nickname
+                      </label>
+                      <input
+                        id="profile-nickname-input"
+                        type="text"
+                        value={editProfileName}
+                        onChange={(e) => {
+                          setEditProfileName(e.target.value);
+                          if (profileModalError) {
+                            setProfileModalError(null);
+                            setProfileSuggestedName(null);
+                          }
+                        }}
+                        maxLength={60}
+                        autoComplete="nickname"
+                        placeholder="Your Builder Nickname"
+                        className="w-full h-11 px-3.5 rounded-xl bg-[#0e1017] border border-white/[0.12] text-[16px] sm:text-sm font-medium text-white placeholder:text-white/35 focus:outline-none focus:border-[#FFF025]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="profile-school-select"
+                        className="block text-xs font-medium text-white/75 mb-1.5"
+                      >
+                        Registered School
+                      </label>
+                      {availableRegisteredSchools.length > 0 ? (
+                        <select
+                          id="profile-school-select"
+                          value={editProfileSchool}
+                          onChange={(e) => setEditProfileSchool(e.target.value)}
+                          className="w-full h-11 px-3 rounded-xl bg-[#0e1017] border border-white/[0.12] text-[16px] sm:text-sm font-medium text-white focus:outline-none focus:border-[#FFF025]"
+                        >
+                          <option value="">
+                            {currentUserSchoolStatus.cleanName
+                              ? `Keep current (${currentUserSchoolStatus.cleanName})`
+                              : 'Select an official school (optional)'}
+                          </option>
+                          {availableRegisteredSchools.map((school) => (
+                            <option key={school} value={school}>
+                              {school}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <div className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#0e1017] border border-white/[0.09] flex items-center justify-between gap-2">
+                          <span className="text-sm text-white/85 truncate">
+                            {currentUserSchoolStatus.cleanName || 'No school set yet'}
+                          </span>
+                          <span className="text-[11px] text-white/45 shrink-0">
+                            Syncing list
+                          </span>
+                        </div>
+                      )}
+
+                      {officialSchoolsRecords.length > 0 &&
+                        currentUserSchoolStatus.state !== 'none' &&
+                        currentUserSchoolStatus.state !== 'active' && (
+                          <p className="mt-1.5 text-[11px] text-amber-300/90 leading-snug">
+                            Recorded school ({currentUserSchoolStatus.cleanName}) is{' '}
+                            {currentUserSchoolStatus.state === 'suspended'
+                              ? 'currently suspended'
+                              : currentUserSchoolStatus.state === 'deaffiliated'
+                                ? 'no longer affiliated'
+                                : 'not in the active list'}
+                            . You can still update your profile now.
+                          </p>
+                        )}
+
+                      <div className="mt-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowHubSchoolReviewForm((prev) => !prev)}
+                          className="text-[11px] text-[#FFF025]/90 hover:text-[#FFF025] font-medium underline underline-offset-2 cursor-pointer"
+                        >
+                          {showHubSchoolReviewForm
+                            ? 'Hide school review form'
+                            : 'School not listed? Request review'}
+                        </button>
+                      </div>
+
+                      {showHubSchoolReviewForm && (
+                        <div className="mt-2 p-3 rounded-xl border border-white/[0.1] bg-[#0e1017] space-y-2.5">
                           <input
                             type="text"
-                            value={editProfileName}
-                            onChange={(e) => setEditProfileName(e.target.value)}
-                            placeholder="Your Builder Nickname"
-                            className="w-full px-3 py-2 rounded-xl bg-[#14161f] border border-white/15 text-xs font-bold text-white focus:outline-none focus:border-[#FFF025]"
+                            value={hubReviewSchoolName}
+                            onChange={(e) => setHubReviewSchoolName(e.target.value)}
+                            placeholder="Official school name *"
+                            className="w-full h-10 px-3 rounded-lg bg-[#14161f] border border-white/[0.12] text-[16px] sm:text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-[#FFF025]"
                           />
-                        </div>
-                        <div>
-                          <label className="block text-[10px] font-bold uppercase tracking-wider text-white/55 mb-1">
-                            Registered School
-                          </label>
-                          <select
-                            value={editProfileSchool}
-                            onChange={(e) => setEditProfileSchool(e.target.value)}
-                            className="w-full px-3 py-2 rounded-xl bg-[#14161f] border border-white/15 text-xs font-bold text-white focus:outline-none focus:border-[#FFF025]"
-                          >
-                            <option value="">
-                              {availableRegisteredSchools.length === 0
-                                ? 'Official schools syncing...'
-                                : 'Select an official Jaystarbliss school...'}
-                            </option>
-                            {availableRegisteredSchools.map((school) => (
-                              <option key={school} value={school}>
-                                {school}
-                              </option>
-                            ))}
-                          </select>
-                          {currentUserSchoolStatus.state !== 'none' &&
-                            currentUserSchoolStatus.state !== 'active' && (
-                              <div className="mt-1.5 p-2 rounded-lg border border-amber-400/30 bg-amber-500/10 text-[10px] text-amber-200 leading-snug">
-                                Previous recorded school:{' '}
-                                <strong className="text-white">
-                                  {currentUserSchoolStatus.cleanName}
-                                </strong>{' '}
-                                (
-                                {currentUserSchoolStatus.state === 'suspended'
-                                  ? 'suspended by Jaystarbliss Studios'
-                                  : currentUserSchoolStatus.state === 'deaffiliated'
-                                    ? 'no longer affiliated'
-                                    : 'not in active official directory'}
-                                ). Choose an active official school above or request review below.
-                              </div>
-                            )}
-                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-white/60 leading-snug">
+                          <input
+                            type="text"
+                            value={hubReviewCity}
+                            onChange={(e) => setHubReviewCity(e.target.value)}
+                            placeholder="City / location (optional)"
+                            className="w-full h-10 px-3 rounded-lg bg-[#14161f] border border-white/[0.12] text-[16px] sm:text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-[#FFF025]"
+                          />
+                          {hubSchoolReviewFeedback && (
+                            <p
+                              className={`text-xs font-medium ${
+                                hubSchoolReviewFeedback.type === 'success'
+                                  ? 'text-emerald-300'
+                                  : 'text-rose-300'
+                              }`}
+                            >
+                              {hubSchoolReviewFeedback.text}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <button
                               type="button"
-                              onClick={() => setShowHubSchoolReviewForm((prev) => !prev)}
-                              className="text-[#FFF025] font-bold underline cursor-pointer"
-                            >
-                              {showHubSchoolReviewForm
-                                ? 'Hide Review Request'
-                                : 'School not listed? Request review'}
-                            </button>
-                            <span>or contact</span>
-                            <a
-                              href={`mailto:${SUPPORT_CONTACT_EMAIL}`}
-                              className="text-white/80 underline"
-                            >
-                              {SUPPORT_CONTACT_EMAIL}
-                            </a>{' '}
-                            /{' '}
-                            <a
-                              href={SUPPORT_WHATSAPP_URL}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-white/80 underline"
-                            >
-                              {SUPPORT_WHATSAPP_DISPLAY}
-                            </a>
-                          </div>
-                          {showHubSchoolReviewForm && (
-                            <div className="mt-2 p-2.5 rounded-xl border border-white/15 bg-[#0e1017] space-y-2">
-                              <input
-                                type="text"
-                                value={hubReviewSchoolName}
-                                onChange={(e) => setHubReviewSchoolName(e.target.value)}
-                                placeholder="Official school name *"
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#14161f] border border-white/15 text-[11px] text-white"
-                              />
-                              <input
-                                type="text"
-                                value={hubReviewCity}
-                                onChange={(e) => setHubReviewCity(e.target.value)}
-                                placeholder="City / location (optional)"
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#14161f] border border-white/15 text-[11px] text-white"
-                              />
-                              {hubSchoolReviewFeedback && (
-                                <p
-                                  className={`text-[10px] font-semibold ${
-                                    hubSchoolReviewFeedback.type === 'success'
-                                      ? 'text-emerald-300'
-                                      : 'text-rose-300'
-                                  }`}
-                                >
-                                  {hubSchoolReviewFeedback.text}
-                                </p>
-                              )}
-                              <button
-                                type="button"
-                                disabled={
-                                  isSubmittingHubSchoolReview ||
-                                  hubReviewSchoolName.trim().length < 3
+                              disabled={
+                                isSubmittingHubSchoolReview ||
+                                hubReviewSchoolName.trim().length < 3
+                              }
+                              onClick={async () => {
+                                setHubSchoolReviewFeedback(null);
+                                setIsSubmittingHubSchoolReview(true);
+                                try {
+                                  const res = await submitMissingSchoolReviewRequest({
+                                    requestedSchoolName: hubReviewSchoolName,
+                                    cityOrLocation: hubReviewCity,
+                                    studentFullName: editProfileName || builderProfile.displayName,
+                                  });
+                                  setHubSchoolReviewFeedback({
+                                    type: 'success',
+                                    text: res.message,
+                                  });
+                                  setHubReviewSchoolName('');
+                                  setHubReviewCity('');
+                                } catch (err) {
+                                  setHubSchoolReviewFeedback({
+                                    type: 'error',
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Could not submit school review request.',
+                                  });
+                                } finally {
+                                  setIsSubmittingHubSchoolReview(false);
                                 }
-                                onClick={async () => {
-                                  setHubSchoolReviewFeedback(null);
-                                  setIsSubmittingHubSchoolReview(true);
-                                  try {
-                                    const res = await submitMissingSchoolReviewRequest({
-                                      requestedSchoolName: hubReviewSchoolName,
-                                      cityOrLocation: hubReviewCity,
-                                      studentFullName: editProfileName || builderProfile.displayName,
-                                    });
-                                    setHubSchoolReviewFeedback({
-                                      type: 'success',
-                                      text: res.message,
-                                    });
-                                    setHubReviewSchoolName('');
-                                    setHubReviewCity('');
-                                  } catch (err) {
-                                    setHubSchoolReviewFeedback({
-                                      type: 'error',
-                                      text:
-                                        err instanceof Error
-                                          ? err.message
-                                          : 'Could not submit school review request.',
-                                    });
-                                  } finally {
-                                    setIsSubmittingHubSchoolReview(false);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-[#FFF025] text-black text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                              }}
+                              className="min-h-[36px] px-3.5 rounded-lg bg-[#FFF025] text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {isSubmittingHubSchoolReview ? 'Sending...' : 'Submit Review'}
+                            </button>
+                            <div className="text-[11px] text-white/50">
+                              Need help?{' '}
+                              <a
+                                href={`mailto:${SUPPORT_CONTACT_EMAIL}`}
+                                className="text-white/75 underline"
                               >
-                                {isSubmittingHubSchoolReview ? 'Sending...' : 'Submit School Review'}
-                              </button>
+                                Email
+                              </a>{' '}
+                              ·{' '}
+                              <a
+                                href={SUPPORT_WHATSAPP_URL}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-white/75 underline"
+                              >
+                                WhatsApp
+                              </a>
                             </div>
-                          )}
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </div>
-                  );
-                })()}
-
-                {/* Scrollable Grid of 24 Graphical Character Portraits */}
-                <div className="flex-1 overflow-y-auto hub-scroll pr-1 min-h-[180px]">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-white/50 mb-2">
-                    Choose Character Portrait ({PRESET_AVATARS.length} Available)
                   </div>
-                  <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
-                    {PRESET_AVATARS.map((avatar) => {
-                      const isSelected = selectedPresetAvatarId === avatar.id;
-                      return (
-                        <button
-                          key={avatar.id}
-                          type="button"
-                          onClick={() => setSelectedPresetAvatarId(avatar.id)}
-                          className={`p-2 rounded-2xl border flex flex-col items-center gap-1.5 transition-all cursor-pointer ${
-                            isSelected
-                              ? 'bg-[#FFF025]/15 border-[#FFF025] ring-2 ring-[#FFF025] scale-[1.02]'
-                              : 'bg-[#0e1017] border-white/10 hover:border-white/30 hover:bg-white/5'
-                          }`}
-                        >
-                          <img
-                            src={avatar.dataUrl}
-                            alt={avatar.name}
-                            className="w-12 h-12 sm:w-14 sm:h-14 rounded-full object-cover border border-black/40 shadow"
-                          />
-                          <span
-                            className={`text-[11px] font-bold truncate w-full text-center ${
-                              isSelected ? 'text-[#FFF025]' : 'text-white/85'
+
+                  {/* Character Avatar Grid (Flows Naturally Inside Single Scroll Area — Zero Clipping) */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-white/75">
+                        Choose Character Avatar
+                      </span>
+                      <span className="text-[11px] font-mono text-white/45 tabular-nums">
+                        {PRESET_AVATARS.length} available
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+                      {PRESET_AVATARS.map((avatar) => {
+                        const isSelected = selectedPresetAvatarId === avatar.id;
+                        return (
+                          <button
+                            key={avatar.id}
+                            type="button"
+                            onClick={() => setSelectedPresetAvatarId(avatar.id)}
+                            aria-pressed={isSelected}
+                            className={`p-2 rounded-xl border flex flex-col items-center gap-1.5 transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#FFF025]/14 border-[#FFF025] text-[#FFF025]'
+                                : 'bg-[#0e1017] border-white/[0.08] hover:border-white/25 hover:bg-white/[0.04] text-white/80'
                             }`}
                           >
-                            {avatar.name}
-                          </span>
-                        </button>
-                      );
-                    })}
+                            <img
+                              src={avatar.dataUrl}
+                              alt={avatar.name}
+                              className="w-11 h-11 sm:w-12 sm:h-12 rounded-full object-cover border border-black/35"
+                            />
+                            <span className="text-[11px] font-medium truncate w-full text-center">
+                              {avatar.name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
 
-                {/* Save, Download App, Sign Out & Cancel Footer */}
-                <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  {/* Secondary Account Actions (Safely Separated from Primary Save Footer) */}
+                  <div className="pt-3 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="w-auto">
+                      <PWAInstallButton variant="hub" />
+                    </div>
                     <button
                       type="button"
                       onClick={handleSignOutFromHub}
-                      className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold cursor-pointer flex items-center gap-1.5"
+                      className="min-h-[40px] px-3.5 rounded-xl bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-colors"
                     >
                       <LogOut className="w-3.5 h-3.5" />
                       <span>Sign Out</span>
                     </button>
-                    <div className="w-auto">
-                      <PWAInstallButton variant="hub" />
-                    </div>
                   </div>
+                </div>
 
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowAvatarModal(false)}
-                      className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isSavingAvatar}
-                      onClick={handleSaveSelectedAvatar}
-                      className="px-5 py-2 rounded-xl bg-[#FFF025] hover:bg-[#ffe500] disabled:opacity-50 text-black text-xs font-black border-2 border-black cursor-pointer shadow-lg"
-                    >
-                      {isSavingAvatar ? 'Saving...' : 'Save Changes'}
-                    </button>
-                  </div>
+                {/* Pinned Always-Visible Save Footer (Thumb-Friendly, Never Cut Off!) */}
+                <div className="shrink-0 px-4 sm:px-5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-white/[0.08] bg-[#14161f] flex items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isSavingAvatar}
+                    onClick={() => setShowAvatarModal(false)}
+                    className="flex-1 sm:flex-none min-h-[44px] px-4 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-white text-sm font-semibold cursor-pointer transition-colors disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingAvatar}
+                    onClick={handleSaveSelectedAvatar}
+                    className="flex-1 sm:flex-none min-h-[44px] px-6 rounded-xl bg-[#FFF025] hover:bg-[#f2e21f] disabled:opacity-55 text-black text-sm font-bold cursor-pointer transition-colors"
+                  >
+                    {isSavingAvatar ? 'Saving...' : 'Save Changes'}
+                  </button>
                 </div>
               </>
             ) : (
               /* NOTIFICATIONS TAB INSIDE ACCOUNT MODAL */
-              <div className="flex-1 overflow-y-auto hub-scroll space-y-4 pr-1">
-                <div className="p-4 rounded-2xl bg-[#0e1017] border border-white/15 space-y-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <div className="font-bold text-white text-sm">
-                        Desktop & Browser Message Alerts
-                      </div>
-                      <div className="text-xs text-white/60 mt-0.5">
-                        Get notified when builders post in channels while you are in another tab or window.
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleToggleBrowserNotifications}
-                      className={`px-4 py-2 rounded-xl text-xs font-black cursor-pointer shrink-0 transition-colors ${
-                        notificationPrefs.enabled && browserPermission === 'granted'
-                          ? 'bg-emerald-400 text-black'
-                          : 'bg-[#FFF025] text-black'
-                      }`}
-                    >
-                      {notificationPrefs.enabled && browserPermission === 'granted'
-                        ? 'Enabled ✓'
-                        : 'Enable Alerts'}
-                    </button>
-                  </div>
-
-                  {notificationStatusBanner && (
-                    <div className="p-2.5 rounded-xl bg-white/5 border border-white/10 text-xs text-[#FFF025] font-medium">
-                      {notificationStatusBanner}
-                    </div>
-                  )}
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="text-xs font-bold uppercase tracking-wider text-white/50">
-                    Channel Alert Preferences (Mute / Unmute)
-                  </div>
-                  {allChannels.map((ch) => {
-                    const isMuted = notificationPrefs.mutedChannels.includes(ch.id);
-                    return (
-                      <div
-                        key={ch.id}
-                        className="flex items-center justify-between px-3 py-2 rounded-xl bg-[#0e1017] border border-white/10"
-                      >
-                        <div className="flex items-center gap-2 text-xs font-bold text-white">
-                          <span>{ch.emoji}</span>
-                          <span>#{ch.name}</span>
+              <>
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain hub-scroll px-4 sm:px-5 py-4 space-y-4">
+                  <div className="p-3.5 rounded-xl bg-[#0e1017] border border-white/[0.08] space-y-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white text-sm">
+                          Browser Message Alerts
                         </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setNotificationPrefs((prev) => ({
-                              ...prev,
-                              mutedChannels: isMuted
-                                ? prev.mutedChannels.filter((id) => id !== ch.id)
-                                : [...prev.mutedChannels, ch.id],
-                            }))
-                          }
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer ${
-                            isMuted
-                              ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                              : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                          }`}
-                        >
-                          {isMuted ? 'Muted' : 'Active'}
-                        </button>
+                        <div className="text-xs text-white/55 mt-0.5 leading-relaxed">
+                          Get notified when builders post while you are in another tab.
+                        </div>
                       </div>
-                    );
-                  })}
+                      <button
+                        type="button"
+                        onClick={handleToggleBrowserNotifications}
+                        className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold cursor-pointer shrink-0 transition-colors ${
+                          notificationPrefs.enabled && browserPermission === 'granted'
+                            ? 'bg-emerald-400 text-black'
+                            : 'bg-[#FFF025] text-black'
+                        }`}
+                      >
+                        {notificationPrefs.enabled && browserPermission === 'granted'
+                          ? 'Enabled ✓'
+                          : 'Enable Alerts'}
+                      </button>
+                    </div>
+
+                    {notificationStatusBanner && (
+                      <div className="p-2.5 rounded-lg bg-white/[0.05] border border-white/[0.08] text-xs text-[#FFF025]">
+                        {notificationStatusBanner}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-white/60">
+                      Channel Alerts (Mute / Unmute)
+                    </div>
+                    <div className="space-y-1.5">
+                      {allChannels.map((ch) => {
+                        const isMuted = notificationPrefs.mutedChannels.includes(ch.id);
+                        return (
+                          <div
+                            key={ch.id}
+                            className="flex items-center justify-between px-3 py-2 rounded-xl bg-[#0e1017] border border-white/[0.08]"
+                          >
+                            <div className="flex items-center gap-2 text-xs font-medium text-white min-w-0">
+                              <span>{ch.emoji}</span>
+                              <span className="truncate">#{ch.name}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setNotificationPrefs((prev) => ({
+                                  ...prev,
+                                  mutedChannels: isMuted
+                                    ? prev.mutedChannels.filter((id) => id !== ch.id)
+                                    : [...prev.mutedChannels, ch.id],
+                                }))
+                              }
+                              className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold cursor-pointer shrink-0 transition-colors ${
+                                isMuted
+                                  ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                  : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              }`}
+                            >
+                              {isMuted ? 'Muted' : 'Active'}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
-              </div>
+
+                {/* Pinned Footer for Notifications Tab */}
+                <div className="shrink-0 px-4 sm:px-5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-white/[0.08] bg-[#14161f] flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShowAvatarModal(false)}
+                    className="w-full sm:w-auto min-h-[44px] px-6 rounded-xl bg-[#FFF025] hover:bg-[#f2e21f] text-black text-sm font-bold cursor-pointer transition-colors"
+                  >
+                    Done
+                  </button>
+                </div>
+              </>
             )}
           </div>
         </div>

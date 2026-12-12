@@ -621,11 +621,44 @@ export async function ensurePublicUserProfile(
   overrides?: Partial<BuilderProfile>,
   options?: { strictUniqueName?: boolean }
 ): Promise<BuilderProfile> {
-  const existingSnap = await withFirestoreTimeout(getDoc(doc(db, 'users', user.uid))).catch(() => null);
-  const rawExisting = existingSnap && existingSnap.exists()
-    ? (existingSnap.data() as Record<string, unknown>)
-    : null;
-  const existing = await checkExistingBuilderProfile(user);
+  const userDocRef = doc(db, 'users', user.uid);
+  const existingSnap = await withFirestoreTimeout(getDoc(userDocRef)).catch(() => null);
+  const rawExisting =
+    existingSnap && existingSnap.exists()
+      ? (existingSnap.data() as Partial<BuilderProfile>)
+      : null;
+
+  let existing: BuilderProfile | null = null;
+  if (rawExisting) {
+    const isAdminEmail = user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
+    const isApprovedExisting =
+      isAdminEmail ||
+      rawExisting.role === 'moderator' ||
+      rawExisting.role === 'admin' ||
+      rawExisting.isApprovedStudent === true ||
+      rawExisting.studentAccessStatus === 'approved' ||
+      (rawExisting.accountType === 'student' && rawExisting.isApprovedStudent !== false);
+    const inferredType: 'public' | 'student' = isApprovedExisting ? 'student' : 'public';
+
+    existing = buildFallbackBuilderProfile(user, {
+      ...rawExisting,
+      role: isAdminEmail ? 'admin' : rawExisting.role || 'member',
+      status: rawExisting.status || 'active',
+      accountType: inferredType,
+      isApprovedStudent:
+        typeof rawExisting.isApprovedStudent === 'boolean'
+          ? rawExisting.isApprovedStudent
+          : isApprovedExisting
+            ? true
+            : undefined,
+      studentAccessStatus: rawExisting.studentAccessStatus,
+      acceptedGuidelines: rawExisting.acceptedGuidelines ?? true,
+    });
+  } else if (!existingSnap) {
+    // Firestore read timed out or failed transiently — fall back to local cached profile
+    existing = loadCachedBuilderProfile(user.uid);
+  }
+
   if (existing) {
     if (overrides && Object.keys(overrides).length > 0) {
       let resolvedDisplayName = existing.displayName;
@@ -705,7 +738,10 @@ export async function ensurePublicUserProfile(
 
       saveCachedBuilderProfile(user.uid, updatedExisting);
       try {
-        await setDoc(doc(db, 'users', user.uid), firestoreWritePayload, { merge: true });
+        await withFirestoreTimeout(
+          setDoc(userDocRef, firestoreWritePayload, { merge: true }),
+          6000
+        );
       } catch (err) {
         console.warn('Could not merge profile updates to Firestore:', err);
       }

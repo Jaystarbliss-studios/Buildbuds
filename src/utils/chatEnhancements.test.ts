@@ -16,6 +16,7 @@ import {
   shouldShowScrollToBottomButton,
   resolveMentionedTargets,
   computeChannelUnreadState,
+  createNewestFirstMessageId,
   reconcileChannelMessagesAfterSnapshot,
   reconcileShowcaseMessages,
   filterCachedChannelMessagesJson,
@@ -35,6 +36,10 @@ import {
   GROUPING_TIME_WINDOW_MS,
   SWIPE_TO_REPLY_THRESHOLD_PX,
   SWIPE_TO_REPLY_MAX_OFFSET_PX,
+  getChatCalendarDayKey,
+  formatChatDateDividerLabel,
+  computeFirstUnreadMessageIndex,
+  filterSubGroupsList,
 } from './messageGrouping';
 import {
   PRESET_AVATARS,
@@ -1186,5 +1191,101 @@ test('Link preview endpoint helpers block private/internal targets and extract r
   );
   assert.equal(ytResult.image, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
 });
+
+test('createNewestFirstMessageId sorts newest messages strictly before older and legacy Base62 auto-IDs', () => {
+  const olderId = createNewestFirstMessageId(1_765_000_000_000);
+  const newerId = createNewestFirstMessageId(1_765_000_005_000);
+  const sameMsIdA = createNewestFirstMessageId(1_765_000_005_000);
+  const sameMsIdB = createNewestFirstMessageId(1_765_000_005_000);
+
+  assert.ok(olderId.startsWith('-'), 'ID must start with ASCII "-"');
+  assert.ok(newerId.startsWith('-'), 'ID must start with ASCII "-"');
+  assert.notEqual(sameMsIdA, sameMsIdB, 'Two IDs in the same millisecond must be unique');
+
+  // Lexicographic ascending sort (identical to Firestore __name__ ASC ordering)
+  const legacyAutoIds = ['00000000000000000000', '9aBcDeFgHiJkLmNoPqRs', 'A1b2C3d4', 'z9Y8x7W6'];
+  const sortedByFirestoreNameAsc = [...legacyAutoIds, olderId, newerId].sort();
+  assert.equal(sortedByFirestoreNameAsc[0], newerId);
+  assert.equal(sortedByFirestoreNameAsc[1], olderId);
+});
+
+test('getChatCalendarDayKey & formatChatDateDividerLabel produce WhatsApp-style date separators', () => {
+  const now = new Date(2026, 11, 12, 14, 30, 0).getTime(); // Sat Dec 12, 2026 14:30 local
+  const earlierToday = new Date(2026, 11, 12, 8, 5, 0).getTime();
+  const yesterday = new Date(2026, 11, 11, 22, 15, 0).getTime();
+  const threeDaysAgo = new Date(2026, 11, 9, 10, 0, 0).getTime(); // Wed Dec 9, 2026
+  const tenDaysAgo = new Date(2026, 11, 2, 18, 0, 0).getTime(); // Dec 2, 2026
+
+  assert.equal(getChatCalendarDayKey(now), '2026-12-12');
+  assert.equal(getChatCalendarDayKey(yesterday), '2026-12-11');
+
+  assert.equal(formatChatDateDividerLabel(earlierToday, now), 'Today');
+  assert.equal(formatChatDateDividerLabel(yesterday, now), 'Yesterday');
+  assert.equal(formatChatDateDividerLabel(threeDaysAgo, now), 'Wednesday');
+  assert.equal(formatChatDateDividerLabel(tenDaysAgo, now), 'Dec 2, 2026');
+
+  // Messages 2 minutes apart across midnight must NOT visually group together
+  const beforeMidnight = new Date(2026, 11, 11, 23, 59, 0).getTime();
+  const afterMidnight = new Date(2026, 11, 12, 0, 1, 0).getTime();
+  assert.equal(
+    shouldGroupWithPreviousMessage(
+      { id: 'm1', channelId: 'general-chat', authorId: 'u1', createdAtMillis: beforeMidnight },
+      { id: 'm2', channelId: 'general-chat', authorId: 'u1', createdAtMillis: afterMidnight }
+    ),
+    false
+  );
+});
+
+test('computeFirstUnreadMessageIndex accurately detects unread divider boundary and ignores own messages', () => {
+  const msgs = [
+    { id: 'm1', authorId: 'u2', createdAtMillis: 1_000 },
+    { id: 'm2', authorId: 'u1', createdAtMillis: 2_000 },
+    { id: 'm3', authorId: 'u1', createdAtMillis: 3_000 }, // own message after lastRead
+    { id: 'm4', authorId: 'u2', createdAtMillis: 4_000 }, // first unread from another builder
+    { id: 'm5', authorId: 'u3', createdAtMillis: 5_000 }, // second unread
+  ];
+
+  // Brand-new device with no stored lastRead (0) -> no unread divider (scrolls straight to latest)
+  assert.deepEqual(computeFirstUnreadMessageIndex(msgs, 0, 'u1'), {
+    firstUnreadIndex: -1,
+    firstUnreadMessageId: null,
+    unreadCount: 0,
+  });
+
+  // Returning user with lastRead = 2_500 -> skips own m3, flags m4 & m5 (2 unread)
+  assert.deepEqual(computeFirstUnreadMessageIndex(msgs, 2_500, 'u1'), {
+    firstUnreadIndex: 3,
+    firstUnreadMessageId: 'm4',
+    unreadCount: 2,
+  });
+
+  // Caught up user -> 0 unread
+  assert.deepEqual(computeFirstUnreadMessageIndex(msgs, 5_000, 'u1'), {
+    firstUnreadIndex: -1,
+    firstUnreadMessageId: null,
+    unreadCount: 0,
+  });
+});
+
+test('filterSubGroupsList filters sub-groups cleanly by name or description', () => {
+  const groups = [
+    { id: 'g1', name: 'Robotics Club', description: 'Arduino and sensors' },
+    { id: 'g2', name: 'Pixel Art Squad', description: 'Sprites and shaders' },
+    { id: 'g3', name: 'Web Builders', description: 'React and CSS craft' },
+  ];
+
+  assert.equal(filterSubGroupsList(groups, '').length, 3);
+  assert.deepEqual(
+    filterSubGroupsList(groups, 'pixel').map((g) => g.id),
+    ['g2']
+  );
+  assert.deepEqual(
+    filterSubGroupsList(groups, 'arduino').map((g) => g.id),
+    ['g1']
+  );
+  assert.deepEqual(filterSubGroupsList(groups, 'nonexistent'), []);
+});
+
+
 
 

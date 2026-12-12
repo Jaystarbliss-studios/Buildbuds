@@ -32,6 +32,14 @@ export function shouldGroupWithPreviousMessage(
     return false;
   }
 
+  // Never visually group two messages across different calendar days (so date dividers stay clean)
+  if (
+    getChatCalendarDayKey(previous.createdAtMillis) !==
+    getChatCalendarDayKey(current.createdAtMillis)
+  ) {
+    return false;
+  }
+
   return true;
 }
 
@@ -599,6 +607,32 @@ export function computeChannelUnreadState(
   };
 }
 
+const MAX_REVERSE_TIMESTAMP_MS = 9_999_999_999_999;
+
+/**
+ * Generates a Firestore document ID prefixed with `-` (ASCII 45) followed by a
+ * 13-digit reverse timestamp and random suffix. Because `-` sorts strictly before
+ * all legacy Base62 Firestore auto-IDs (`0-9`, `A-Z`, `a-z`) and the reverse
+ * timestamp strictly decreases over time, single-field `where('channelId', '==', ...)`
+ * + `limit(N)` queries (which order by `__name__` ascending with zero composite index)
+ * ALWAYS return the newest messages first even after a channel exceeds `N` messages.
+ */
+export function createNewestFirstMessageId(nowMillis = Date.now()): string {
+  const safeMs = Math.max(0, Math.min(MAX_REVERSE_TIMESTAMP_MS, Math.floor(nowMillis)));
+  const reverseTs = String(MAX_REVERSE_TIMESTAMP_MS - safeMs).padStart(13, '0');
+  let randomSuffix = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    randomSuffix = Array.from(bytes, (b) => b.toString(36).padStart(2, '0'))
+      .join('')
+      .slice(0, 10);
+  } else {
+    randomSuffix = Math.random().toString(36).slice(2, 12).padEnd(10, '0');
+  }
+  return `-${reverseTs}_${randomSuffix}`;
+}
+
 export interface ReconcileChannelMessagesInput<
   T extends { id: string; channelId: string; createdAtMillis: number }
 > {
@@ -955,4 +989,145 @@ export function buildModerationReportJumpUrl(report: InspectableReportLike): str
   }
   return `/hub?${qs.toString()}`;
 }
+
+/**
+ * Returns a local-timezone calendar day key (`YYYY-MM-DD`) for grouping chat messages
+ * under WhatsApp-style date dividers.
+ */
+export function getChatCalendarDayKey(millis: number): string {
+  const safeMs = Number.isFinite(millis) && millis > 0 ? millis : 0;
+  const d = new Date(safeMs);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+const WEEKDAY_NAMES = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+] as const;
+
+const SHORT_MONTH_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+/**
+ * Formats a message timestamp into a WhatsApp-style date divider label:
+ * - Same local calendar day -> "Today"
+ * - Previous local calendar day -> "Yesterday"
+ * - 2 to 6 local days ago -> weekday name (e.g. "Wednesday")
+ * - Older (or future) -> crisp date (e.g. "Dec 5, 2026")
+ */
+export function formatChatDateDividerLabel(
+  millis: number,
+  nowMillis: number = Date.now()
+): string {
+  const safeMs = Number.isFinite(millis) && millis > 0 ? millis : nowMillis;
+  const msgDate = new Date(safeMs);
+  const nowDate = new Date(nowMillis);
+
+  const msgMidnight = new Date(
+    msgDate.getFullYear(),
+    msgDate.getMonth(),
+    msgDate.getDate()
+  ).getTime();
+  const nowMidnight = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate()
+  ).getTime();
+
+  const dayDiff = Math.round((nowMidnight - msgMidnight) / 86_400_000);
+
+  if (dayDiff === 0) return 'Today';
+  if (dayDiff === 1) return 'Yesterday';
+  if (dayDiff >= 2 && dayDiff <= 6) {
+    return WEEKDAY_NAMES[msgDate.getDay()];
+  }
+
+  const month = SHORT_MONTH_NAMES[msgDate.getMonth()];
+  const day = msgDate.getDate();
+  const year = msgDate.getFullYear();
+  return `${month} ${day}, ${year}`;
+}
+
+export interface UnreadMessageBoundary {
+  firstUnreadIndex: number;
+  firstUnreadMessageId: string | null;
+  unreadCount: number;
+}
+
+/**
+ * Computes the first unread message index and total unread count in a chronologically
+ * sorted chat stream relative to the user's previous `lastReadMillis` timestamp.
+ *
+ * Rules:
+ * - If `lastReadMillis <= 0` (first time opening this room on this device), returns no unread banner
+ *   so the view scrolls cleanly to the latest message instead of flagging ancient history as unread.
+ * - Messages authored by `currentUserId` never trigger an unread divider for the sender.
+ */
+export function computeFirstUnreadMessageIndex<
+  T extends { id: string; authorId: string; createdAtMillis: number }
+>(
+  messages: T[],
+  lastReadMillis: number,
+  currentUserId?: string | null
+): UnreadMessageBoundary {
+  if (!Number.isFinite(lastReadMillis) || lastReadMillis <= 0 || messages.length === 0) {
+    return { firstUnreadIndex: -1, firstUnreadMessageId: null, unreadCount: 0 };
+  }
+
+  let firstUnreadIndex = -1;
+  let unreadCount = 0;
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.createdAtMillis <= lastReadMillis) continue;
+    if (currentUserId && msg.authorId === currentUserId) continue;
+    if (firstUnreadIndex === -1) {
+      firstUnreadIndex = i;
+    }
+    unreadCount += 1;
+  }
+
+  return {
+    firstUnreadIndex,
+    firstUnreadMessageId: firstUnreadIndex >= 0 ? messages[firstUnreadIndex].id : null,
+    unreadCount,
+  };
+}
+
+/**
+ * Filters a channel's sub-group list case-insensitively by name or description
+ * for the scalable searchable Sub-Groups switcher popover.
+ */
+export function filterSubGroupsList<
+  T extends { id: string; name: string; description?: string }
+>(subGroups: T[], searchQuery: string): T[] {
+  const q = (searchQuery || '').trim().toLowerCase();
+  if (!q) return subGroups;
+  return subGroups.filter((grp) => {
+    const nameMatch = (grp.name || '').toLowerCase().includes(q);
+    const descMatch = (grp.description || '').toLowerCase().includes(q);
+    return nameMatch || descMatch;
+  });
+}
+
 
