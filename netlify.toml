@@ -11,6 +11,7 @@
 
 [functions]
   node_bundler = "esbuild"
+  included_files = ["firebase-applet-config.json"]
 
 # Route all versioned integration, SSO, posting, Cloudinary, and admin endpoints
 # through the Netlify serverless API router without exposing secrets to the browser.

@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import bundledAppletConfig from '../../firebase-applet-config.json' with { type: 'json' };
 
 export const AUTHORIZED_ADMIN_EMAIL = 'johnrufai242@gmail.com';
 
@@ -17,6 +18,9 @@ export type VerifiedFirebaseUser = VerifiedAuthUser;
 function getFirebaseWebApiKey(): string {
   if (process.env.FIREBASE_API_KEY) return process.env.FIREBASE_API_KEY;
   if (process.env.VITE_FIREBASE_API_KEY) return process.env.VITE_FIREBASE_API_KEY;
+  if (bundledAppletConfig && typeof bundledAppletConfig.apiKey === 'string' && bundledAppletConfig.apiKey) {
+    return bundledAppletConfig.apiKey;
+  }
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {

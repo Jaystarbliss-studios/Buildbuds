@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import bundledAppletConfig from '../../firebase-applet-config.json' with { type: 'json' };
 
 interface ServiceAccountJson {
   project_id: string;
@@ -19,6 +20,13 @@ let cachedAppletConfig: { projectId?: string; firestoreDatabaseId?: string } | n
 
 function readAppletConfig(): { projectId?: string; firestoreDatabaseId?: string } {
   if (cachedAppletConfig) return cachedAppletConfig;
+  if (bundledAppletConfig && (bundledAppletConfig.projectId || bundledAppletConfig.firestoreDatabaseId)) {
+    cachedAppletConfig = {
+      projectId: bundledAppletConfig.projectId,
+      firestoreDatabaseId: bundledAppletConfig.firestoreDatabaseId,
+    };
+    return cachedAppletConfig;
+  }
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     const raw = fs.readFileSync(configPath, 'utf8');

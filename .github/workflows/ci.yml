@@ -6,6 +6,7 @@ on:
       - main
       - fix/jaystarbliss-integration-security
       - fix/netlify-production-readiness
+      - fix/netlify-ci-lockfile-and-secrets
   pull_request:
     branches:
       - main
@@ -31,8 +32,8 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install dependencies (strict lockfile)
-        run: npm ci
+      - name: Install dependencies (strict lockfile with optional platform packages)
+        run: npm ci --include=optional
 
       - name: TypeScript lint (tsc --noEmit)
         run: npm run lint

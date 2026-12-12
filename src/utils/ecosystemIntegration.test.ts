@@ -1759,3 +1759,133 @@ test('35. Admin health degrades when active sync failure is flagged and SSO endp
   assert.match(ssoExchangeSrc, /adminConsumeSsoChallengeAtomically/);
   assert.match(ssoExchangeSrc, /ssoConfirmedAt/);
 });
+
+test('36. Webhook compatibility enforces X-JBS-Event-Id + X-JBS-Delivery-Id + raw body immutability, and server Firebase fallback works without unprefixed FIREBASE_* env vars', async () => {
+  clearReplayNonceCacheForTests();
+  const webhookSecret = 'jbs-wh-compat-test-secret-32-chars';
+  const rawBody = JSON.stringify({
+    apiVersion: 'v1',
+    eventId: 'evt_compat_2026_01',
+    eventType: 'school.approved',
+    occurredAt: '2026-12-12T05:00:00.000Z',
+    payload: { id: 'sch_compat_1', name: 'Harmony Stem School', affiliationStatus: 'active' },
+  });
+
+  const signedHeaders = signWebhookRequest({
+    eventId: 'evt_compat_2026_01',
+    deliveryId: 'dlv_compat_2026_01',
+    body: rawBody,
+    secret: webhookSecret,
+    serviceId: JAYSTARBLISS_SERVICE_ID,
+    keyId: 'jbs-wh-k1',
+  });
+
+  // All 8 required V1.1 webhook headers are present
+  for (const requiredHeader of [
+    'X-JBS-Event-Id',
+    'X-JBS-Delivery-Id',
+    'X-JBS-API-Version',
+    'X-JBS-Service-Id',
+    'X-JBS-Key-Id',
+    'X-JBS-Timestamp',
+    'X-JBS-Nonce',
+    'X-JBS-Signature',
+  ] as const) {
+    assert.ok(signedHeaders[requiredHeader], `Missing required header ${requiredHeader}`);
+  }
+
+  // Valid signed webhook passes verification
+  const validCheck = verifyWebhookSignature({
+    headers: signedHeaders,
+    rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
+    expectedKeyId: 'jbs-wh-k1',
+    primarySecret: webhookSecret,
+    replayNamespace: 'test_compat_valid',
+  });
+  assert.equal(validCheck.valid, true);
+  assert.equal(validCheck.eventId, 'evt_compat_2026_01');
+  assert.equal(validCheck.deliveryId, 'dlv_compat_2026_01');
+
+  // Missing X-JBS-Event-Id MUST be rejected (never weakened)
+  const { 'X-JBS-Event-Id': _omittedEventId, ...headersWithoutEventId } = signedHeaders;
+  const missingEventIdCheck = verifyWebhookSignature({
+    headers: headersWithoutEventId,
+    rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
+    expectedKeyId: 'jbs-wh-k1',
+    primarySecret: webhookSecret,
+    replayNamespace: 'test_compat_no_evtid',
+  });
+  assert.equal(missingEventIdCheck.valid, false);
+  assert.match(missingEventIdCheck.error || '', /X-JBS-Event-Id/i);
+
+  // Missing X-JBS-Delivery-Id MUST be rejected
+  const { 'X-JBS-Delivery-Id': _omittedDeliveryId, ...headersWithoutDeliveryId } = signedHeaders;
+  const missingDeliveryIdCheck = verifyWebhookSignature({
+    headers: headersWithoutDeliveryId,
+    rawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
+    expectedKeyId: 'jbs-wh-k1',
+    primarySecret: webhookSecret,
+    replayNamespace: 'test_compat_no_dlvid',
+  });
+  assert.equal(missingDeliveryIdCheck.valid, false);
+  assert.match(missingDeliveryIdCheck.error || '', /X-JBS-Delivery-Id/i);
+
+  // Even a single extra whitespace byte in raw JSON body breaks signature verification
+  const tamperedRawBody = `${rawBody} `;
+  const freshSignedForTamper = signWebhookRequest({
+    eventId: 'evt_compat_2026_01',
+    deliveryId: 'dlv_compat_2026_02',
+    body: rawBody,
+    secret: webhookSecret,
+    serviceId: JAYSTARBLISS_SERVICE_ID,
+    keyId: 'jbs-wh-k1',
+  });
+  const tamperedCheck = verifyWebhookSignature({
+    headers: freshSignedForTamper,
+    rawBody: tamperedRawBody,
+    expectedServiceId: JAYSTARBLISS_SERVICE_ID,
+    expectedKeyId: 'jbs-wh-k1',
+    primarySecret: webhookSecret,
+    replayNamespace: 'test_compat_tampered',
+  });
+  assert.equal(tamperedCheck.valid, false);
+
+  // Netlify API bridge preserves raw body for webhooks route
+  const netlifyApiSrc = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'netlify/functions/api.ts'),
+    'utf8'
+  );
+  assert.match(
+    netlifyApiSrc,
+    /RAW_BODY_ROUTES\s*=\s*new Set<string>\(\['v1\/integrations\/jaystarbliss\/webhooks'\]\)/
+  );
+
+  // Server Firestore Admin config resolves cleanly from firebase-applet-config.json without unprefixed FIREBASE_* env vars
+  const { getProjectAndDatabase } = await import('../../api/_lib/firestoreAdmin.ts');
+  const prevProj = process.env.FIREBASE_PROJECT_ID;
+  const prevDb = process.env.FIREBASE_DATABASE_ID;
+  const prevViteProj = process.env.VITE_FIREBASE_PROJECT_ID;
+  const prevViteDb = process.env.VITE_FIREBASE_DATABASE_ID;
+  try {
+    delete process.env.FIREBASE_PROJECT_ID;
+    delete process.env.FIREBASE_DATABASE_ID;
+    delete process.env.VITE_FIREBASE_PROJECT_ID;
+    delete process.env.VITE_FIREBASE_DATABASE_ID;
+    const resolved = getProjectAndDatabase();
+    assert.equal(resolved.projectId, 'gen-lang-client-0316321920');
+    assert.equal(resolved.databaseId, 'ai-studio-buildbuds-a4725ca5-9593-48cb-bfe5-18796b5f77ee');
+  } finally {
+    if (prevProj === undefined) delete process.env.FIREBASE_PROJECT_ID;
+    else process.env.FIREBASE_PROJECT_ID = prevProj;
+    if (prevDb === undefined) delete process.env.FIREBASE_DATABASE_ID;
+    else process.env.FIREBASE_DATABASE_ID = prevDb;
+    if (prevViteProj === undefined) delete process.env.VITE_FIREBASE_PROJECT_ID;
+    else process.env.VITE_FIREBASE_PROJECT_ID = prevViteProj;
+    if (prevViteDb === undefined) delete process.env.VITE_FIREBASE_DATABASE_ID;
+    else process.env.VITE_FIREBASE_DATABASE_ID = prevViteDb;
+  }
+});
+
