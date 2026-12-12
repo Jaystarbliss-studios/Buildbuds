@@ -494,27 +494,39 @@ const rebuildDirectoryUsers = () => {
   cachedDirectoryUsers = list;
   try {
     window.localStorage.setItem('buildbuds_mention_directory_cache', JSON.stringify(list));
+    window.localStorage.setItem('buildbuds_mention_directory_cache_at', String(Date.now()));
   } catch {
     // Ignore storage quota errors
   }
   directorySubscribers.forEach((cb) => cb(list));
 };
 
+const MENTION_DIRECTORY_TTL_MS = 5 * 60 * 1000;
+
 const ensureDirectorySubscription = () => {
   if (isDirectoryListening) return;
   isDirectoryListening = true;
 
+  let isCacheFresh = false;
   try {
     const cachedRaw = window.localStorage.getItem('buildbuds_mention_directory_cache');
+    const cachedAt = Number(window.localStorage.getItem('buildbuds_mention_directory_cache_at') || 0);
     if (cachedRaw) {
       const parsed = JSON.parse(cachedRaw) as MentionableUser[];
       if (Array.isArray(parsed) && parsed.length > 0) {
         cachedDirectoryUsers = parsed;
         directorySubscribers.forEach((cb) => cb(parsed));
+        if (cachedAt > 0 && Date.now() - cachedAt < MENTION_DIRECTORY_TTL_MS) {
+          isCacheFresh = true;
+        }
       }
     }
   } catch {
     // Ignore storage read errors
+  }
+
+  if (isCacheFresh) {
+    return;
   }
 
   Promise.all([

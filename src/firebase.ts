@@ -20,9 +20,10 @@ import {
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   doc,
   getDoc,
-  getDocFromServer,
   getDocs,
   setDoc,
   updateDoc,
@@ -74,12 +75,30 @@ setPersistence(auth, browserLocalPersistence).catch((err) => {
 });
 
 function createFirestoreInstance() {
+  const isBrowser = typeof window !== 'undefined';
+  if (isBrowser) {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+          experimentalForceLongPolling: true,
+          ignoreUndefinedProperties: true,
+        },
+        firestoreDatabaseId
+      );
+    } catch {
+      // Fall back to memoryLocalCache in private/restricted browsers or if IndexedDB is unavailable
+    }
+  }
   try {
     return initializeFirestore(
       app,
       {
         localCache: memoryLocalCache(),
-        ...(typeof window !== 'undefined' ? { experimentalForceLongPolling: true } : {}),
+        ...(isBrowser ? { experimentalForceLongPolling: true } : {}),
         ignoreUndefinedProperties: true,
       },
       firestoreDatabaseId
@@ -110,13 +129,6 @@ function withFirestoreTimeout<T>(promise: Promise<T>, timeoutMs = 5000): Promise
   });
 }
 
-if (typeof window !== 'undefined') {
-  getDocFromServer(doc(db, 'community_settings', 'public_config')).catch((error: unknown) => {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  });
-}
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -407,21 +419,72 @@ export async function checkUsernameAvailability(
   const baseForSuggestion = clean || 'Builder';
 
   try {
-    const snap = await withFirestoreTimeout(getDocs(query(collection(db, 'users'), limit(300))));
-    const takenLowerSet = new Set<string>();
-    let conflictName: string | undefined;
-
-    snap.docs.forEach((docSnap) => {
+    // Fast-path 1: Check exact displayName match first (1-2 reads instead of scanning 300 docs)
+    const exactSnap = await withFirestoreTimeout(
+      getDocs(query(collection(db, 'users'), where('displayName', '==', clean), limit(3))),
+      4000
+    );
+    let exactConflictName: string | undefined;
+    exactSnap.docs.forEach((docSnap) => {
       const uid = docSnap.data().uid || docSnap.id;
       if (excludeUid && uid === excludeUid) return;
       const existingName = String(docSnap.data().displayName || '').trim().replace(/\s+/g, ' ');
-      if (!existingName) return;
-      const lower = existingName.toLowerCase();
-      takenLowerSet.add(lower);
-      if (lower === targetLower) {
-        conflictName = existingName;
+      if (existingName && existingName.toLowerCase() === targetLower) {
+        exactConflictName = existingName;
       }
     });
+
+    // Fast-path 2: Reuse fresh local directory cache (< 5 min) for case-insensitive uniqueness checks
+    let cachedUsers: Array<{ uid?: string; displayName?: string }> | null = null;
+    if (typeof window !== 'undefined') {
+      try {
+        const cachedAt = Number(window.localStorage.getItem('buildbuds_hub_users_cache_at') || 0);
+        if (cachedAt > 0 && Date.now() - cachedAt < 5 * 60 * 1000) {
+          const raw = window.localStorage.getItem('buildbuds_hub_users_cache');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              cachedUsers = parsed;
+            }
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
+    const takenLowerSet = new Set<string>();
+    let conflictName: string | undefined = exactConflictName;
+    if (exactConflictName) {
+      takenLowerSet.add(exactConflictName.toLowerCase());
+    }
+
+    if (cachedUsers) {
+      cachedUsers.forEach((u) => {
+        if (excludeUid && u.uid === excludeUid) return;
+        const existingName = String(u.displayName || '').trim().replace(/\s+/g, ' ');
+        if (!existingName) return;
+        const lower = existingName.toLowerCase();
+        takenLowerSet.add(lower);
+        if (lower === targetLower && !conflictName) {
+          conflictName = existingName;
+        }
+      });
+    } else if (!conflictName) {
+      // Bounded fallback scan (120 docs instead of 300) when local cache is cold
+      const snap = await withFirestoreTimeout(getDocs(query(collection(db, 'users'), limit(120))));
+      snap.docs.forEach((docSnap) => {
+        const uid = docSnap.data().uid || docSnap.id;
+        if (excludeUid && uid === excludeUid) return;
+        const existingName = String(docSnap.data().displayName || '').trim().replace(/\s+/g, ' ');
+        if (!existingName) return;
+        const lower = existingName.toLowerCase();
+        takenLowerSet.add(lower);
+        if (lower === targetLower) {
+          conflictName = existingName;
+        }
+      });
+    }
 
     if (!takenLowerSet.has(targetLower)) {
       return {

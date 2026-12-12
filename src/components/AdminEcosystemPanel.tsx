@@ -10,11 +10,15 @@ import {
   ShieldCheck,
   Database,
   Image as ImageIcon,
+  UserCheck,
+  Search,
 } from 'lucide-react';
+import type { BuilderProfile } from '../firebase.ts';
 import {
   SHOWCASE_FORWARD_STATUS_LABELS,
   type IntegrationConnectionSummary,
   type IntegrationDiagnosticEvent,
+  type JaystarblissIdentityLink,
   type JaystarblissShowcaseForward,
   type OfficialAffiliatedSchool,
   type ShowcaseForwardStatus,
@@ -25,6 +29,8 @@ interface AdminEcosystemPanelProps {
   officialSchools: OfficialAffiliatedSchool[];
   showcaseForwards: JaystarblissShowcaseForward[];
   diagnostics: IntegrationDiagnosticEvent[];
+  allUsers: BuilderProfile[];
+  identityLinksMap: Record<string, JaystarblissIdentityLink>;
   isLoading: boolean;
   isSyncingSchools: boolean;
   isRefreshingStatuses: boolean;
@@ -32,6 +38,8 @@ interface AdminEcosystemPanelProps {
   onSyncSchools: (mode: 'full' | 'incremental') => void;
   onRefreshForwardStatuses: (forwardId?: string) => void;
   onOpenPostsTab: () => void;
+  onOpenMembersTab: () => void;
+  onOpenLinkStudentModal: (member: BuilderProfile) => void;
 }
 
 const STATUS_BADGE_STYLES: Record<ShowcaseForwardStatus, string> = {
@@ -57,6 +65,8 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
   officialSchools,
   showcaseForwards,
   diagnostics,
+  allUsers,
+  identityLinksMap,
   isLoading,
   isSyncingSchools,
   isRefreshingStatuses,
@@ -64,7 +74,10 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
   onSyncSchools,
   onRefreshForwardStatuses,
   onOpenPostsTab,
+  onOpenMembersTab,
+  onOpenLinkStudentModal,
 }) => {
+  const [quickLinkSearch, setQuickLinkSearch] = React.useState('');
   const statusCounts: Record<ShowcaseForwardStatus, number> = {
     pending_review: 0,
     under_review: 0,
@@ -86,6 +99,23 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
   const deaffiliatedOfficialSchools = officialSchools.filter(
     (s) => s.affiliationStatus === 'deaffiliated'
   );
+
+  const linkedAccountsCount = allUsers.filter((u) => Boolean(identityLinksMap[u.uid])).length;
+  const quickLinkMatches = React.useMemo(() => {
+    const q = quickLinkSearch.trim().toLowerCase();
+    const list = allUsers.filter((u) => {
+      if (!q) return true;
+      const link = identityLinksMap[u.uid];
+      const hay = `${u.displayName || ''} ${u.uid} ${u.schoolName || ''} ${
+        link?.jaystarblissStudentId || ''
+      }`.toLowerCase();
+      return hay.includes(q);
+    });
+    // Show unlinked accounts first so admins can link existing students quickly
+    return list
+      .sort((a, b) => Number(Boolean(identityLinksMap[a.uid])) - Number(Boolean(identityLinksMap[b.uid])))
+      .slice(0, 8);
+  }, [allUsers, identityLinksMap, quickLinkSearch]);
 
   const hasIntegrationAlerts = Boolean(
     connection?.schoolDirectoryStale ||
@@ -316,13 +346,104 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
         </div>
       </section>
 
-      {/* SUBSECTION 2: SHOWCASE FORWARDING */}
+      {/* SUBSECTION 2: EXISTING STUDENT ACCOUNT LINKING */}
+      <section className="rounded-xl border border-white/10 bg-[#13161E] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
+          <div className="flex items-center gap-2">
+            <UserCheck className="w-4 h-4 text-[#FFF025]" />
+            <h2 className="text-sm font-bold text-white">
+              2. Link Existing Student Accounts to Jaystarbliss Studios
+            </h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="px-2.5 py-1 rounded border border-white/15 bg-[#0D0F14] text-[11px] font-semibold text-white/80 tabular-nums">
+              {linkedAccountsCount} / {allUsers.length} Linked
+            </span>
+            <button
+              type="button"
+              onClick={onOpenMembersTab}
+              className="px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-white text-xs font-semibold cursor-pointer"
+            >
+              View All Members
+            </button>
+          </div>
+        </div>
+
+        <p className="text-xs text-white/60 leading-relaxed">
+          Search any existing Build Buds account below to bind it 1-to-1 with their official
+          Jaystarbliss Studios Student ID. Linking preserves all existing messages, projects, and
+          profile history while enabling Jaystarbliss SSO and Private Hub verification.
+        </p>
+
+        <div className="relative max-w-md">
+          <Search className="w-3.5 h-3.5 text-white/40 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="search"
+            value={quickLinkSearch}
+            onChange={(e) => setQuickLinkSearch(e.target.value)}
+            placeholder="Search by builder name, school, UID, or JBS Student ID..."
+            className="w-full pl-8 pr-3 py-2 rounded-lg border border-white/15 bg-[#0D0F14] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FFF025]"
+          />
+        </div>
+
+        {quickLinkMatches.length === 0 ? (
+          <div className="p-4 rounded-lg border border-white/10 bg-[#0D0F14] text-center text-xs text-white/50">
+            No Build Buds accounts match &ldquo;{quickLinkSearch}&rdquo;.
+          </div>
+        ) : (
+          <div className="rounded-lg border border-white/10 bg-[#0D0F14] divide-y divide-white/10">
+            {quickLinkMatches.map((member) => {
+              const link = identityLinksMap[member.uid];
+              return (
+                <div
+                  key={member.uid}
+                  className="p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-white truncate">{member.displayName}</span>
+                      {link ? (
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-[10px] font-mono font-bold">
+                          JBS: {link.jaystarblissStudentId}
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded bg-white/10 text-white/60 text-[10px] font-bold uppercase">
+                          Unlinked
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-white/50 truncate">
+                      {member.schoolName || link?.schoolName || 'No school recorded'} •{' '}
+                      <span className="font-mono">{member.uid.slice(0, 12)}…</span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenLinkStudentModal(member)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer shrink-0 ${
+                      link
+                        ? 'border border-white/15 bg-white/5 hover:bg-white/10 text-white'
+                        : 'bg-[#FFF025] hover:bg-[#ffe500] text-black'
+                    }`}
+                  >
+                    <Link2 className="w-3 h-3" />
+                    <span>{link ? 'Manage JBS Link' : 'Link to Jaystarbliss'}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* SUBSECTION 3: SHOWCASE FORWARDING */}
       <section className="rounded-xl border border-white/10 bg-[#13161E] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
           <div className="flex items-center gap-2">
             <Send className="w-4 h-4 text-[#B11469]" />
             <h2 className="text-sm font-bold text-white">
-              2. Showcase Forwarding (Editorial Review Queue)
+              3. Showcase Forwarding (Editorial Review Queue)
             </h2>
           </div>
           <div className="flex items-center gap-2">
@@ -434,12 +555,12 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
         )}
       </section>
 
-      {/* SUBSECTION 3: INTEGRATION DIAGNOSTICS */}
+      {/* SUBSECTION 4: INTEGRATION DIAGNOSTICS */}
       <section className="rounded-xl border border-white/10 bg-[#13161E] p-5 space-y-4">
         <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-3">
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-[#C15D00]" />
-            <h2 className="text-sm font-bold text-white">3. Integration Diagnostics</h2>
+            <h2 className="text-sm font-bold text-white">4. Integration Diagnostics</h2>
           </div>
           <span className="text-[11px] text-white/50 tabular-nums">
             Showing {diagnostics.length} recent event{diagnostics.length === 1 ? '' : 's'}

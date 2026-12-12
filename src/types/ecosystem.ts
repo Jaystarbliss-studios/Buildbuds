@@ -51,6 +51,10 @@ export interface JaystarblissIdentityLink {
   publicityPermission?: PublicityPermissionStatus;
   publicityConsentEvidence?: PublicityConsentEvidence;
   sessionInvalidatedAt?: string;
+  linkSource?: 'jaystarbliss_sso' | 'admin_manual_link' | 'admin_verified_jaystarbliss';
+  linkedByAdminUid?: string;
+  linkedByAdminEmail?: string;
+  adminNote?: string;
   linkedAt: string;
   updatedAt: string;
 }

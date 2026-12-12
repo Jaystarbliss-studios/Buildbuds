@@ -16,6 +16,7 @@ import schoolsRequestReviewHandler from '../../api/schools/request-review.ts';
 import adminForwardShowcaseHandler from '../../api/admin/forward-showcase.ts';
 import adminSyncForwardStatusHandler from '../../api/admin/sync-forward-status.ts';
 import adminEcosystemStatusHandler from '../../api/admin/ecosystem-status.ts';
+import adminLinkStudentIdentityHandler from '../../api/admin/link-student-identity.ts';
 import communityStatisticsHandler from '../../api/v1/integrations/jaystarbliss/community-statistics.ts';
 import webhooksHandler from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
 import healthHandler from '../../api/v1/integrations/jaystarbliss/health.ts';
@@ -57,6 +58,7 @@ const ROUTES: Record<string, ApiHandler> = {
   'admin/forward-showcase': adminForwardShowcaseHandler as ApiHandler,
   'admin/sync-forward-status': adminSyncForwardStatusHandler as ApiHandler,
   'admin/ecosystem-status': adminEcosystemStatusHandler as ApiHandler,
+  'admin/link-student-identity': adminLinkStudentIdentityHandler as ApiHandler,
   'v1/integrations/jaystarbliss/community-statistics': communityStatisticsHandler as ApiHandler,
   'v1/integrations/jaystarbliss/webhooks': webhooksHandler as ApiHandler,
   'v1/integrations/jaystarbliss/health': healthHandler as ApiHandler,

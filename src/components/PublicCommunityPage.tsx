@@ -39,6 +39,7 @@ import {
   db,
   doc,
   getDoc,
+  getDocs,
   setDoc,
   updateDoc,
   collection,
@@ -306,13 +307,15 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
 
   const reactingPostIdsRef = React.useRef<Set<string>>(new Set());
 
-  // Subscribe to publicPosts (bounded to latest 20), publicCategories, and public_config
+  // Subscribe to publicPosts (bounded to latest 40) and load rarely-changing categories & public_config once with 10-min cache
   useEffect(() => {
     seedDefaultCategoriesIfNeeded();
+    let cancelled = false;
 
     const postsQuery = query(
       collection(db, 'publicPosts'),
-      where('status', '==', 'published')
+      where('status', '==', 'published'),
+      limit(40)
     );
     const unsubPosts = onSnapshot(
       postsQuery,
@@ -330,42 +333,77 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
       }
     );
 
-    const unsubCats = onSnapshot(
-      collection(db, 'publicCategories'),
-      (snap) => {
-        if (snap.empty) {
-          setCategories(DEFAULT_PUBLIC_CATEGORIES);
-          return;
+    const CACHE_TTL_MS = 10 * 60 * 1000;
+    let catsFresh = false;
+    let configFresh = false;
+    try {
+      const catsRaw = window.localStorage.getItem('buildbuds_public_cats_cache');
+      const catsAt = Number(window.localStorage.getItem('buildbuds_public_cats_cache_at') || 0);
+      if (catsRaw && catsAt > 0 && Date.now() - catsAt < CACHE_TTL_MS) {
+        const parsed = JSON.parse(catsRaw) as PublicCategory[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setCategories(parsed);
+          catsFresh = true;
         }
-        const list: PublicCategory[] = [];
-        snap.forEach((docSnap) => {
-          list.push({ ...(docSnap.data() as PublicCategory), id: docSnap.id });
-        });
-        list.sort((a, b) => (a.order || 99) - (b.order || 99));
-        setCategories(list);
-      },
-      () => {
-        setCategories(DEFAULT_PUBLIC_CATEGORIES);
       }
-    );
-
-    const unsubConfig = onSnapshot(
-      doc(db, 'community_settings', 'public_config'),
-      (snap) => {
-        if (snap.exists()) {
-          setPublicConfig((prev) => ({
-            ...prev,
-            ...(snap.data() as Partial<PublicCommunityConfig>),
-          }));
+      const cfgRaw = window.localStorage.getItem('buildbuds_public_cfg_cache');
+      const cfgAt = Number(window.localStorage.getItem('buildbuds_public_cfg_cache_at') || 0);
+      if (cfgRaw && cfgAt > 0 && Date.now() - cfgAt < CACHE_TTL_MS) {
+        const parsedCfg = JSON.parse(cfgRaw) as Partial<PublicCommunityConfig>;
+        if (parsedCfg && typeof parsedCfg === 'object') {
+          setPublicConfig((prev) => ({ ...prev, ...parsedCfg }));
+          configFresh = true;
         }
-      },
-      () => {}
-    );
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    if (!catsFresh) {
+      getDocs(query(collection(db, 'publicCategories'), limit(25)))
+        .then((snap) => {
+          if (cancelled) return;
+          if (snap.empty) {
+            setCategories(DEFAULT_PUBLIC_CATEGORIES);
+            return;
+          }
+          const list: PublicCategory[] = [];
+          snap.forEach((docSnap) => {
+            list.push({ ...(docSnap.data() as PublicCategory), id: docSnap.id });
+          });
+          list.sort((a, b) => (a.order || 99) - (b.order || 99));
+          setCategories(list);
+          try {
+            window.localStorage.setItem('buildbuds_public_cats_cache', JSON.stringify(list));
+            window.localStorage.setItem('buildbuds_public_cats_cache_at', String(Date.now()));
+          } catch {
+            // Ignore
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setCategories(DEFAULT_PUBLIC_CATEGORIES);
+        });
+    }
+
+    if (!configFresh) {
+      getDoc(doc(db, 'community_settings', 'public_config'))
+        .then((snap) => {
+          if (cancelled || !snap.exists()) return;
+          const data = snap.data() as Partial<PublicCommunityConfig>;
+          setPublicConfig((prev) => ({ ...prev, ...data }));
+          try {
+            window.localStorage.setItem('buildbuds_public_cfg_cache', JSON.stringify(data));
+            window.localStorage.setItem('buildbuds_public_cfg_cache_at', String(Date.now()));
+          } catch {
+            // Ignore
+          }
+        })
+        .catch(() => {});
+    }
 
     return () => {
+      cancelled = true;
       unsubPosts();
-      unsubCats();
-      unsubConfig();
     };
   }, []);
 

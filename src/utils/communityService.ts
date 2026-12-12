@@ -2242,6 +2242,62 @@ export async function updateChannelActivitySnapshot(params: {
   }
 }
 
+const DIRECTORY_QUERY_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedMentionUsers: { users: BuilderProfile[]; fetchedAt: number } | null = null;
+let cachedModAdminUids: { uids: string[]; fetchedAt: number } | null = null;
+
+async function getCachedUsersForMentions(): Promise<BuilderProfile[]> {
+  const now = Date.now();
+  if (cachedMentionUsers && now - cachedMentionUsers.fetchedAt < DIRECTORY_QUERY_CACHE_TTL_MS) {
+    return cachedMentionUsers.users;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const cachedAt = Number(window.localStorage.getItem('buildbuds_hub_users_cache_at') || 0);
+      if (cachedAt > 0 && now - cachedAt < DIRECTORY_QUERY_CACHE_TTL_MS) {
+        const raw = window.localStorage.getItem('buildbuds_hub_users_cache');
+        if (raw) {
+          const parsed = JSON.parse(raw) as BuilderProfile[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            cachedMentionUsers = { users: parsed, fetchedAt: cachedAt };
+            return parsed;
+          }
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  const usersSnap = await getDocs(query(collection(db, 'users'), limit(120)));
+  const allUsers = usersSnap.docs.map((d) => d.data() as BuilderProfile);
+  cachedMentionUsers = { users: allUsers, fetchedAt: now };
+  return allUsers;
+}
+
+async function getCachedModeratorAndAdminUids(includeAdminsCollection = false): Promise<string[]> {
+  const now = Date.now();
+  if (cachedModAdminUids && now - cachedModAdminUids.fetchedAt < DIRECTORY_QUERY_CACHE_TTL_MS) {
+    return cachedModAdminUids.uids;
+  }
+  const [usersSnap, adminsSnap] = await Promise.all([
+    getDocs(query(collection(db, 'users'), where('role', 'in', ['moderator', 'admin']), limit(40))),
+    includeAdminsCollection
+      ? getDocs(query(collection(db, 'admins'), limit(20))).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  const uids = new Set<string>();
+  usersSnap.docs.forEach((d) => {
+    const u = d.data() as BuilderProfile;
+    if (u.uid) uids.add(u.uid);
+  });
+  adminsSnap?.docs.forEach((d) => {
+    if (d.id) uids.add(d.id);
+  });
+  const list = Array.from(uids);
+  cachedModAdminUids = { uids: list, fetchedAt: now };
+  return list;
+}
+
 export async function dispatchMentionNotifications(params: {
   text: string;
   senderUid: string;
@@ -2253,6 +2309,7 @@ export async function dispatchMentionNotifications(params: {
   postId?: string;
   contextTitle?: string;
   excludeUids?: string[];
+  knownUsers?: BuilderProfile[];
 }): Promise<{ mentionedUids: string[]; mentionAll: boolean }> {
   const cleanText = params.text.trim();
   if (!cleanText || !cleanText.includes('@')) {
@@ -2260,8 +2317,10 @@ export async function dispatchMentionNotifications(params: {
   }
 
   try {
-    const usersSnap = await getDocs(query(collection(db, 'users'), limit(150)));
-    const allUsers = usersSnap.docs.map((d) => d.data() as BuilderProfile);
+    const allUsers =
+      params.knownUsers && params.knownUsers.length > 0
+        ? params.knownUsers
+        : await getCachedUsersForMentions();
 
     const { mentionedUids, mentionAll } = resolveMentionedTargets(
       cleanText,
@@ -2333,17 +2392,11 @@ export async function notifyModeratorsOfPendingPost(
   authorProfile: BuilderProfile
 ): Promise<void> {
   try {
-    const usersSnap = await getDocs(
-      query(collection(db, 'users'), where('role', 'in', ['moderator', 'admin']), limit(40))
-    );
-    const modUids = new Set<string>();
-    usersSnap.docs.forEach((d) => {
-      const u = d.data() as BuilderProfile;
-      if (u.uid && u.uid !== post.authorId) modUids.add(u.uid);
-    });
+    const modUidsList = await getCachedModeratorAndAdminUids(false);
+    const modUids = modUidsList.filter((uid) => uid && uid !== post.authorId);
 
     await Promise.all(
-      Array.from(modUids).map((uid) =>
+      modUids.map((uid) =>
         sendUserInboxNotification(uid, {
           type: 'post_pending_review',
           title: `New post awaits Moderator review`,
@@ -2377,20 +2430,8 @@ export async function notifyModeratorsAndAdminsOfReport(params: {
   channelModeratorIds?: string[];
 }): Promise<void> {
   try {
-    const [usersSnap, adminsSnap] = await Promise.all([
-      getDocs(
-        query(collection(db, 'users'), where('role', 'in', ['moderator', 'admin']), limit(40))
-      ),
-      getDocs(query(collection(db, 'admins'), limit(20))).catch(() => null),
-    ]);
-    const recipientUids = new Set<string>(params.channelModeratorIds || []);
-    usersSnap.docs.forEach((d) => {
-      const u = d.data() as BuilderProfile;
-      if (u.uid) recipientUids.add(u.uid);
-    });
-    adminsSnap?.docs.forEach((d) => {
-      if (d.id) recipientUids.add(d.id);
-    });
+    const cachedMods = await getCachedModeratorAndAdminUids(true);
+    const recipientUids = new Set<string>([...(params.channelModeratorIds || []), ...cachedMods]);
     recipientUids.delete(params.reporterUid);
 
     const isPublic = params.channelId.startsWith('publicPosts/');

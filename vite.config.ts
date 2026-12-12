@@ -23,6 +23,7 @@ import schoolsRequestReviewHandler from './api/schools/request-review.ts';
 import adminForwardShowcaseHandler from './api/admin/forward-showcase.ts';
 import adminSyncForwardStatusHandler from './api/admin/sync-forward-status.ts';
 import adminEcosystemStatusHandler from './api/admin/ecosystem-status.ts';
+import adminLinkStudentIdentityHandler from './api/admin/link-student-identity.ts';
 import communityStatisticsHandler from './api/v1/integrations/jaystarbliss/community-statistics.ts';
 import webhooksHandler from './api/v1/integrations/jaystarbliss/webhooks.ts';
 import healthHandler from './api/v1/integrations/jaystarbliss/health.ts';
@@ -65,6 +66,7 @@ function localApiPlugin(): Plugin {
     '/api/admin/forward-showcase': adminForwardShowcaseHandler as LocalApiHandler,
     '/api/admin/sync-forward-status': adminSyncForwardStatusHandler as LocalApiHandler,
     '/api/admin/ecosystem-status': adminEcosystemStatusHandler as LocalApiHandler,
+    '/api/admin/link-student-identity': adminLinkStudentIdentityHandler as LocalApiHandler,
     '/api/v1/integrations/jaystarbliss/community-statistics':
       communityStatisticsHandler as LocalApiHandler,
     '/api/v1/integrations/jaystarbliss/webhooks': webhooksHandler as LocalApiHandler,
@@ -157,12 +159,35 @@ function localApiPlugin(): Plugin {
   };
 }
 
+function viteHmrSendGuardPlugin(): Plugin {
+  return {
+    name: 'buildbuds-vite-hmr-send-guard',
+    apply: 'serve',
+    transform(code, id) {
+      if (process.env.DISABLE_HMR !== 'true') return;
+      const cleanId = id.split('?')[0];
+      if (
+        !cleanId.endsWith('vite/dist/client/client.mjs') &&
+        !cleanId.endsWith('vite/dist/client/bundledDevClient.mjs')
+      ) {
+        return;
+      }
+      if (!code.includes('ws.send(JSON.stringify(data))')) return;
+      return code.replaceAll(
+        'ws.send(JSON.stringify(data))',
+        '(ws && ws.readyState === 1 && ws.send(JSON.stringify(data)))'
+      );
+    },
+  };
+}
+
 export default defineConfig(() => {
   return {
     // Only expose VITE_ public client config variables to the browser bundle.
     // Server secrets (FB_ADMIN_SERVICE_ACCOUNT_JSON, CLOUDINARY_API_SECRET, RESEND_API_KEY, JBS_* secrets) remain strictly server-only.
     envPrefix: ['VITE_'],
     plugins: [
+      viteHmrSendGuardPlugin(),
       localApiPlugin(),
       react(),
       tailwindcss(),
@@ -288,6 +313,8 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // Prevent Vite 8 forwardConsole from attempting transport.send when HMR is disabled.
+      forwardConsole: process.env.DISABLE_HMR === 'true' ? false : undefined,
     },
   };
 });

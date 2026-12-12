@@ -149,8 +149,10 @@ export function computeAccurateOnlineMembers(
   return Array.from(byNormalizedName.values());
 }
 
-export const PRESENCE_HEARTBEAT_INTERVAL_MS = 25_000;
-export const PRESENCE_ONLINE_TTL_MS = 65_000;
+export const PRESENCE_HEARTBEAT_INTERVAL_MS = 90_000;
+export const PRESENCE_ONLINE_TTL_MS = 210_000;
+export const PRESENCE_TYPING_WRITE_THROTTLE_MS = 6_000;
+export const PRESENCE_TYPING_TTL_MS = 9_500;
 export const PRESENCE_MAX_CLOCK_SKEW_MS = 120_000;
 
 export interface PresenceEntryMeta {
@@ -196,7 +198,7 @@ export function evaluateOnlinePresenceEntries(params: {
   typingTtlMs?: number;
 }): RawPresenceRecord[] {
   const ttlMs = params.ttlMs ?? PRESENCE_ONLINE_TTL_MS;
-  const typingTtlMs = params.typingTtlMs ?? 7_000;
+  const typingTtlMs = params.typingTtlMs ?? PRESENCE_TYPING_TTL_MS;
   const rawOffset = Number(params.serverClockOffsetMs || 0);
   const clampedOffset = Number.isFinite(rawOffset)
     ? Math.max(-PRESENCE_MAX_CLOCK_SKEW_MS, Math.min(PRESENCE_MAX_CLOCK_SKEW_MS, rawOffset))
@@ -221,7 +223,7 @@ export function evaluateOnlinePresenceEntries(params: {
 
     const isTypingActive =
       entry.rawIsTyping &&
-      ageMs <= 15_000 &&
+      ageMs <= 20_000 &&
       entry.lastTypingObservedMillis > 0 &&
       params.localNow - entry.lastTypingObservedMillis < typingTtlMs;
 

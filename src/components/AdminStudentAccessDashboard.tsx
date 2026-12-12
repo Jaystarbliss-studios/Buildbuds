@@ -23,6 +23,7 @@ import {
   Plus,
   Send,
   Globe,
+  Link2,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -76,7 +77,6 @@ import {
   adminRetryStudentNotification,
   adminMigrateLegacyBuilderToStudent,
   adminRevokeStudentHubAccess,
-  subscribeToRegisteredSchools,
   subscribeToSchoolReviewRequests,
   adminUpdateSchoolReviewRequestStatus,
   moderatePublicPostStatus,
@@ -89,6 +89,7 @@ import { VerifiedAvatarFrame } from './MentionAndEmotes.tsx';
 import { resolveBuilderAvatarUrl } from '../utils/avatars.ts';
 import { ForwardToJaystarblissModal } from './ForwardToJaystarblissModal.tsx';
 import { AdminEcosystemPanel } from './AdminEcosystemPanel.tsx';
+import { AdminLinkStudentModal } from './AdminLinkStudentModal.tsx';
 import {
   adminFetchEcosystemStatus,
   adminRefreshForwardStatuses,
@@ -99,6 +100,7 @@ import {
   SHOWCASE_FORWARD_STATUS_LABELS,
   type IntegrationConnectionSummary,
   type IntegrationDiagnosticEvent,
+  type JaystarblissIdentityLink,
   type JaystarblissShowcaseForward,
   type OfficialAffiliatedSchool,
 } from '../types/ecosystem.ts';
@@ -182,6 +184,10 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
   const [isSyncingSchools, setIsSyncingSchools] = useState(false);
   const [isRefreshingForwards, setIsRefreshingForwards] = useState(false);
   const [forwardingPost, setForwardingPost] = useState<PublicPost | null>(null);
+  const [identityLinksMap, setIdentityLinksMap] = useState<
+    Record<string, JaystarblissIdentityLink>
+  >({});
+  const [linkingMember, setLinkingMember] = useState<BuilderProfile | null>(null);
 
   // Reports filter
   const [reportFilter, setReportFilter] = useState<'open' | 'resolved' | 'all'>('open');
@@ -195,7 +201,9 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
 
   // Members filter
   const [memberSearch, setMemberSearch] = useState('');
-  const [memberFilter, setMemberFilter] = useState<'all' | 'approved' | 'public_only'>('all');
+  const [memberFilter, setMemberFilter] = useState<
+    'all' | 'approved' | 'public_only' | 'linked_jbs' | 'unlinked_jbs'
+  >('all');
 
   // Review form state for the selected applicant
   const [verifiedOfficialCheck, setVerifiedOfficialCheck] = useState(false);
@@ -217,7 +225,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     if (!isAdmin) return;
 
     const unsubReqs = onSnapshot(
-      collection(db, 'studentAccessRequests'),
+      query(collection(db, 'studentAccessRequests'), limit(120)),
       (snap) => {
         const list: StudentAccessRequest[] = [];
         snap.forEach((d) => list.push({ ...(d.data() as StudentAccessRequest), uid: d.id }));
@@ -232,7 +240,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     );
 
     const unsubNotes = onSnapshot(
-      collection(db, 'studentAccessAdminNotes'),
+      query(collection(db, 'studentAccessAdminNotes'), limit(120)),
       (snap) => {
         const map: Record<string, StudentAccessAdminNote> = {};
         snap.forEach((d) => {
@@ -244,7 +252,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     );
 
     const unsubMemberships = onSnapshot(
-      collection(db, 'communityMemberships'),
+      query(collection(db, 'communityMemberships'), limit(150)),
       (snap) => {
         const map: Record<string, CommunityMembership> = {};
         snap.forEach((d) => {
@@ -256,7 +264,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     );
 
     const unsubUsers = onSnapshot(
-      collection(db, 'users'),
+      query(collection(db, 'users'), limit(150)),
       (snap) => {
         const list: BuilderProfile[] = [];
         snap.forEach((d) => list.push({ ...(d.data() as BuilderProfile), uid: d.id }));
@@ -266,7 +274,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     );
 
     const unsubAudits = onSnapshot(
-      query(collection(db, 'adminAuditLogs'), orderBy('createdAt', 'desc')),
+      query(collection(db, 'adminAuditLogs'), orderBy('createdAt', 'desc'), limit(80)),
       (snap) => {
         const list: AdminAuditLog[] = [];
         snap.forEach((d) => list.push({ ...(d.data() as AdminAuditLog), id: d.id }));
@@ -276,7 +284,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     );
 
     const unsubPosts = onSnapshot(
-      query(collection(db, 'publicPosts'), orderBy('createdAt', 'desc')),
+      query(collection(db, 'publicPosts'), orderBy('createdAt', 'desc'), limit(100)),
       (snap) => {
         const list: PublicPost[] = [];
         snap.forEach((d) => list.push({ ...(d.data() as PublicPost), id: d.id }));
@@ -285,12 +293,14 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       () => {}
     );
 
-    const unsubSchools = subscribeToRegisteredSchools((schools) => {
-      setRegisteredSchools(schools);
-    });
-
     const unsubOfficialSchools = subscribeToOfficialAffiliatedSchools((official) => {
       setOfficialSchools(official);
+      setRegisteredSchools(
+        official
+          .filter((s) => s.affiliationStatus === 'active')
+          .map((s) => s.name)
+          .sort((a, b) => a.localeCompare(b))
+      );
     });
 
     const unsubSchoolReviews = subscribeToSchoolReviewRequests((reqs) => {
@@ -298,7 +308,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     });
 
     const unsubForwards = onSnapshot(
-      collection(db, 'jaystarblissShowcaseForwards'),
+      query(collection(db, 'jaystarblissShowcaseForwards'), limit(100)),
       (snap) => {
         const list: JaystarblissShowcaseForward[] = [];
         snap.forEach((d) =>
@@ -315,13 +325,25 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
     );
 
     const unsubReports = onSnapshot(
-      collection(db, 'reports'),
+      query(collection(db, 'reports'), limit(100)),
       (snap) => {
         const list: ModerationReportRecord[] = [];
         snap.forEach((d) =>
           list.push({ ...(d.data() as Omit<ModerationReportRecord, 'id'>), id: d.id })
         );
         setModerationReports(sortReportsNewestFirst(list));
+      },
+      () => {}
+    );
+
+    const unsubIdentityLinks = onSnapshot(
+      query(collection(db, 'jaystarblissIdentityLinks'), limit(150)),
+      (snap) => {
+        const map: Record<string, JaystarblissIdentityLink> = {};
+        snap.forEach((d) => {
+          map[d.id] = { ...(d.data() as JaystarblissIdentityLink), buildBudsUid: d.id };
+        });
+        setIdentityLinksMap(map);
       },
       () => {}
     );
@@ -333,11 +355,11 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       unsubUsers();
       unsubAudits();
       unsubPosts();
-      unsubSchools();
       unsubOfficialSchools();
       unsubSchoolReviews();
       unsubForwards();
       unsubReports();
+      unsubIdentityLinks();
     };
   }, [isAdmin]);
 
@@ -571,22 +593,32 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
 
 
 
+  const linkedJbsCount = useMemo(
+    () => allUsers.filter((u) => Boolean(identityLinksMap[u.uid])).length,
+    [allUsers, identityLinksMap]
+  );
+
   const filteredMembers = useMemo(() => {
     return allUsers.filter((u) => {
       const m = membershipsMap[u.uid];
+      const link = identityLinksMap[u.uid];
       const isApproved =
         m?.status === 'approved' || u.role === 'admin' || u.role === 'moderator';
       if (memberFilter === 'approved' && !isApproved) return false;
       if (memberFilter === 'public_only' && isApproved) return false;
+      if (memberFilter === 'linked_jbs' && !link) return false;
+      if (memberFilter === 'unlinked_jbs' && link) return false;
       if (memberSearch.trim()) {
         const q = memberSearch.toLowerCase().trim();
         const school = resolveUserSchoolName(u);
-        const hay = `${u.displayName} ${school} ${u.role} ${u.gradeLevel || ''}`.toLowerCase();
+        const hay = `${u.displayName} ${u.uid} ${school} ${u.role} ${u.gradeLevel || ''} ${
+          link?.jaystarblissStudentId || ''
+        }`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [allUsers, membershipsMap, requests, memberFilter, memberSearch]);
+  }, [allUsers, membershipsMap, identityLinksMap, requests, memberFilter, memberSearch]);
 
   // Recharts datasets (2-color palette: #FFF025 and #FFFFFF)
   const platformMetricsChartData = useMemo(
@@ -2463,6 +2495,11 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                       id: 'public_only',
                       label: `Public Only (${allUsers.length - approvedStudentsCount})`,
                     },
+                    { id: 'linked_jbs', label: `JBS Linked (${linkedJbsCount})` },
+                    {
+                      id: 'unlinked_jbs',
+                      label: `Not Linked to JBS (${allUsers.length - linkedJbsCount})`,
+                    },
                   ] as const
                 ).map((t) => (
                   <button
@@ -2483,6 +2520,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
               <div className="rounded-lg border border-white/10 bg-[#13161E] divide-y divide-white/10">
                 {filteredMembers.map((u) => {
                   const membership = membershipsMap[u.uid];
+                  const jbsLink = identityLinksMap[u.uid];
                   const isApproved =
                     membership?.status === 'approved' ||
                     u.role === 'admin' ||
@@ -2513,6 +2551,19 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                             >
                               {isApproved ? 'Verified Hub Student' : 'Public Only'}
                             </span>
+                            {jbsLink ? (
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-[10px] font-mono font-bold"
+                                title={`Linked to Jaystarbliss Studios Student ID ${jbsLink.jaystarblissStudentId}`}
+                              >
+                                <Link2 className="w-2.5 h-2.5" />
+                                <span>JBS: {jbsLink.jaystarblissStudentId}</span>
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded border border-white/10 bg-white/[0.03] text-white/45 text-[10px] font-semibold uppercase">
+                                JBS Unlinked
+                              </span>
+                            )}
                             {(openFlagCountByUserId[u.uid] || 0) > 0 && (
                               <button
                                 type="button"
@@ -2540,6 +2591,18 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setLinkingMember(u)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                            jbsLink
+                              ? 'border border-emerald-400/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20'
+                              : 'border border-[#B11469]/60 bg-[#B11469]/20 text-pink-200 hover:bg-[#B11469]/35'
+                          }`}
+                        >
+                          <Link2 className="w-3 h-3" />
+                          <span>{jbsLink ? 'Manage JBS Link' : 'Link JBS Account'}</span>
+                        </button>
                         {isApproved ? (
                           <>
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/15 bg-white/5 text-white/80 text-[11px] font-medium">
@@ -2625,6 +2688,8 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
               officialSchools={officialSchools}
               showcaseForwards={showcaseForwards}
               diagnostics={ecosystemDiagnostics}
+              allUsers={allUsers}
+              identityLinksMap={identityLinksMap}
               isLoading={isLoadingEcosystem}
               isSyncingSchools={isSyncingSchools}
               isRefreshingStatuses={isRefreshingForwards}
@@ -2635,6 +2700,11 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                 setPostFilter('published');
                 setActiveTab('posts');
               }}
+              onOpenMembersTab={() => {
+                setMemberFilter('unlinked_jbs');
+                setActiveTab('migration');
+              }}
+              onOpenLinkStudentModal={(member) => setLinkingMember(member)}
             />
           )}
         </main>
@@ -2651,6 +2721,26 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
             forward,
             ...prev.filter((item) => item.id !== forward.id),
           ]);
+          setFeedbackBanner({ type: 'success', message: msg });
+        }}
+      />
+
+      <AdminLinkStudentModal
+        member={linkingMember}
+        existingLink={linkingMember ? identityLinksMap[linkingMember.uid] || null : null}
+        currentSchoolName={linkingMember ? resolveUserSchoolName(linkingMember) : ''}
+        officialSchools={officialSchools}
+        onClose={() => setLinkingMember(null)}
+        onLinked={(link, msg) => {
+          setIdentityLinksMap((prev) => ({ ...prev, [link.buildBudsUid]: link }));
+          setFeedbackBanner({ type: 'success', message: msg });
+        }}
+        onUnlinked={(uid, msg) => {
+          setIdentityLinksMap((prev) => {
+            const next = { ...prev };
+            delete next[uid];
+            return next;
+          });
           setFeedbackBanner({ type: 'success', message: msg });
         }}
       />

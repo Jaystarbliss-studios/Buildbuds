@@ -69,7 +69,6 @@ import {
   FEEDBACK_STATUS_LABELS,
 } from '../types/community.ts';
 import {
-  subscribeToRegisteredSchools,
   subscribeToSchoolReviewRequests,
   adminUpdateSchoolReviewRequestStatus,
   moderatePublicPostStatus,
@@ -379,11 +378,14 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
   useEffect(() => {
     if (!isOpen) return;
 
-    const unsubSchools = subscribeToRegisteredSchools((schools) => {
-      setRegisteredSchools(schools);
-    });
     const unsubOfficial = subscribeToOfficialAffiliatedSchools((records) => {
       setOfficialSchoolRecords(records);
+      setRegisteredSchools(
+        records
+          .filter((r) => r.affiliationStatus === 'active')
+          .map((r) => r.name)
+          .sort((a, b) => a.localeCompare(b))
+      );
     });
     const unsubSchoolReviews = isSuperAdmin
       ? subscribeToSchoolReviewRequests((reqs) => setSchoolReviewRequests(reqs))
@@ -416,7 +418,6 @@ export const AdminControlCenterModal: React.FC<AdminControlCenterModalProps> = (
         : () => {};
 
     return () => {
-      unsubSchools();
       unsubOfficial();
       unsubSchoolReviews();
       unsubPosts();

@@ -2,7 +2,9 @@ import {
   auth,
   db,
   collection,
-  onSnapshot,
+  getDocs,
+  query,
+  limit,
   signInWithCustomToken,
   ensurePublicUserProfile,
   BuilderProfile,
@@ -228,11 +230,17 @@ export async function adminSyncOfficialSchools(
   if (!res.ok) {
     throw new Error(data.error || 'Could not synchronize official schools from Jaystarbliss Studios.');
   }
+  const syncedSchools = data.schools || [];
+  if (syncedSchools.length > 0) {
+    primeOfficialSchoolsCache(syncedSchools);
+  } else {
+    invalidateOfficialSchoolsCache();
+  }
   return {
     synced: data.synced || 0,
     activeOfficialSchools: data.activeOfficialSchools || 0,
     syncedAt: data.syncedAt || new Date().toISOString(),
-    schools: data.schools || [],
+    schools: syncedSchools,
   };
 }
 
@@ -332,6 +340,93 @@ export async function adminFetchEcosystemStatus(): Promise<{
 }
 
 /**
+ * Admin Action: Link an existing Build Buds student account to an official Jaystarbliss Studios Student ID.
+ */
+export async function adminLinkStudentIdentity(params: {
+  targetUid: string;
+  jaystarblissStudentId: string;
+  schoolId?: string;
+  schoolName?: string;
+  grantPrivateHubAccess?: boolean;
+  verifyWithJaystarbliss?: boolean;
+  allowManualFallback?: boolean;
+  replaceExistingLink?: boolean;
+  adminNote?: string;
+}): Promise<{
+  identityLink: import('../types/ecosystem.ts').JaystarblissIdentityLink;
+  verificationMode: 'jaystarbliss_live' | 'admin_manual';
+  verificationNote: string;
+  message: string;
+}> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/admin/link-student-identity', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      action: 'link',
+      ...params,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    identityLink?: import('../types/ecosystem.ts').JaystarblissIdentityLink;
+    verificationMode?: 'jaystarbliss_live' | 'admin_manual';
+    verificationNote?: string;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.identityLink) {
+    throw new Error(
+      data.error || 'Could not link existing student account to Jaystarbliss Studios.'
+    );
+  }
+  return {
+    identityLink: data.identityLink,
+    verificationMode: data.verificationMode || 'admin_manual',
+    verificationNote: data.verificationNote || '',
+    message: data.message || 'Student account linked to Jaystarbliss Studios.',
+  };
+}
+
+/**
+ * Admin Action: Unlink a Build Buds account from its official Jaystarbliss Studios Student ID.
+ */
+export async function adminUnlinkStudentIdentity(params: {
+  targetUid: string;
+  revokePrivateHubAccess?: boolean;
+  adminNote?: string;
+}): Promise<{
+  unlinkedStudentId: string;
+  revokedPrivateHubAccess: boolean;
+  message: string;
+}> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/admin/link-student-identity', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      action: 'unlink',
+      ...params,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    unlinkedStudentId?: string;
+    revokedPrivateHubAccess?: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(
+      data.error || 'Could not unlink account from Jaystarbliss Studios.'
+    );
+  }
+  return {
+    unlinkedStudentId: data.unlinkedStudentId || '',
+    revokedPrivateHubAccess: Boolean(data.revokedPrivateHubAccess),
+    message: data.message || 'Unlinked account from Jaystarbliss Studios.',
+  };
+}
+
+/**
  * Submits a Missing School Review Request to Build Buds backend (`/api/schools/request-review`).
  * Does NOT alter `officialSchools`; queues request in `schoolReviewRequests` for administrator review.
  */
@@ -361,24 +456,145 @@ export async function submitMissingSchoolReviewRequest(params: {
   };
 }
 
-/**
- * Subscribes in real-time to official Jaystarbliss-affiliated schools stored in `officialSchools`.
- */
-export function subscribeToOfficialAffiliatedSchools(
-  callback: (schools: OfficialAffiliatedSchool[]) => void
-): () => void {
-  return onSnapshot(
-    collection(db, 'officialSchools'),
-    (snap) => {
+const OFFICIAL_SCHOOLS_CACHE_KEY = 'buildbuds_official_schools_cache_v1';
+const OFFICIAL_SCHOOLS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+let officialSchoolsMemoryCache: OfficialAffiliatedSchool[] | null = null;
+let officialSchoolsFetchedAtMs = 0;
+let officialSchoolsInFlight: Promise<OfficialAffiliatedSchool[]> | null = null;
+const officialSchoolsSubscribers = new Set<(schools: OfficialAffiliatedSchool[]) => void>();
+
+function readOfficialSchoolsFromStorage(): {
+  schools: OfficialAffiliatedSchool[];
+  fetchedAtMs: number;
+} | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(OFFICIAL_SCHOOLS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      schools?: OfficialAffiliatedSchool[];
+      fetchedAtMs?: number;
+    };
+    if (Array.isArray(parsed.schools) && typeof parsed.fetchedAtMs === 'number') {
+      return { schools: parsed.schools, fetchedAtMs: parsed.fetchedAtMs };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+function writeOfficialSchoolsToStorage(schools: OfficialAffiliatedSchool[], fetchedAtMs: number) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      OFFICIAL_SCHOOLS_CACHE_KEY,
+      JSON.stringify({ schools, fetchedAtMs })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function primeOfficialSchoolsCache(schools: OfficialAffiliatedSchool[]): void {
+  const sorted = [...schools].sort((a, b) => a.name.localeCompare(b.name));
+  officialSchoolsMemoryCache = sorted;
+  officialSchoolsFetchedAtMs = Date.now();
+  writeOfficialSchoolsToStorage(sorted, officialSchoolsFetchedAtMs);
+  officialSchoolsSubscribers.forEach((cb) => cb(sorted));
+}
+
+export function invalidateOfficialSchoolsCache(): void {
+  officialSchoolsFetchedAtMs = 0;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(OFFICIAL_SCHOOLS_CACHE_KEY);
+    } catch {
+      // Ignore
+    }
+  }
+  void fetchOfficialAffiliatedSchoolsOnce(true);
+}
+
+async function fetchOfficialAffiliatedSchoolsOnce(
+  forceRefresh = false
+): Promise<OfficialAffiliatedSchool[]> {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    officialSchoolsMemoryCache &&
+    now - officialSchoolsFetchedAtMs < OFFICIAL_SCHOOLS_CACHE_TTL_MS
+  ) {
+    return officialSchoolsMemoryCache;
+  }
+
+  if (!forceRefresh && !officialSchoolsMemoryCache) {
+    const stored = readOfficialSchoolsFromStorage();
+    if (stored && stored.schools.length > 0) {
+      officialSchoolsMemoryCache = stored.schools;
+      officialSchoolsFetchedAtMs = stored.fetchedAtMs;
+      if (now - stored.fetchedAtMs < OFFICIAL_SCHOOLS_CACHE_TTL_MS) {
+        return stored.schools;
+      }
+    }
+  }
+
+  if (officialSchoolsInFlight) {
+    return officialSchoolsInFlight;
+  }
+
+  officialSchoolsInFlight = getDocs(query(collection(db, 'officialSchools'), limit(200)))
+    .then((snap) => {
       const list: OfficialAffiliatedSchool[] = [];
       snap.forEach((docSnap) => {
         list.push({ ...(docSnap.data() as OfficialAffiliatedSchool), id: docSnap.id });
       });
       list.sort((a, b) => a.name.localeCompare(b.name));
-      callback(list);
-    },
-    () => {
-      callback([]);
-    }
-  );
+      officialSchoolsMemoryCache = list;
+      officialSchoolsFetchedAtMs = Date.now();
+      writeOfficialSchoolsToStorage(list, officialSchoolsFetchedAtMs);
+      officialSchoolsSubscribers.forEach((cb) => cb(list));
+      return list;
+    })
+    .catch(() => {
+      return officialSchoolsMemoryCache || [];
+    })
+    .finally(() => {
+      officialSchoolsInFlight = null;
+    });
+
+  return officialSchoolsInFlight;
 }
+
+/**
+ * Provides official Jaystarbliss-affiliated schools stored in `officialSchools` via a shared
+ * 10-minute TTL cache + single bounded fetch, eliminating duplicate permanent onSnapshot listeners
+ * across Hub, Modals, and Admin Center.
+ */
+export function subscribeToOfficialAffiliatedSchools(
+  callback: (schools: OfficialAffiliatedSchool[]) => void
+): () => void {
+  officialSchoolsSubscribers.add(callback);
+
+  if (officialSchoolsMemoryCache) {
+    callback(officialSchoolsMemoryCache);
+  } else {
+    const stored = readOfficialSchoolsFromStorage();
+    if (stored && stored.schools.length > 0) {
+      officialSchoolsMemoryCache = stored.schools;
+      officialSchoolsFetchedAtMs = stored.fetchedAtMs;
+      callback(stored.schools);
+    }
+  }
+
+  void fetchOfficialAffiliatedSchoolsOnce(false).then((list) => {
+    if (officialSchoolsSubscribers.has(callback)) {
+      callback(list);
+    }
+  });
+
+  return () => {
+    officialSchoolsSubscribers.delete(callback);
+  };
+}
+

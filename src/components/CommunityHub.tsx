@@ -123,6 +123,7 @@ import {
   resolveActiveStreamId,
   PRESENCE_HEARTBEAT_INTERVAL_MS,
   PRESENCE_ONLINE_TTL_MS,
+  PRESENCE_TYPING_WRITE_THROTTLE_MS,
   PresenceEntryMeta,
   computeNextThreadReplyCount,
   computeEffectiveReplyCount,
@@ -174,7 +175,6 @@ import {
   subscribeToMyFollowing,
   followCreator,
   unfollowCreator,
-  subscribeToRegisteredSchools,
   normalizeRegisteredSchoolsList,
   classifyUserSchoolStatus,
   isPlaceholderSchoolName,
@@ -557,7 +557,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   const [isProcessingHubAccess, setIsProcessingHubAccess] = useState(false);
   const [globalSettings, setGlobalSettings] = useState<CommunityGlobalSettings>(DEFAULT_GLOBAL_SETTINGS);
   const [channelConfigs, setChannelConfigs] = useState<Record<string, CommunityChannelConfig>>({});
-  const [channelSubGroups, setChannelSubGroups] = useState<CommunitySubGroup[]>([]);
+  const [allAccessibleSubGroups, setAllAccessibleSubGroups] = useState<CommunitySubGroup[]>([]);
   const [reports, setReports] = useState<ReportItem[]>([]);
 
   // Drawers & Modals
@@ -701,7 +701,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   const [visibleMessageCount, setVisibleMessageCount] = useState<number>(
     INITIAL_VISIBLE_MESSAGES_COUNT
   );
-  const [firestoreFetchLimit, setFirestoreFetchLimit] = useState<number>(300);
+  const [firestoreFetchLimit, setFirestoreFetchLimit] = useState<number>(40);
   const [hasMoreServerMessages, setHasMoreServerMessages] = useState<boolean>(false);
   const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState<boolean>(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState<boolean>(false);
@@ -924,6 +924,11 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     !isSuperAdmin &&
     Boolean(currentUser && activeChannelConfig.kickedUserIds.includes(currentUser.uid));
 
+  // Filter accessible sub-groups to the currently active channel in memory (zero re-reads on channel switch)
+  const channelSubGroups = useMemo<CommunitySubGroup[]>(() => {
+    return allAccessibleSubGroups.filter((g) => g.channelId === activeChannelId);
+  }, [allAccessibleSubGroups, activeChannelId]);
+
   // Active sub-group object if viewing a sub-group inside the channel
   const activeSubGroup = activeSubGroupId
     ? channelSubGroups.find((g) => g.id === activeSubGroupId) || null
@@ -1123,9 +1128,9 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     return () => unsubscribe();
   }, []);
 
-  // Real-time listener for Sub-Groups inside the active channel (`/community_groups`).
-  // Uses Firestore-rule-compliant single-field queries so both non-admin students and admins
-  // reliably load public sub-groups and private sub-groups they belong to with zero composite indexes.
+  // Real-time listener for Sub-Groups (`/community_groups`) subscribed ONCE per user session
+  // (NOT torn down on channel switch — filtered to `activeChannelId` in memory via `useMemo`),
+  // eliminating up to 120 wasted Firestore reads every time a student switches channels.
   useEffect(() => {
     const mapGroupDoc = (docSnap: { id: string; data: () => Record<string, any> }): CommunitySubGroup => {
       const d = docSnap.data();
@@ -1141,15 +1146,11 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     };
 
     if (isSuperAdmin || isGlobalModerator) {
-      const adminQuery = query(
-        collection(db, 'community_groups'),
-        where('channelId', '==', activeChannelId),
-        limit(50)
-      );
+      const adminQuery = query(collection(db, 'community_groups'), limit(80));
       return onSnapshot(
         adminQuery,
         (snapshot) => {
-          setChannelSubGroups(snapshot.docs.map(mapGroupDoc));
+          setAllAccessibleSubGroups(snapshot.docs.map(mapGroupDoc));
         },
         (err) => {
           console.warn('Sub-groups listener warning:', err);
@@ -1163,11 +1164,9 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     const mergeAndSetGroups = () => {
       const byId = new Map<string, CommunitySubGroup>();
       [...publicGroups, ...memberGroups].forEach((grp) => {
-        if (grp.channelId === activeChannelId) {
-          byId.set(grp.id, grp);
-        }
+        byId.set(grp.id, grp);
       });
-      setChannelSubGroups(Array.from(byId.values()));
+      setAllAccessibleSubGroups(Array.from(byId.values()));
     };
 
     const publicQuery = query(
@@ -1191,7 +1190,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       const memberQuery = query(
         collection(db, 'community_groups'),
         where('memberIds', 'array-contains', currentUser.uid),
-        limit(60)
+        limit(40)
       );
       unsubMember = onSnapshot(
         memberQuery,
@@ -1209,95 +1208,173 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       unsubPublic();
       if (unsubMember) unsubMember();
     };
-  }, [activeChannelId, currentUser?.uid, isSuperAdmin, isGlobalModerator]);
+  }, [currentUser?.uid, isSuperAdmin, isGlobalModerator]);
 
-  // Real-time listener for All Platform Users (`/users`) and Approved Memberships (`/communityMemberships`)
-  // Unapproved accounts are strictly hidden from `registeredUsers` (Private Chat) and only shown in Admin Center.
+  // Platform Users (`/users`), Approved Memberships (`/communityMemberships`), and Official Schools.
+  // Regular students load directory snapshots via 5-minute TTL cached `getDocs` so profile edits by one user
+  // never fan out continuous re-reads across every connected student. Admins/Mods retain live listeners.
   useEffect(() => {
+    const HUB_DIRECTORY_TTL_MS = 5 * 60 * 1000;
+    const isStaffLive = isSuperAdmin || isGlobalModerator;
+    let usersCacheFresh = false;
+    let membershipsCacheFresh = false;
+
     try {
       const cachedUsersRaw = window.localStorage.getItem('buildbuds_hub_users_cache');
+      const cachedUsersAt = Number(window.localStorage.getItem('buildbuds_hub_users_cache_at') || 0);
       if (cachedUsersRaw) {
         const parsed = JSON.parse(cachedUsersRaw) as BuilderProfile[];
         if (Array.isArray(parsed) && parsed.length > 0) {
           setRawPlatformUsers(parsed);
+          if (cachedUsersAt > 0 && Date.now() - cachedUsersAt < HUB_DIRECTORY_TTL_MS) {
+            usersCacheFresh = true;
+          }
+        }
+      }
+      const cachedMemRaw = window.localStorage.getItem('buildbuds_hub_memberships_cache_v1');
+      const cachedMemAt = Number(
+        window.localStorage.getItem('buildbuds_hub_memberships_cache_at') || 0
+      );
+      if (cachedMemRaw) {
+        const parsedMem = JSON.parse(cachedMemRaw) as {
+          approvedIds?: string[];
+          revokedIds?: string[];
+          schoolMap?: Record<string, string>;
+        };
+        if (parsedMem && typeof parsedMem === 'object') {
+          if (parsedMem.schoolMap) setMembershipSchoolMap(parsedMem.schoolMap);
+          if (Array.isArray(parsedMem.approvedIds)) {
+            setApprovedHubMemberIds(new Set(parsedMem.approvedIds));
+          }
+          if (Array.isArray(parsedMem.revokedIds)) {
+            setRevokedHubMemberIds(new Set(parsedMem.revokedIds));
+          }
+          if (cachedMemAt > 0 && Date.now() - cachedMemAt < HUB_DIRECTORY_TTL_MS) {
+            membershipsCacheFresh = true;
+          }
         }
       }
     } catch {
       // Ignore storage errors
     }
 
-    const q = query(collection(db, 'users'), limit(60));
-    const unsubscribeUsers = onSnapshot(
-      q,
-      (snapshot) => {
-        const users: BuilderProfile[] = snapshot.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            uid: d.uid || docSnap.id,
-            displayName: d.displayName || 'Builder',
-            schoolName: d.schoolName || '',
-            gradeLevel: d.gradeLevel || '',
-            primaryInterest: d.primaryInterest || '',
-            avatarUrl: d.avatarUrl || '',
-            avatarColor: d.avatarColor || '#FFF025',
-            role: d.role || 'member',
-            status: d.status || 'active',
-            acceptedGuidelines: Boolean(d.acceptedGuidelines),
-            accountType: d.accountType || 'public',
-            studentAccessStatus: d.studentAccessStatus || 'none',
-            isApprovedStudent: Boolean(d.isApprovedStudent),
-          };
-        });
-        setRawPlatformUsers(users);
-        try {
-          window.localStorage.setItem('buildbuds_hub_users_cache', JSON.stringify(users));
-        } catch {
-          // Ignore
+    const applyUsersDocs = (docs: Array<{ id: string; data: () => Record<string, any> }>) => {
+      const users: BuilderProfile[] = docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          uid: d.uid || docSnap.id,
+          displayName: d.displayName || 'Builder',
+          schoolName: d.schoolName || '',
+          gradeLevel: d.gradeLevel || '',
+          primaryInterest: d.primaryInterest || '',
+          avatarUrl: d.avatarUrl || '',
+          avatarColor: d.avatarColor || '#FFF025',
+          role: d.role || 'member',
+          status: d.status || 'active',
+          acceptedGuidelines: Boolean(d.acceptedGuidelines),
+          accountType: d.accountType || 'public',
+          studentAccessStatus: d.studentAccessStatus || 'none',
+          isApprovedStudent: Boolean(d.isApprovedStudent),
+        };
+      });
+      setRawPlatformUsers(users);
+      try {
+        window.localStorage.setItem('buildbuds_hub_users_cache', JSON.stringify(users));
+        window.localStorage.setItem('buildbuds_hub_users_cache_at', String(Date.now()));
+      } catch {
+        // Ignore
+      }
+    };
+
+    const applyMembershipsDocs = (
+      docs: Array<{ id: string; data: () => Record<string, any> }>
+    ) => {
+      const approvedIds = new Set<string>();
+      const revokedIds = new Set<string>();
+      const schoolMap: Record<string, string> = {};
+      docs.forEach((docSnap) => {
+        const d = docSnap.data();
+        const uid = d.uid || docSnap.id;
+        if (d?.schoolName && !isPlaceholderSchoolName(d.schoolName)) {
+          schoolMap[uid] = String(d.schoolName).trim();
         }
-      },
-      () => {}
-    );
+        if (d?.status === 'approved') {
+          approvedIds.add(uid);
+        } else if (d?.status === 'revoked' || d?.status === 'suspended') {
+          revokedIds.add(uid);
+        }
+      });
+      setMembershipSchoolMap(schoolMap);
+      setApprovedHubMemberIds(approvedIds);
+      setRevokedHubMemberIds(revokedIds);
+      try {
+        window.localStorage.setItem(
+          'buildbuds_hub_memberships_cache_v1',
+          JSON.stringify({
+            approvedIds: Array.from(approvedIds),
+            revokedIds: Array.from(revokedIds),
+            schoolMap,
+          })
+        );
+        window.localStorage.setItem('buildbuds_hub_memberships_cache_at', String(Date.now()));
+      } catch {
+        // Ignore
+      }
+    };
 
-    const membershipsQuery = query(collection(db, 'communityMemberships'), limit(60));
-    const unsubscribeMemberships = onSnapshot(
-      membershipsQuery,
-      (snapshot) => {
-        const approvedIds = new Set<string>();
-        const revokedIds = new Set<string>();
-        const schoolMap: Record<string, string> = {};
-        snapshot.docs.forEach((docSnap) => {
-          const d = docSnap.data();
-          const uid = d.uid || docSnap.id;
-          if (d?.schoolName && !isPlaceholderSchoolName(d.schoolName)) {
-            schoolMap[uid] = String(d.schoolName).trim();
-          }
-          if (d?.status === 'approved') {
-            approvedIds.add(uid);
-          } else if (d?.status === 'revoked' || d?.status === 'suspended') {
-            revokedIds.add(uid);
-          }
-        });
-        setMembershipSchoolMap(schoolMap);
-        setApprovedHubMemberIds(approvedIds);
-        setRevokedHubMemberIds(revokedIds);
-      },
-      () => {}
-    );
+    let cancelled = false;
+    let unsubscribeUsers = () => {};
+    let unsubscribeMemberships = () => {};
 
-    const unsubscribeSchools = subscribeToRegisteredSchools((schools) => {
-      setRegisteredSchoolsList(schools);
-    });
+    const usersQ = query(collection(db, 'users'), limit(80));
+    const membershipsQ = query(collection(db, 'communityMemberships'), limit(80));
+
+    if (isStaffLive) {
+      unsubscribeUsers = onSnapshot(
+        usersQ,
+        (snapshot) => applyUsersDocs(snapshot.docs),
+        () => {}
+      );
+      unsubscribeMemberships = onSnapshot(
+        membershipsQ,
+        (snapshot) => applyMembershipsDocs(snapshot.docs),
+        () => {}
+      );
+    } else {
+      if (!usersCacheFresh) {
+        getDocs(usersQ)
+          .then((snapshot) => {
+            if (!cancelled) applyUsersDocs(snapshot.docs);
+          })
+          .catch(() => {});
+      }
+      if (!membershipsCacheFresh) {
+        getDocs(membershipsQ)
+          .then((snapshot) => {
+            if (!cancelled) applyMembershipsDocs(snapshot.docs);
+          })
+          .catch(() => {});
+      }
+    }
+
+    // Single shared officialSchools subscription (replaces duplicate subscribeToRegisteredSchools listener)
     const unsubscribeOfficialSchools = subscribeToOfficialAffiliatedSchools((records) => {
       setOfficialSchoolsRecords(records);
+      setRegisteredSchoolsList(
+        records
+          .filter((r) => r.affiliationStatus === 'active')
+          .map((r) => r.name)
+          .sort((a, b) => a.localeCompare(b))
+      );
     });
 
     return () => {
+      cancelled = true;
       unsubscribeUsers();
       unsubscribeMemberships();
-      unsubscribeSchools();
       unsubscribeOfficialSchools();
     };
-  }, []);
+  }, [isSuperAdmin, isGlobalModerator]);
 
   // Enrich allPlatformUsers with real schoolName from communityMemberships or studentAccessRequests when users/{uid}.schoolName is empty or placeholder
   const allPlatformUsers = useMemo<BuilderProfile[]>(() => {
@@ -1581,7 +1658,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   // Reset visible message window and initial fetch limit when switching channels/sub-groups
   useEffect(() => {
     setVisibleMessageCount(INITIAL_VISIBLE_MESSAGES_COUNT);
-    setFirestoreFetchLimit(300);
+    setFirestoreFetchLimit(40);
     setHasMoreServerMessages(false);
     setIsLoadingOlderMessages(false);
     setShowScrollToBottom(false);
@@ -1822,8 +1899,8 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   }, [activeStreamId, firestoreFetchLimit, currentUser?.uid]);
 
   // Single shared zero-index listener ordered by `createdAtMillis DESC` (no composite index needed).
-  // Guarantees previously sent messages with legacy random Base62 Firestore IDs are ALWAYS recovered
-  // even when a channel exceeds the single-field `where('channelId', '==', ...)` 300-doc window.
+  // Bounded to the 60 newest messages across channels so previously sent random-ID messages are recovered
+  // cleanly without burning 250 reads on every Hub mount.
   useEffect(() => {
     if (!currentUser) {
       setRecentGlobalMessages([]);
@@ -1833,7 +1910,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     const qRecent = query(
       collection(db, 'messages'),
       orderBy('createdAtMillis', 'desc'),
-      limit(250)
+      limit(60)
     );
 
     const unsubscribe = onSnapshot(
@@ -1899,9 +1976,10 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     return () => unsubscribe();
   }, [currentUser?.uid]);
 
-  // Hydrate ALL Shared Links from localStorage on mount and fetch ONLY link documents once
-  // (using `where('linkUrl', '>', '')`) so Shared Links & channel category badges ALWAYS reflect
-  // every link ever shared, without loading full chat message history or exhausting Firestore quota.
+  // Hydrate ALL Shared Links from localStorage on mount and fetch ONLY link documents when cache is stale
+  // (5-min TTL on mount, 60s TTL when entering Shared Links tab) via a single bounded `getDocs(limit(100))`
+  // instead of running BOTH `getDocs(250)` AND a permanent `onSnapshot(250)` (500+ reads per session).
+  // Live link posts/edits/deletions in chat already sync immediately into `allShowcaseMessages`.
   useEffect(() => {
     const mapShowcaseDoc = (docSnap: { id: string; data: () => Record<string, any> }): HubMessage | null => {
       const data = docSnap.data();
@@ -1935,36 +2013,46 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       };
     };
 
+    const SHOWCASE_MOUNT_TTL_MS = 5 * 60 * 1000;
+    const SHOWCASE_TAB_TTL_MS = 60 * 1000;
+    let isFresh = false;
     try {
       const cachedShowcase = window.localStorage.getItem('buildbuds_showcase_msgs');
+      const cachedAt = Number(window.localStorage.getItem('buildbuds_showcase_msgs_at') || 0);
       if (cachedShowcase) {
         const parsed = JSON.parse(cachedShowcase) as HubMessage[];
         if (Array.isArray(parsed) && parsed.length > 0) {
           setAllShowcaseMessages(
             parsed.filter((m) => !deletedMessageIdsRef.current.has(m.id))
           );
+          const ttl = viewMode === 'showcase' ? SHOWCASE_TAB_TTL_MS : SHOWCASE_MOUNT_TTL_MS;
+          if (cachedAt > 0 && Date.now() - cachedAt < ttl) {
+            isFresh = true;
+          }
         }
       }
     } catch {
       // Ignore storage errors
     }
 
-    if (!currentUser) return;
+    if (!currentUser || isFresh) return;
 
+    let cancelled = false;
     const linksQuery = query(
       collection(db, 'messages'),
       where('linkUrl', '>', ''),
-      limit(250)
+      limit(100)
     );
     getDocs(linksQuery)
       .then((snapshot) => {
+        if (cancelled) return;
         const items: HubMessage[] = [];
         snapshot.docs.forEach((docSnap) => {
           if (deletedMessageIdsRef.current.has(docSnap.id)) return;
           const mapped = mapShowcaseDoc(docSnap);
           if (mapped) items.push(mapped);
         });
-        const isTruncated = snapshot.docs.length >= 250;
+        const isTruncated = snapshot.docs.length >= 100;
         setAllShowcaseMessages((prev) => {
           const merged = reconcileShowcaseMessages({
             prevMessages: prev,
@@ -1974,7 +2062,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
             isTruncated,
           });
           try {
-            window.localStorage.setItem('buildbuds_showcase_msgs', JSON.stringify(merged.slice(0, 250)));
+            window.localStorage.setItem('buildbuds_showcase_msgs', JSON.stringify(merged.slice(0, 150)));
             window.localStorage.setItem('buildbuds_showcase_msgs_at', String(Date.now()));
           } catch {
             // Ignore
@@ -1983,80 +2071,13 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         });
       })
       .catch((err) => {
-        console.warn('Initial shared links fetch warning (using local cache):', err);
+        console.warn('Shared links fetch warning (using local cache):', err);
       });
-  }, [currentUser?.uid]);
 
-  // Keep Showcase listener active while viewing Shared Links (`viewMode === 'showcase'`),
-  // scoped strictly to documents containing `linkUrl` so text chat never crowds out older links.
-  useEffect(() => {
-    if (viewMode !== 'showcase' || !currentUser) return;
-    const q = query(collection(db, 'messages'), where('linkUrl', '>', ''), limit(250));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        snapshot.docChanges().forEach((change) => {
-          if (change.type === 'removed') {
-            persistDeletedMessageId(change.doc.id);
-          }
-        });
-        const items: HubMessage[] = [];
-        snapshot.docs.forEach((docSnap) => {
-          if (deletedMessageIdsRef.current.has(docSnap.id)) return;
-          const data = docSnap.data();
-          if (!data.linkUrl) return;
-          const createdMillis = extractMessageMillis(data);
-          const dateObj = new Date(createdMillis);
-          items.push({
-            id: docSnap.id,
-            channelId: data.channelId || 'general-chat',
-            authorId: data.authorId,
-            authorName: data.authorName || 'Builder',
-            authorAvatar: data.authorAvatar || '',
-            authorColor: data.authorColor || '#FFF025',
-            authorRole: data.authorRole || 'member',
-            text: data.text || '',
-            linkUrl: data.linkUrl,
-            linkTitle: data.linkTitle,
-            linkDescription: data.linkDescription,
-            linkCategory: data.linkCategory,
-            linkDomain: data.linkDomain,
-            coverImageUrl: data.coverImageUrl,
-            categoryManuallySet: Boolean(data.categoryManuallySet),
-            showcaseStatus: data.showcaseStatus,
-            publicPostId: data.publicPostId,
-            reactions: data.reactions || {},
-            threadCount: Number(data.threadCount || 0),
-            createdAtMillis: createdMillis,
-            timeLabel: `${String(dateObj.getHours()).padStart(2, '0')}:${String(
-              dateObj.getMinutes()
-            ).padStart(2, '0')}`,
-          });
-        });
-        const isTruncated = snapshot.docs.length >= 250;
-        setAllShowcaseMessages((prev) => {
-          const merged = reconcileShowcaseMessages({
-            prevMessages: prev,
-            liveLinkMessages: items,
-            deletedMessageIds: deletedMessageIdsRef.current,
-            fromCache: snapshot.metadata.fromCache,
-            isTruncated,
-          });
-          try {
-            window.localStorage.setItem('buildbuds_showcase_msgs', JSON.stringify(merged.slice(0, 250)));
-            window.localStorage.setItem('buildbuds_showcase_msgs_at', String(Date.now()));
-          } catch {
-            // Ignore
-          }
-          return merged;
-        });
-      },
-      (error) => {
-        console.warn('Showcase creations listener warning (using local cache):', error);
-      }
-    );
-    return () => unsubscribe();
-  }, [viewMode, currentUser?.uid]);
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid, viewMode]);
 
   // Mark showcase creations viewed and clear unread badge when entering showcase view
   useEffect(() => {
@@ -2089,7 +2110,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     hasSeenServerPresenceSnapshotRef.current = false;
     presenceLocalMetaRef.current.clear();
 
-    const q = query(collection(db, 'presence'), orderBy('lastSeen', 'desc'), limit(60));
+    const q = query(collection(db, 'presence'), orderBy('lastSeen', 'desc'), limit(40));
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
@@ -2281,7 +2302,10 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
-        updateHeartbeat(undefined, true);
+        // Debounce focus/visibility bursts so switching windows rapidly does not spam presence writes
+        if (Date.now() - lastSelfHeartbeatSentMillisRef.current >= 25_000) {
+          updateHeartbeat(undefined, true);
+        }
       } else if (isCurrentlyTypingRef.current) {
         isCurrentlyTypingRef.current = false;
         updateHeartbeat(false, false);
@@ -2617,8 +2641,12 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       const now = Date.now();
 
       if (hasText) {
-        // Broadcast immediately when starting to type, and refresh every 2s while continuing to type
-        if (!isCurrentlyTypingRef.current || now - lastTypingWriteMillisRef.current > 2000) {
+        // Broadcast immediately when starting to type, and refresh every 6s while continuing to type
+        // (cuts N^2 presence typing broadcast reads by ~67% while keeping indicator smooth)
+        if (
+          !isCurrentlyTypingRef.current ||
+          now - lastTypingWriteMillisRef.current > PRESENCE_TYPING_WRITE_THROTTLE_MS
+        ) {
           writeTypingPresence(true);
         }
 
@@ -2627,7 +2655,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         }
         typingTimeoutRef.current = window.setTimeout(() => {
           writeTypingPresence(false);
-        }, 4500);
+        }, 6500);
       } else {
         if (typingTimeoutRef.current) {
           window.clearTimeout(typingTimeoutRef.current);
@@ -4408,7 +4436,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      setChannelSubGroups((prev) =>
+      setAllAccessibleSubGroups((prev) =>
         prev.some((g) => g.id === groupId) ? prev : [...prev, createdGroup]
       );
       setNewGroupName('');
@@ -4822,7 +4850,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       nextVisible >= combinedChannelMessages.length
     ) {
       if (hasMoreServerMessages) {
-        setFirestoreFetchLimit((prev) => prev + 300);
+        setFirestoreFetchLimit((prev) => prev + 40);
       }
     }
 

@@ -30,7 +30,10 @@ import {
   buildModerationReportJumpUrl,
   resolveActiveStreamId,
   evaluateOnlinePresenceEntries,
+  PRESENCE_HEARTBEAT_INTERVAL_MS,
   PRESENCE_ONLINE_TTL_MS,
+  PRESENCE_TYPING_WRITE_THROTTLE_MS,
+  PRESENCE_TYPING_TTL_MS,
   INITIAL_VISIBLE_MESSAGES_COUNT,
   SCROLL_UP_LOAD_BATCH_SIZE,
   GROUPING_TIME_WINDOW_MS,
@@ -1284,6 +1287,25 @@ test('filterSubGroupsList filters sub-groups cleanly by name or description', ()
     ['g1']
   );
   assert.deepEqual(filterSubGroupsList(groups, 'nonexistent'), []);
+});
+
+test('Quota-optimized presence & typing intervals keep Firestore writes low while preserving online accuracy', () => {
+  assert.ok(
+    PRESENCE_HEARTBEAT_INTERVAL_MS >= 60_000,
+    `Expected heartbeat >= 60s to prevent write spikes, got ${PRESENCE_HEARTBEAT_INTERVAL_MS}`
+  );
+  assert.ok(
+    PRESENCE_ONLINE_TTL_MS > PRESENCE_HEARTBEAT_INTERVAL_MS * 2,
+    'Online TTL must exceed 2x heartbeat interval so active users never flicker offline'
+  );
+  assert.ok(
+    PRESENCE_TYPING_WRITE_THROTTLE_MS >= 5_000,
+    'Typing writes should be throttled to >= 5s'
+  );
+  assert.ok(
+    PRESENCE_TYPING_TTL_MS > PRESENCE_TYPING_WRITE_THROTTLE_MS,
+    'Typing display TTL must exceed typing write throttle'
+  );
 });
 
 

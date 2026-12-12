@@ -71,6 +71,12 @@ import {
   parseCanonicalWebhookEnvelope,
 } from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
 import { computeHonestIntegrationHealthStatus } from '../../api/admin/ecosystem-status.ts';
+import {
+  default as adminLinkStudentIdentityHandler,
+  validateAdminStudentLinkRequest,
+  evaluateIdentityLinkConflict,
+  buildAdminLinkedIdentityRecord,
+} from '../../api/admin/link-student-identity.ts';
 import type { JaystarblissIdentityLink } from '../types/ecosystem.ts';
 
 const WORKSPACE_ROOT = process.cwd();
@@ -1889,3 +1895,113 @@ test('36. Webhook compatibility enforces X-JBS-Event-Id + X-JBS-Delivery-Id + ra
   }
 });
 
+test('Admin student account linking validates inputs, blocks path traversal & 1-to-1 conflicts, and enforces admin-only auth', async () => {
+  // 1. Unauthenticated / non-admin request is rejected with 403
+  const mock = createMockRes();
+  await adminLinkStudentIdentityHandler(
+    makeReq({
+      method: 'POST',
+      url: '/api/admin/link-student-identity',
+      headers: {},
+      body: { targetUid: 'uid_student_1', jaystarblissStudentId: 'stu_jbs_001' },
+    }),
+    mock.res
+  );
+  assert.equal(mock.getStatus(), 403);
+
+  // 2. Strict input validation blocks path traversal and malformed IDs
+  assert.equal(
+    validateAdminStudentLinkRequest({
+      targetUid: '../admin',
+      jaystarblissStudentId: 'stu_001',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateAdminStudentLinkRequest({
+      targetUid: 'uid_valid_01',
+      jaystarblissStudentId: 'bad/slash/id',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateAdminStudentLinkRequest({
+      action: 'drop_table',
+      targetUid: 'uid_valid_01',
+    }).valid,
+    false
+  );
+
+  const okLink = validateAdminStudentLinkRequest({
+    action: 'link',
+    targetUid: 'uid_existing_student_99',
+    jaystarblissStudentId: 'JBS-STU-2026-099',
+    schoolId: 'sch_01',
+    schoolName: 'Sunrise   STEM   Academy',
+    grantPrivateHubAccess: true,
+    adminNote: '  Matched on roster  ',
+  });
+  assert.equal(okLink.valid, true);
+  if (okLink.valid) {
+    assert.equal(okLink.input.schoolName, 'Sunrise STEM Academy');
+    assert.equal(okLink.input.adminNote, 'Matched on roster');
+    assert.equal(okLink.input.grantPrivateHubAccess, true);
+  }
+
+  // 3. 1-to-1 conflict protection prevents stealing a Student ID already bound to another Build Buds UID
+  const duplicateIndexConflict = evaluateIdentityLinkConflict({
+    targetUid: 'uid_student_A',
+    jaystarblissStudentId: 'stu_shared_01',
+    replaceExistingLink: true,
+    existingLinkForTargetUid: null,
+    existingIndexForStudentId: { buildBudsUid: 'uid_student_B' },
+  });
+  assert.equal(duplicateIndexConflict.conflict, true);
+
+  // Replacing an account's own Student ID requires explicit replaceExistingLink flag
+  const replaceBlocked = evaluateIdentityLinkConflict({
+    targetUid: 'uid_student_A',
+    jaystarblissStudentId: 'stu_new_02',
+    replaceExistingLink: false,
+    existingLinkForTargetUid: { jaystarblissStudentId: 'stu_old_01' },
+    existingIndexForStudentId: null,
+  });
+  assert.equal(replaceBlocked.conflict, true);
+
+  const replaceAllowed = evaluateIdentityLinkConflict({
+    targetUid: 'uid_student_A',
+    jaystarblissStudentId: 'stu_new_02',
+    replaceExistingLink: true,
+    existingLinkForTargetUid: { jaystarblissStudentId: 'stu_old_01' },
+    existingIndexForStudentId: null,
+  });
+  assert.equal(replaceAllowed.conflict, false);
+  if (!replaceAllowed.conflict) {
+    assert.equal(replaceAllowed.previousStudentIdToRemove, 'stu_old_01');
+  }
+
+  // 4. Canonical identity record includes admin attribution and preserves existing linkedAt timestamp
+  const record = buildAdminLinkedIdentityRecord({
+    targetUid: 'uid_existing_student_99',
+    jaystarblissStudentId: 'JBS-STU-2026-099',
+    displayName: 'CMJ',
+    schoolId: 'sch_01',
+    schoolName: 'Sunrise STEM Academy',
+    privateHubAccess: true,
+    identityStatus: 'active_private_hub',
+    adminUid: 'admin_uid_1',
+    adminEmail: 'jaystarblissstudios@gmail.com',
+    linkSource: 'admin_manual_link',
+    adminNote: 'Roster verified',
+    existingLinkedAt: '2026-01-10T10:00:00.000Z',
+    nowIso: '2026-12-12T12:00:00.000Z',
+  });
+  assert.equal(record.buildBudsUid, 'uid_existing_student_99');
+  assert.equal(record.jaystarblissStudentId, 'JBS-STU-2026-099');
+  assert.equal(record.privateHubAccess, true);
+  assert.equal(record.explicitPrivateHubGrant, true);
+  assert.equal(record.linkSource, 'admin_manual_link');
+  assert.equal(record.linkedByAdminUid, 'admin_uid_1');
+  assert.equal(record.linkedAt, '2026-01-10T10:00:00.000Z');
+  assert.equal(record.updatedAt, '2026-12-12T12:00:00.000Z');
+});

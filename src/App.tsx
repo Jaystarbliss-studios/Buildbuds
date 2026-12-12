@@ -75,6 +75,7 @@ import {
   db,
   auth,
   doc,
+  getDocs,
   collection,
   query,
   where,
@@ -161,27 +162,32 @@ function BuildBudsApp() {
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [discussions, setDiscussions] = useState<DiscussionPost[]>([]);
 
-  // Real-time listener for authentic published showcase projects from Firestore
+  const isLandingRoute = (window.location.pathname || '/') === '/';
+  // Load published showcase projects once on the landing page only (bounded getDocs, zero permanent background reads on /hub or /admin)
   useEffect(() => {
+    const cleanPath = (typeof window !== 'undefined' ? window.location.pathname : '/').split('?')[0];
+    if (cleanPath !== '/' && !isLandingRoute) return;
+    let cancelled = false;
     const q = query(
       collection(db, 'publicPosts'),
-      where('status', '==', 'published')
+      where('status', '==', 'published'),
+      limit(24)
     );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
+    getDocs(q)
+      .then((snap) => {
+        if (cancelled) return;
         const rawDocs = snap.docs.map((docSnap) => ({
           ...(docSnap.data() as PublicPost),
           id: docSnap.id,
         }));
         rawDocs.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         const liveItems: ProjectItem[] = rawDocs.slice(0, 12).map((p) => {
-            const cat =
-              p.categoryId === 'games'
-                ? 'games'
-                : p.categoryId === 'websites'
-                ? 'websites'
-                : 'experiments';
+          const cat =
+            p.categoryId === 'games'
+              ? 'games'
+              : p.categoryId === 'websites'
+              ? 'websites'
+              : 'experiments';
           return {
             id: p.id,
             title: p.title,
@@ -204,13 +210,14 @@ function BuildBudsApp() {
           };
         });
         setProjects(liveItems);
-      },
-      () => {
-        setProjects([]);
-      }
-    );
-    return () => unsub();
-  }, []);
+      })
+      .catch(() => {
+        if (!cancelled) setProjects([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isLandingRoute]);
 
   // Detect whether the app was launched as a downloaded/installed Web App (PWA standalone mode)
   const [isStandaloneAppMode, setIsStandaloneAppMode] = useState<boolean>(() =>
@@ -584,8 +591,12 @@ function BuildBudsApp() {
   }, [navigateTo]);
 
   // Global real-time desktop/mobile push notification listener for newly published Public Community Posts (`publicPosts`)
-  // Uses a minimal limit(5) query so opening the app does not consume extra read quota.
+  // Only attached when browser push notifications are actually granted & enabled so silent visitors burn zero reads.
   useEffect(() => {
+    const perm = getBrowserNotificationPermission();
+    const initialPrefs = loadNotificationPreferences();
+    if (perm !== 'granted' || initialPrefs.explicitlyDisabled) return;
+
     initialPostsSnapshotSeenRef.current = false;
     knownPostIdsRef.current.clear();
     const postsQ = query(collection(db, 'publicPosts'), orderBy('createdAt', 'desc'), limit(5));
@@ -711,10 +722,13 @@ function BuildBudsApp() {
   }, [currentUser?.uid, notifications]);
 
   // Global real-time push notification listener for new messages across ALL channels
-  // Active whenever the user is signed in and approved for the Hub, even while browsing `/` or `/community`.
-  // Uses a bounded limit(5) query + shared tag deduplication to preserve read quota and prevent duplicate alerts.
+  // Active only when browser notifications are granted AND the user is outside `/hub`
+  // (inside `/hub`, CommunityHub already handles live message notifications directly).
+  const isCurrentlyOnHubRoute = currentPath.split('?')[0] === '/hub';
   useEffect(() => {
-    if (!currentUser || !isApprovedForHub) return;
+    if (!currentUser || !isApprovedForHub || isCurrentlyOnHubRoute) return;
+    if (getBrowserNotificationPermission() !== 'granted') return;
+    if (loadNotificationPreferences().explicitlyDisabled) return;
 
     initialGlobalMessagesSeenRef.current = false;
     knownGlobalMessageIdsRef.current.clear();
