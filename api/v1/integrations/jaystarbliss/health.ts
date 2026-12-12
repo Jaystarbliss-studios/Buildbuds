@@ -60,7 +60,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     timestamp: new Date().toISOString(),
     checks: {
       jaystarblissApiConfigured: jbsCfg.configured,
+      outboundApiConfigured: jbsCfg.outboundConfigured,
+      outboundKeyId: jbsCfg.outboundKeyId,
+      inboundWebhookConfigured: jbsCfg.inboundWebhookConfigured,
+      inboundWebhookKeyId: jbsCfg.inboundWebhookKeyId,
       hmacSigningConfigured: jbsCfg.hmacSecretConfigured,
+      ssoStateSecretConfigured: jbsCfg.ssoStateSecretConfigured,
       ssoConfigured: jbsCfg.ssoConfigured,
       firebaseAdminConfigured: firebaseAdminReady,
       cloudinaryConfigured: cloudinaryReady,

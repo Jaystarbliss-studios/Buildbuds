@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { Suspense, useState, useEffect, useRef, useCallback } from 'react';
 import { ThemeProvider, useTheme } from './utils/themeContext.tsx';
 import { SpaceBackdrop } from './components/SpaceBackdrop.tsx';
 import { SiteHeader } from './components/SiteHeader.tsx';
@@ -18,22 +18,57 @@ import { CommunityValues } from './components/CommunityValues.tsx';
 import { FAQSection } from './components/FAQSection.tsx';
 import { FinalCTA } from './components/FinalCTA.tsx';
 import { SiteFooter } from './components/SiteFooter.tsx';
-import { CommunityHub, DEFAULT_COMMUNITY_CHANNELS } from './components/CommunityHub.tsx';
+import type { PublicCommunityTab } from './components/PublicCommunityPage.tsx';
 
-// Public Community & Student Verification Pages
-import { PublicCommunityPage, PublicCommunityTab } from './components/PublicCommunityPage.tsx';
-import { StudentAccessPage } from './components/StudentAccessPage.tsx';
-import { AdminStudentAccessDashboard } from './components/AdminStudentAccessDashboard.tsx';
-import { PublicAuthModal } from './components/PublicAuthModal.tsx';
-import { JaystarblissSSOCallbackPage } from './components/JaystarblissSSOCallbackPage.tsx';
-
-// Interactive Modals
-import { ProjectDetailModal } from './components/ProjectDetailModal.tsx';
-import { JoinModal } from './components/JoinModal.tsx';
-import { NewDiscussionModal } from './components/NewDiscussionModal.tsx';
-import { ChallengeJoinModal } from './components/ChallengeJoinModal.tsx';
-import { GuidelinesModal } from './components/GuidelinesModal.tsx';
-import { ShareProjectModal } from './components/ShareProjectModal.tsx';
+// Route-level & Modal Lazy Imports (keeps landing initial JS bundle lean)
+const CommunityHub = React.lazy(() =>
+  import('./components/CommunityHub.tsx').then((m) => ({ default: m.CommunityHub }))
+);
+const PublicCommunityPage = React.lazy(() =>
+  import('./components/PublicCommunityPage.tsx').then((m) => ({ default: m.PublicCommunityPage }))
+);
+const StudentAccessPage = React.lazy(() =>
+  import('./components/StudentAccessPage.tsx').then((m) => ({ default: m.StudentAccessPage }))
+);
+const AdminStudentAccessDashboard = React.lazy(() =>
+  import('./components/AdminStudentAccessDashboard.tsx').then((m) => ({
+    default: m.AdminStudentAccessDashboard,
+  }))
+);
+const PublicAuthModal = React.lazy(() =>
+  import('./components/PublicAuthModal.tsx').then((m) => ({ default: m.PublicAuthModal }))
+);
+const JaystarblissSSOCallbackPage = React.lazy(() =>
+  import('./components/JaystarblissSSOCallbackPage.tsx').then((m) => ({
+    default: m.JaystarblissSSOCallbackPage,
+  }))
+);
+const ProjectDetailModal = React.lazy(() =>
+  import('./components/ProjectDetailModal.tsx').then((m) => ({ default: m.ProjectDetailModal }))
+);
+const JoinModal = React.lazy(() =>
+  import('./components/JoinModal.tsx').then((m) => ({ default: m.JoinModal }))
+);
+const NewDiscussionModal = React.lazy(() =>
+  import('./components/NewDiscussionModal.tsx').then((m) => ({ default: m.NewDiscussionModal }))
+);
+const ChallengeJoinModal = React.lazy(() =>
+  import('./components/ChallengeJoinModal.tsx').then((m) => ({ default: m.ChallengeJoinModal }))
+);
+const GuidelinesModal = React.lazy(() =>
+  import('./components/GuidelinesModal.tsx').then((m) => ({ default: m.GuidelinesModal }))
+);
+const ShareProjectModal = React.lazy(() =>
+  import('./components/ShareProjectModal.tsx').then((m) => ({ default: m.ShareProjectModal }))
+);
+const InboxCenterModal = React.lazy(() =>
+  import('./components/InboxCenterModal.tsx').then((m) => ({ default: m.InboxCenterModal }))
+);
+const NotificationPromptModal = React.lazy(() =>
+  import('./components/NotificationPromptModal.tsx').then((m) => ({
+    default: m.NotificationPromptModal,
+  }))
+);
 
 // Firebase Auth & Profile
 import {
@@ -65,7 +100,6 @@ import {
   UserNotificationItem,
 } from './types/community.ts';
 import type { JaystarblissIdentityLink } from './types/ecosystem.ts';
-import { InboxCenterModal } from './components/InboxCenterModal.tsx';
 import {
   subscribeToUserNotifications,
   markNotificationAsRead,
@@ -77,7 +111,6 @@ import {
   detectStandaloneAppLaunch,
   setStandaloneAppSession,
 } from './utils/usePWAInstall.ts';
-import { NotificationPromptModal } from './components/NotificationPromptModal.tsx';
 import {
   isBrowserNotificationSupported,
   getBrowserNotificationPermission,
@@ -99,6 +132,29 @@ import { ProjectItem, DiscussionPost, ChallengeItem } from './types/index.ts';
 
 const HUB_OPEN_STORAGE_KEY = 'buildbuds_hub_open';
 const FIRST_TIME_AUTH_PROMPTED_KEY = 'buildbuds_first_auth_prompted_session';
+
+const DEFAULT_CHANNEL_NAMES: Record<string, string> = {
+  news: 'News',
+  updates: 'Updates',
+  guidelines: 'Guidelines',
+  games: 'Games',
+  websites: 'Websites',
+  videos: 'Videos',
+  novels: 'Novels',
+  'general-chat': 'General Chat',
+  recommendations: 'Recommendations',
+  'off-topic': 'Off-topic',
+  help: 'Help',
+};
+
+function RouteLoadingFallback() {
+  return (
+    <div className="fixed inset-0 bg-[#06060c] text-white flex flex-col items-center justify-center p-6 select-none">
+      <div className="font-chewy text-2xl text-[#FFF025] tracking-wide animate-pulse">Build Buds</div>
+      <div className="text-xs font-mono text-white/60 mt-1">Loading view...</div>
+    </div>
+  );
+}
 
 function BuildBudsApp() {
   const { isDark } = useTheme();
@@ -696,8 +752,7 @@ function BuildBudsApp() {
 
           const rawChannelId = String(data.channelId || 'general-chat');
           const baseChannelId = rawChannelId.split('__group__')[0];
-          const chObj = DEFAULT_COMMUNITY_CHANNELS.find((c) => c.id === baseChannelId);
-          const channelName = chObj?.name || baseChannelId;
+          const channelName = DEFAULT_CHANNEL_NAMES[baseChannelId] || baseChannelId;
 
           dispatchMessageBrowserNotification({
             messageId: docId,
@@ -822,43 +877,49 @@ function BuildBudsApp() {
 
   // Global Public Auth Modal + Push Notification Prompt Modal (rendered across all routes)
   const publicAuthModalElement = (
-    <>
-      <PublicAuthModal
-        isOpen={isPublicAuthOpen || currentPath === '/login'}
-        initialMode={publicAuthMode}
-        actionDescription={publicAuthDescription}
-        onClose={() => {
-          setIsPublicAuthOpen(false);
-          afterPublicAuthCallbackRef.current = null;
-          if (currentPath === '/login') {
-            navigateTo('/community');
-          }
-        }}
-        onSuccess={(profile, user) => {
-          setCurrentUser(user);
-          setBuilderProfile(profile);
-          setIsPublicAuthOpen(false);
-          if (currentPath === '/login') {
-            navigateTo('/community');
-          }
-          const cb = afterPublicAuthCallbackRef.current;
-          afterPublicAuthCallbackRef.current = null;
-          cb?.();
-        }}
-      />
-      <NotificationPromptModal
-        isOpen={isNotifPromptOpen && !isPublicAuthOpen && currentPath !== '/login'}
-        onClose={() => setIsNotifPromptOpen(false)}
-      />
-      <InboxCenterModal
-        isOpen={isInboxOpen && Boolean(currentUser)}
-        onClose={() => setIsInboxOpen(false)}
-        notifications={notifications}
-        onSelectNotification={handleSelectInboxNotification}
-        onMarkAllRead={handleMarkAllNotificationsRead}
-        isModeratorOrAdmin={isModeratorOrAdmin}
-      />
-    </>
+    <Suspense fallback={null}>
+      {(isPublicAuthOpen || currentPath === '/login') && (
+        <PublicAuthModal
+          isOpen={isPublicAuthOpen || currentPath === '/login'}
+          initialMode={publicAuthMode}
+          actionDescription={publicAuthDescription}
+          onClose={() => {
+            setIsPublicAuthOpen(false);
+            afterPublicAuthCallbackRef.current = null;
+            if (currentPath === '/login') {
+              navigateTo('/community');
+            }
+          }}
+          onSuccess={(profile, user) => {
+            setCurrentUser(user);
+            setBuilderProfile(profile);
+            setIsPublicAuthOpen(false);
+            if (currentPath === '/login') {
+              navigateTo('/community');
+            }
+            const cb = afterPublicAuthCallbackRef.current;
+            afterPublicAuthCallbackRef.current = null;
+            cb?.();
+          }}
+        />
+      )}
+      {isNotifPromptOpen && !isPublicAuthOpen && currentPath !== '/login' && (
+        <NotificationPromptModal
+          isOpen={true}
+          onClose={() => setIsNotifPromptOpen(false)}
+        />
+      )}
+      {isInboxOpen && Boolean(currentUser) && (
+        <InboxCenterModal
+          isOpen={true}
+          onClose={() => setIsInboxOpen(false)}
+          notifications={notifications}
+          onSelectNotification={handleSelectInboxNotification}
+          onMarkAllRead={handleMarkAllNotificationsRead}
+          isModeratorOrAdmin={isModeratorOrAdmin}
+        />
+      )}
+    </Suspense>
   );
 
   const cleanPathname = currentPath.split('?')[0];
@@ -867,7 +928,7 @@ function BuildBudsApp() {
   // ROUTE 0: JAYSTARBLISS STUDIOS SSO CALLBACK (/auth/jaystarbliss/callback)
   if (cleanPathname === '/auth/jaystarbliss/callback') {
     return (
-      <>
+      <Suspense fallback={<RouteLoadingFallback />}>
         <JaystarblissSSOCallbackPage
           onSuccess={(profile, user, returnTo) => {
             setCurrentUser(user);
@@ -877,14 +938,14 @@ function BuildBudsApp() {
           onNavigate={navigateTo}
         />
         <OfflineIndicator />
-      </>
+      </Suspense>
     );
   }
 
   // ROUTE 1: GENERALIZED ADMIN CONTROL CENTER (/admin, /admin/student-access)
   if (cleanPathname === '/admin' || cleanPathname.startsWith('/admin/')) {
     return (
-      <>
+      <Suspense fallback={<RouteLoadingFallback />}>
         <AdminStudentAccessDashboard
           currentUser={currentUser}
           builderProfile={builderProfile}
@@ -892,7 +953,7 @@ function BuildBudsApp() {
         />
         {publicAuthModalElement}
         <OfflineIndicator />
-      </>
+      </Suspense>
     );
   }
 
@@ -900,7 +961,7 @@ function BuildBudsApp() {
   if (cleanPathname.startsWith('/student-access')) {
     const viewMode = cleanPathname.startsWith('/student-access/status') ? 'status' : 'form';
     return (
-      <>
+      <Suspense fallback={<RouteLoadingFallback />}>
         <StudentAccessPage
           currentUser={currentUser}
           builderProfile={builderProfile}
@@ -914,7 +975,7 @@ function BuildBudsApp() {
         />
         {publicAuthModalElement}
         <OfflineIndicator />
-      </>
+      </Suspense>
     );
   }
 
@@ -942,7 +1003,7 @@ function BuildBudsApp() {
       const hubParams = new URLSearchParams(queryString);
       const effectiveInitialChannel = hubParams.get('channel') || hubChannelId;
       return (
-        <>
+        <Suspense fallback={<RouteLoadingFallback />}>
           <CommunityHub
             currentUser={currentUser}
             builderProfile={builderProfile}
@@ -968,14 +1029,14 @@ function BuildBudsApp() {
           />
           {publicAuthModalElement}
           <OfflineIndicator />
-        </>
+        </Suspense>
       );
     }
 
     // If signed in, but NOT yet an approved Jaystarbliss Studios student -> show the Student Verification Page
     if (currentUser) {
       return (
-        <>
+        <Suspense fallback={<RouteLoadingFallback />}>
           <StudentAccessPage
             currentUser={currentUser}
             builderProfile={builderProfile}
@@ -989,7 +1050,7 @@ function BuildBudsApp() {
           />
           {publicAuthModalElement}
           <OfflineIndicator />
-        </>
+        </Suspense>
       );
     }
 
@@ -997,25 +1058,27 @@ function BuildBudsApp() {
     return (
       <div className="min-h-screen bg-[#06060c] text-white relative">
         <SpaceBackdrop />
-        <JoinModal
-          key={`standalone-${joinModalMode}`}
-          isOpen={true}
-          initialMode={joinModalMode}
-          isStandaloneAppScreen={true}
-          onBrowseWebsite={() => {
-            navigateTo('/community');
-          }}
-          onAuthBusyChange={(busy) => {
-            isAuthModalBusyRef.current = busy;
-          }}
-          onClose={() => {
-            navigateTo('/community');
-          }}
-          onSuccess={(profile, user) => {
-            setCurrentUser(user);
-            setBuilderProfile(profile);
-          }}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <JoinModal
+            key={`standalone-${joinModalMode}`}
+            isOpen={true}
+            initialMode={joinModalMode}
+            isStandaloneAppScreen={true}
+            onBrowseWebsite={() => {
+              navigateTo('/community');
+            }}
+            onAuthBusyChange={(busy) => {
+              isAuthModalBusyRef.current = busy;
+            }}
+            onClose={() => {
+              navigateTo('/community');
+            }}
+            onSuccess={(profile, user) => {
+              setCurrentUser(user);
+              setBuilderProfile(profile);
+            }}
+          />
+        </Suspense>
         <OfflineIndicator />
       </div>
     );
@@ -1053,7 +1116,7 @@ function BuildBudsApp() {
     }
 
     return (
-      <>
+      <Suspense fallback={<RouteLoadingFallback />}>
         <PublicCommunityPage
           currentUser={currentUser}
           builderProfile={builderProfile}
@@ -1072,7 +1135,7 @@ function BuildBudsApp() {
         />
         {publicAuthModalElement}
         <OfflineIndicator />
-      </>
+      </Suspense>
     );
   }
 
@@ -1173,52 +1236,66 @@ function BuildBudsApp() {
         onOpenGuidelines={() => setIsGuidelinesOpen(true)}
       />
 
-      {/* Interactive Modals */}
-      <ProjectDetailModal
-        project={activeProjectModal}
-        onClose={() => setActiveProjectModal(null)}
-      />
+      {/* Interactive Modals (Lazy-loaded on demand) */}
+      <Suspense fallback={null}>
+        {activeProjectModal && (
+          <ProjectDetailModal
+            project={activeProjectModal}
+            onClose={() => setActiveProjectModal(null)}
+          />
+        )}
 
-      {publicAuthModalElement}
+        {publicAuthModalElement}
 
-      <JoinModal
-        key={joinModalMode}
-        isOpen={isJoinModalOpen}
-        initialMode={joinModalMode}
-        onAuthBusyChange={(busy) => {
-          isAuthModalBusyRef.current = busy;
-        }}
-        onClose={() => {
-          setIsJoinModalOpen(false);
-        }}
-        onSuccess={(profile, user) => {
-          setCurrentUser(user);
-          setBuilderProfile(profile);
-          setIsJoinModalOpen(false);
-        }}
-      />
+        {isJoinModalOpen && (
+          <JoinModal
+            key={joinModalMode}
+            isOpen={true}
+            initialMode={joinModalMode}
+            onAuthBusyChange={(busy) => {
+              isAuthModalBusyRef.current = busy;
+            }}
+            onClose={() => {
+              setIsJoinModalOpen(false);
+            }}
+            onSuccess={(profile, user) => {
+              setCurrentUser(user);
+              setBuilderProfile(profile);
+              setIsJoinModalOpen(false);
+            }}
+          />
+        )}
 
-      <NewDiscussionModal
-        isOpen={isNewDiscussionOpen}
-        onClose={() => setIsNewDiscussionOpen(false)}
-        onSubmit={handleAddNewDiscussion}
-      />
+        {isNewDiscussionOpen && (
+          <NewDiscussionModal
+            isOpen={true}
+            onClose={() => setIsNewDiscussionOpen(false)}
+            onSubmit={handleAddNewDiscussion}
+          />
+        )}
 
-      <ChallengeJoinModal
-        challenge={activeChallengeModal}
-        onClose={() => setActiveChallengeModal(null)}
-      />
+        {activeChallengeModal && (
+          <ChallengeJoinModal
+            challenge={activeChallengeModal}
+            onClose={() => setActiveChallengeModal(null)}
+          />
+        )}
 
-      <GuidelinesModal
-        isOpen={isGuidelinesOpen}
-        onClose={() => setIsGuidelinesOpen(false)}
-      />
+        {isGuidelinesOpen && (
+          <GuidelinesModal
+            isOpen={true}
+            onClose={() => setIsGuidelinesOpen(false)}
+          />
+        )}
 
-      <ShareProjectModal
-        isOpen={isShareProjectOpen}
-        onClose={() => setIsShareProjectOpen(false)}
-        onAddProject={handleAddNewProject}
-      />
+        {isShareProjectOpen && (
+          <ShareProjectModal
+            isOpen={true}
+            onClose={() => setIsShareProjectOpen(false)}
+            onAddProject={handleAddNewProject}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

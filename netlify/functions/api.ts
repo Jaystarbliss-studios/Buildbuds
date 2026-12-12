@@ -165,10 +165,10 @@ export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => 
       },
       resAdapter
     );
-  } catch (err) {
+  } catch {
     statusCode = 500;
     responseBodyStr = JSON.stringify({
-      error: err instanceof Error ? err.message : 'Internal server error',
+      error: 'Internal server error',
     });
   }
 

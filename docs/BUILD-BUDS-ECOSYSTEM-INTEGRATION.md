@@ -22,7 +22,7 @@ Every server-to-server request (Build Buds → Jaystarbliss and Jaystarbliss →
 |---|---|---|
 | `X-JBS-API-Version` | Yes | `v1` |
 | `X-JBS-Service-Id` | Yes | Lowercase: `build-buds` (calls from Build Buds) or `jaystarbliss-studios` (calls from Jaystarbliss) |
-| `X-JBS-Key-Id` | Yes | Directional signing key identifier (`JBS_OUTBOUND_KEY_ID=bb-v1` / `JBS_INBOUND_KEY_ID=jbs-v1`) |
+| `X-JBS-Key-Id` | Yes | Directional signing key ID: `JBS_OUTBOUND_KEY_ID=jbs-bb-k1` (Build Buds → Jaystarbliss) / `JBS_INBOUND_WEBHOOK_KEY_ID=jbs-wh-k1` (Jaystarbliss → Build Buds webhooks) |
 | `X-JBS-Timestamp` | Yes | Unix epoch seconds as an integer string (e.g. `1765450000`) |
 | `X-JBS-Nonce` | Yes | Cryptographically random hex string (8–128 chars; recommended 16 bytes / 32 hex chars) |
 | `X-JBS-Signature` | Yes | `v1=<64-char-lowercase-hex>` (`HMAC-SHA256(secret, canonicalPayload)`) |
@@ -56,24 +56,46 @@ Webhooks also send `X-JBS-Event-Id` (matching `envelope.eventId`) and `X-JBS-Del
 - The **exact raw UTF-8 request body** hashed into `SHA256_OF_EXACT_RAW_BODY` must be transmitted byte-for-byte without re-serialization.
 - **Verification Requirements:**
   1. `X-JBS-API-Version === "v1"` and lowercase `X-JBS-Service-Id` matches the expected peer (`jaystarbliss-studios` on Build Buds inbound endpoints; `build-buds` on Jaystarbliss inbound endpoints).
-  2. `X-JBS-Key-Id` matches configured directional Key ID when `JBS_INBOUND_KEY_ID` is set.
+  2. **Directional & Slot-Matched Key ID Validation:**
+     - `X-JBS-Key-Id` must match the configured `primaryKeyId` (verified strictly with the primary secret) OR `previousKeyId` (verified strictly with the `*_PREVIOUS` secret). Unrecognized or mis-slotted key IDs/secrets are rejected before HMAC comparison.
   3. `|nowSeconds - timestamp| <= 300` (5-minute tolerance window).
-  4. `X-JBS-Signature` matches `^v1=[0-9a-f]{64}$` and passes constant-time comparison (`crypto.timingSafeEqual`) against `JBS_INTEGRATION_HMAC_SECRET` (primary) and `JBS_INTEGRATION_HMAC_SECRET_PREVIOUS` (zero-downtime rotation).
-  5. **Persistent Atomic Replay Protection:** Nonce is atomically consumed in Firestore (`integrationReplayNonces/{namespace}_{nonce}` using precondition `exists == false`) in addition to an in-memory fast cache. Duplicate nonces within the window return `401`.
+  4. `X-JBS-Signature` matches `^v1=[0-9a-f]{64}$` and passes constant-time comparison (`crypto.timingSafeEqual`).
+  5. **Persistent Atomic Replay Protection:** Nonce is atomically consumed in Firestore (`integrationReplayNonces/{namespace}_{nonce}` using precondition `exists == false`) in addition to an in-memory fast cache. Duplicate nonces within the window return `401`, even during secret rotation.
+  6. **Webhook Event ID Parity:** Build Buds verifies the 6-line webhook signature against `X-JBS-Event-Id` and rejects (`400`) if `X-JBS-Event-Id !== envelope.eventId`. `X-JBS-Delivery-Id` is validated as present and logged for traceability.
 
-### Canonical Test Vector (Shared Across Both Repositories)
+### Directional Credential Mapping
 
-- **Secret:** `jbs-v1-test-vector-secret-2026`
-- **Service ID:** `build-buds`
-- **Key ID:** `bb-v1`
-- **Timestamp:** `1765450000`
-- **Nonce:** `0123456789abcdef0123456789abcdef`
-- **Method:** `POST`
-- **Path:** `/api/v1/integrations/build-buds/students/authorize-post`
-- **Raw Body:** `{"jaystarblissStudentId":"stu_001","buildBudsUid":"jbs_uid_001","action":"publish_post"}`
-- **Body SHA-256:** `SHA256(Raw Body)`
-- **Canonical String:** `POST\n/api/v1/integrations/build-buds/students/authorize-post\n1765450000\n0123456789abcdef0123456789abcdef\n<bodySha256>\nbuild-buds\nbb-v1`
-- **Signature:** `v1=<HMAC-SHA256("jbs-v1-test-vector-secret-2026", Canonical String)>` (lowercase hex)
+| Direction | Build Buds Variable | Jaystarbliss Variable | Default Key ID |
+|---|---|---|---|
+| Build Buds → Jaystarbliss (Service API) | `JBS_OUTBOUND_HMAC_SECRET` / `JBS_OUTBOUND_KEY_ID` | `BUILD_BUDS_API_KEY` / `BUILD_BUDS_KEY_ID` | `jbs-bb-k1` |
+| Build Buds → Jaystarbliss (Previous Slot) | `JBS_OUTBOUND_HMAC_SECRET_PREVIOUS` / `JBS_OUTBOUND_KEY_ID_PREVIOUS` | `BUILD_BUDS_API_KEY_PREVIOUS` / `BUILD_BUDS_KEY_ID_PREVIOUS` | — |
+| Jaystarbliss → Build Buds (Webhooks) | `JBS_INBOUND_WEBHOOK_HMAC_SECRET` / `JBS_INBOUND_WEBHOOK_KEY_ID` | `BUILD_BUDS_WEBHOOK_SECRET` / `BUILD_BUDS_WEBHOOK_KEY_ID` | `jbs-wh-k1` |
+| Jaystarbliss → Build Buds (Previous Slot) | `JBS_INBOUND_WEBHOOK_HMAC_SECRET_PREVIOUS` / `JBS_INBOUND_WEBHOOK_KEY_ID_PREVIOUS` | `BUILD_BUDS_WEBHOOK_SECRET_PREVIOUS` / `BUILD_BUDS_WEBHOOK_KEY_ID_PREVIOUS` | — |
+| Independent SSO State Signing | `JBS_SSO_STATE_SECRET` | *(Build Buds server-only)* | — |
+
+### Canonical Test Vectors (Shared Across Both Repositories)
+
+- **Service-Request Vector:**
+  - **Secret:** `jbs-v1-test-vector-secret-2026`
+  - **Service ID:** `build-buds`
+  - **Key ID:** `jbs-bb-k1`
+  - **Timestamp:** `1765450000`
+  - **Nonce:** `0123456789abcdef0123456789abcdef`
+  - **Method:** `POST`
+  - **Path:** `/api/v1/integrations/build-buds/students/authorize-post`
+  - **Raw Body:** `{"jaystarblissStudentId":"stu_001","buildBudsUid":"jbs_uid_001","action":"publish_post"}`
+  - **Canonical String:** `POST\n/api/v1/integrations/build-buds/students/authorize-post\n1765450000\n0123456789abcdef0123456789abcdef\n<SHA256(Raw Body)>\nbuild-buds\njbs-bb-k1`
+  - **Signature:** `v1=<HMAC-SHA256("jbs-v1-test-vector-secret-2026", Canonical String)>` (lowercase hex)
+- **Webhook Vector:**
+  - **Secret:** `jbs-wh-v1-test-vector-secret-2026`
+  - **Service ID:** `jaystarbliss-studios`
+  - **Key ID:** `jbs-wh-k1`
+  - **Event ID:** `evt_vector_001`
+  - **Delivery ID:** `deliv_vector_001`
+  - **Timestamp:** `1765450000`
+  - **Nonce:** `fedcba9876543210fedcba9876543210`
+  - **Canonical String:** `1765450000\nfedcba9876543210fedcba9876543210\nevt_vector_001\njaystarbliss-studios\njbs-wh-k1\n<SHA256(Raw Webhook Body)>`
+  - **Signature:** `v1=<HMAC-SHA256("jbs-wh-v1-test-vector-secret-2026", Canonical String)>` (lowercase hex)
 
 ---
 

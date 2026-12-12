@@ -9,11 +9,14 @@ export const JAYSTARBLISS_SERVICE_ID = 'jaystarbliss-studios';
 export const DEFAULT_TIMESTAMP_SKEW_SECONDS = 300; // 5-minute replay window
 export const DEFAULT_PRODUCTION_ORIGIN = 'https://buildbuds.jaystarblissstudios.com';
 
-// Canonical V1.1 shared HMAC test vector — Service Requests (7-line payload + v1=<hex>)
+export const DEFAULT_OUTBOUND_KEY_ID = 'jbs-bb-k1';
+export const DEFAULT_INBOUND_WEBHOOK_KEY_ID = 'jbs-wh-k1';
+
+// Canonical V1.1 shared HMAC test vector — Outbound Service Requests (7-line payload + v1=<hex>)
 export const CANONICAL_HMAC_TEST_VECTOR = {
   secret: 'jbs-v1-test-vector-secret-2026',
   serviceId: BUILD_BUDS_SERVICE_ID,
-  keyId: 'bb-v1',
+  keyId: DEFAULT_OUTBOUND_KEY_ID,
   timestamp: '1765450000',
   nonce: '0123456789abcdef0123456789abcdef',
   method: 'POST',
@@ -21,11 +24,11 @@ export const CANONICAL_HMAC_TEST_VECTOR = {
   rawBody: '{"jaystarblissStudentId":"stu_001","buildBudsUid":"jbs_uid_001","action":"publish_post"}',
 } as const;
 
-// Canonical V1.1 shared HMAC test vector — Dedicated Webhooks (6-line payload + v1=<hex>)
+// Canonical V1.1 shared HMAC test vector — Dedicated Inbound Webhooks (6-line payload + v1=<hex>)
 export const CANONICAL_WEBHOOK_TEST_VECTOR = {
-  secret: 'jbs-v1-test-vector-secret-2026',
+  secret: 'jbs-v1-webhook-vector-secret-2026',
   serviceId: JAYSTARBLISS_SERVICE_ID,
-  keyId: 'jbs-v1',
+  keyId: DEFAULT_INBOUND_WEBHOOK_KEY_ID,
   timestamp: '1765450000',
   nonce: 'fedcba9876543210fedcba9876543210',
   eventId: 'evt_vector_school_001',
@@ -49,27 +52,79 @@ export function getBuildBudsServiceId(): string {
   );
 }
 
+export interface DirectionalHmacConfig {
+  primarySecret: string;
+  previousSecret: string;
+  primaryKeyId: string;
+  previousKeyId: string;
+}
+
+/**
+ * Outbound Build Buds -> Jaystarbliss service-request credentials.
+ * Never falls back to inbound webhook credentials.
+ */
+export function getOutboundHmacConfig(): DirectionalHmacConfig {
+  return {
+    primarySecret: (process.env.JBS_OUTBOUND_HMAC_SECRET || '').trim(),
+    previousSecret: (process.env.JBS_OUTBOUND_HMAC_SECRET_PREVIOUS || '').trim(),
+    primaryKeyId: (process.env.JBS_OUTBOUND_KEY_ID || DEFAULT_OUTBOUND_KEY_ID).trim() || DEFAULT_OUTBOUND_KEY_ID,
+    previousKeyId: (process.env.JBS_OUTBOUND_KEY_ID_PREVIOUS || '').trim(),
+  };
+}
+
+/**
+ * Inbound Jaystarbliss -> Build Buds webhook verification credentials.
+ * Never falls back to outbound service-request credentials.
+ */
+export function getInboundWebhookHmacConfig(): DirectionalHmacConfig {
+  return {
+    primarySecret: (process.env.JBS_INBOUND_WEBHOOK_HMAC_SECRET || '').trim(),
+    previousSecret: (process.env.JBS_INBOUND_WEBHOOK_HMAC_SECRET_PREVIOUS || '').trim(),
+    primaryKeyId:
+      (process.env.JBS_INBOUND_WEBHOOK_KEY_ID || DEFAULT_INBOUND_WEBHOOK_KEY_ID).trim() ||
+      DEFAULT_INBOUND_WEBHOOK_KEY_ID,
+    previousKeyId: (process.env.JBS_INBOUND_WEBHOOK_KEY_ID_PREVIOUS || '').trim(),
+  };
+}
+
+/**
+ * Inbound Jaystarbliss -> Build Buds service-request verification credentials
+ * (e.g. community-statistics). Supports optional JBS_INBOUND_SERVICE_* overrides
+ * or uses the Jaystarbliss->BuildBuds inbound webhook credential set; never falls
+ * back to outbound credentials.
+ */
+export function getInboundServiceHmacConfig(): DirectionalHmacConfig {
+  const webhookCfg = getInboundWebhookHmacConfig();
+  return {
+    primarySecret: (
+      process.env.JBS_INBOUND_SERVICE_HMAC_SECRET || webhookCfg.primarySecret
+    ).trim(),
+    previousSecret: (
+      process.env.JBS_INBOUND_SERVICE_HMAC_SECRET_PREVIOUS || webhookCfg.previousSecret
+    ).trim(),
+    primaryKeyId: (
+      process.env.JBS_INBOUND_SERVICE_KEY_ID || webhookCfg.primaryKeyId
+    ).trim() || DEFAULT_INBOUND_WEBHOOK_KEY_ID,
+    previousKeyId: (
+      process.env.JBS_INBOUND_SERVICE_KEY_ID_PREVIOUS || webhookCfg.previousKeyId
+    ).trim(),
+  };
+}
+
 export function getOutboundKeyId(): string {
-  return (
-    (process.env.JBS_OUTBOUND_KEY_ID || process.env.JBS_INTEGRATION_KEY_ID || 'bb-v1').trim() ||
-    'bb-v1'
-  );
+  return getOutboundHmacConfig().primaryKeyId;
+}
+
+export function getInboundWebhookKeyId(): string {
+  return getInboundWebhookHmacConfig().primaryKeyId;
 }
 
 export function getExplicitInboundExpectedKeyId(): string {
-  return (
-    process.env.JBS_INBOUND_KEY_ID ||
-    process.env.JBS_INBOUND_WEBHOOK_KEY_ID ||
-    ''
-  ).trim();
+  return getInboundWebhookHmacConfig().primaryKeyId;
 }
 
 export function getInboundKeyIdDisplay(): string {
-  return (
-    process.env.JBS_INBOUND_KEY_ID ||
-    process.env.JBS_INBOUND_WEBHOOK_KEY_ID ||
-    'jbs-v1'
-  ).trim();
+  return getInboundWebhookHmacConfig().primaryKeyId;
 }
 
 export function computeBodySha256(rawBody: string | Buffer): string {
@@ -326,16 +381,18 @@ export interface HmacVerificationResult {
 
 function verifyCommonHmacHeaders(params: {
   headers: Record<string, string | string[] | undefined>;
+  direction: 'inbound_webhook' | 'inbound_service';
   expectedServiceId?: string;
   expectedKeyId?: string;
+  previousKeyId?: string;
   primarySecret?: string;
   previousSecret?: string;
   maxSkewSeconds?: number;
   nowSeconds?: number;
 }): {
   ok: true;
-  primary: string;
-  previous: string;
+  selectedSecret: string;
+  usedPreviousSecret: boolean;
   versionHeader: string;
   serviceIdHeader: string;
   keyIdHeader: string;
@@ -346,17 +403,26 @@ function verifyCommonHmacHeaders(params: {
   nowSec: number;
   maxSkew: number;
 } | { ok: false; error: string } {
-  const primary = (params.primarySecret ?? process.env.JBS_INTEGRATION_HMAC_SECRET ?? '').trim();
+  const envCfg =
+    params.direction === 'inbound_webhook'
+      ? getInboundWebhookHmacConfig()
+      : getInboundServiceHmacConfig();
+  const primary = (params.primarySecret ?? envCfg.primarySecret).trim();
   const previous = (
-    params.previousSecret ??
-    process.env.JBS_INTEGRATION_HMAC_SECRET_PREVIOUS ??
-    ''
+    params.previousSecret ?? (params.primarySecret !== undefined ? '' : envCfg.previousSecret)
+  ).trim();
+  const expectedPrimaryKeyId = (params.expectedKeyId ?? envCfg.primaryKeyId).trim();
+  const expectedPreviousKeyId = (
+    params.previousKeyId ?? (params.primarySecret !== undefined ? '' : envCfg.previousKeyId)
   ).trim();
 
   if (!primary) {
     return {
       ok: false,
-      error: 'Integration HMAC signing secret is not configured on this server.',
+      error:
+        params.direction === 'inbound_webhook'
+          ? 'Inbound webhook HMAC secret (JBS_INBOUND_WEBHOOK_HMAC_SECRET) is not configured on this server.'
+          : 'Inbound service HMAC secret is not configured on this server.',
     };
   }
 
@@ -399,11 +465,27 @@ function verifyCommonHmacHeaders(params: {
     };
   }
 
-  const expectedKey = (params.expectedKeyId ?? getExplicitInboundExpectedKeyId()).trim();
-  if (expectedKey && keyIdHeader !== expectedKey) {
+  // Match incoming X-JBS-Key-Id strictly to its exact key slot before HMAC comparison
+  let selectedSecret = '';
+  let usedPreviousSecret = false;
+  if (expectedPrimaryKeyId && keyIdHeader === expectedPrimaryKeyId) {
+    selectedSecret = primary;
+    usedPreviousSecret = false;
+  } else if (expectedPreviousKeyId && keyIdHeader === expectedPreviousKeyId) {
+    if (!previous) {
+      return {
+        ok: false,
+        error: `Previous X-JBS-Key-Id "${keyIdHeader}" was presented, but the corresponding previous HMAC secret is not configured.`,
+      };
+    }
+    selectedSecret = previous;
+    usedPreviousSecret = true;
+  } else {
     return {
       ok: false,
-      error: `Unauthorized X-JBS-Key-Id "${keyIdHeader}". Expected "${expectedKey}".`,
+      error: `Unauthorized X-JBS-Key-Id "${keyIdHeader}". Expected "${expectedPrimaryKeyId}"${
+        expectedPreviousKeyId ? ` or "${expectedPreviousKeyId}"` : ''
+      }.`,
     };
   }
 
@@ -434,8 +516,8 @@ function verifyCommonHmacHeaders(params: {
 
   return {
     ok: true,
-    primary,
-    previous,
+    selectedSecret,
+    usedPreviousSecret,
     versionHeader,
     serviceIdHeader,
     keyIdHeader,
@@ -458,6 +540,7 @@ export function verifyServiceRequestSignature(params: {
   rawBody: string;
   expectedServiceId?: string;
   expectedKeyId?: string;
+  previousKeyId?: string;
   primarySecret?: string;
   previousSecret?: string;
   maxSkewSeconds?: number;
@@ -465,7 +548,10 @@ export function verifyServiceRequestSignature(params: {
   replayNamespace?: string;
   skipReplayCheck?: boolean;
 }): HmacVerificationResult {
-  const common = verifyCommonHmacHeaders(params);
+  const common = verifyCommonHmacHeaders({
+    ...params,
+    direction: 'inbound_service',
+  });
   if (!common.ok) {
     return { valid: false, error: common.error };
   }
@@ -481,19 +567,8 @@ export function verifyServiceRequestSignature(params: {
     keyId: common.keyIdHeader,
   });
 
-  const expectedPrimary = formatV1Signature(computeHmacSha256Hex(canonical, common.primary));
-  let matched = safeTimingEqualHex(common.signatureHeader, expectedPrimary);
-  let usedPreviousSecret = false;
-
-  if (!matched && common.previous) {
-    const expectedPrevious = formatV1Signature(computeHmacSha256Hex(canonical, common.previous));
-    if (safeTimingEqualHex(common.signatureHeader, expectedPrevious)) {
-      matched = true;
-      usedPreviousSecret = true;
-    }
-  }
-
-  if (!matched) {
+  const expectedSignature = formatV1Signature(computeHmacSha256Hex(canonical, common.selectedSecret));
+  if (!safeTimingEqualHex(common.signatureHeader, expectedSignature)) {
     return { valid: false, error: 'Invalid HMAC signature.' };
   }
 
@@ -516,7 +591,7 @@ export function verifyServiceRequestSignature(params: {
     valid: true,
     serviceId: common.serviceIdHeader,
     keyId: common.keyIdHeader,
-    usedPreviousSecret,
+    usedPreviousSecret: common.usedPreviousSecret,
     nonce: common.nonceHeader,
     timestamp: common.parsedTs,
   };
@@ -531,6 +606,7 @@ export function verifyWebhookSignature(params: {
   rawBody: string;
   expectedServiceId?: string;
   expectedKeyId?: string;
+  previousKeyId?: string;
   expectedEventId?: string;
   primarySecret?: string;
   previousSecret?: string;
@@ -539,7 +615,10 @@ export function verifyWebhookSignature(params: {
   replayNamespace?: string;
   skipReplayCheck?: boolean;
 }): HmacVerificationResult {
-  const common = verifyCommonHmacHeaders(params);
+  const common = verifyCommonHmacHeaders({
+    ...params,
+    direction: 'inbound_webhook',
+  });
   if (!common.ok) {
     return { valid: false, error: common.error };
   }
@@ -570,19 +649,8 @@ export function verifyWebhookSignature(params: {
     bodySha256,
   });
 
-  const expectedPrimary = formatV1Signature(computeHmacSha256Hex(canonical, common.primary));
-  let matched = safeTimingEqualHex(common.signatureHeader, expectedPrimary);
-  let usedPreviousSecret = false;
-
-  if (!matched && common.previous) {
-    const expectedPrevious = formatV1Signature(computeHmacSha256Hex(canonical, common.previous));
-    if (safeTimingEqualHex(common.signatureHeader, expectedPrevious)) {
-      matched = true;
-      usedPreviousSecret = true;
-    }
-  }
-
-  if (!matched) {
+  const expectedSignature = formatV1Signature(computeHmacSha256Hex(canonical, common.selectedSecret));
+  if (!safeTimingEqualHex(common.signatureHeader, expectedSignature)) {
     return { valid: false, error: 'Invalid webhook HMAC signature.' };
   }
 
@@ -605,7 +673,7 @@ export function verifyWebhookSignature(params: {
     valid: true,
     serviceId: common.serviceIdHeader,
     keyId: common.keyIdHeader,
-    usedPreviousSecret,
+    usedPreviousSecret: common.usedPreviousSecret,
     nonce: common.nonceHeader,
     timestamp: common.parsedTs,
     eventId: eventIdHeader,
@@ -678,6 +746,7 @@ export async function verifyServiceRequestSignaturePersistent(params: {
   rawBody: string;
   expectedServiceId?: string;
   expectedKeyId?: string;
+  previousKeyId?: string;
   primarySecret?: string;
   previousSecret?: string;
   maxSkewSeconds?: number;
@@ -706,6 +775,7 @@ export async function verifyWebhookSignaturePersistent(params: {
   rawBody: string;
   expectedServiceId?: string;
   expectedKeyId?: string;
+  previousKeyId?: string;
   expectedEventId?: string;
   primarySecret?: string;
   previousSecret?: string;
@@ -898,13 +968,16 @@ export interface SignedSsoStatePayload {
   exp: number;
 }
 
+export function isSsoStateSecretConfigured(): boolean {
+  return Boolean((process.env.JBS_SSO_STATE_SECRET || '').trim());
+}
+
 function getSsoStateSecret(): string {
-  const secret = (
-    process.env.JBS_SSO_STATE_SECRET ||
-    process.env.JBS_INTEGRATION_HMAC_SECRET ||
-    ''
-  ).trim();
+  const secret = (process.env.JBS_SSO_STATE_SECRET || '').trim();
   if (secret) return secret;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JBS_SSO_STATE_SECRET must be configured independently in production.');
+  }
   return 'dev-ephemeral-sso-state-secret-do-not-use-in-prod';
 }
 
@@ -942,7 +1015,15 @@ export function verifySignedSsoStateToken(
     return { valid: false, error: 'Malformed SSO state parameter.' };
   }
   const [encoded, sig] = parts;
-  const secret = options?.secret || getSsoStateSecret();
+  let secret = '';
+  try {
+    secret = options?.secret || getSsoStateSecret();
+  } catch {
+    return {
+      valid: false,
+      error: 'SSO state signing secret (JBS_SSO_STATE_SECRET) is not configured on this server.',
+    };
+  }
   const expectedSig = computeHmacSha256Hex(encoded, secret);
   if (!safeTimingEqualHex(sig, expectedSig)) {
     return { valid: false, error: 'Invalid SSO state signature.' };

@@ -148,10 +148,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   const cfg = getJaystarblissConfigState();
-  if (!cfg.configured) {
+  if (!cfg.ssoConfigured) {
     return res.status(503).json({
       error:
-        'Jaystarbliss Studios SSO backend is not yet configured (missing JBS_INTEGRATION_API_BASE_URL or JBS_INTEGRATION_HMAC_SECRET).',
+        'Jaystarbliss Studios SSO backend is not yet configured (missing JBS_INTEGRATION_API_BASE_URL, JBS_OUTBOUND_HMAC_SECRET, or JBS_SSO_STATE_SECRET).',
     });
   }
 

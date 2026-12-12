@@ -190,8 +190,14 @@ import {
 import { toggleMessageReaction } from '../utils/communityLogic.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { MemberProfileModal, type MemberFlagDetails } from './MemberProfileModal.tsx';
-import { FeedbackCenterModal } from './FeedbackCenterModal.tsx';
-import { AdminControlCenterModal, type AdminCenterTab } from './AdminControlCenterModal.tsx';
+import type { AdminCenterTab } from './AdminControlCenterModal.tsx';
+
+const FeedbackCenterModal = React.lazy(() =>
+  import('./FeedbackCenterModal.tsx').then((m) => ({ default: m.FeedbackCenterModal }))
+);
+const AdminControlCenterModal = React.lazy(() =>
+  import('./AdminControlCenterModal.tsx').then((m) => ({ default: m.AdminControlCenterModal }))
+);
 import {
   buildPublicMemberProfileSummary,
   type PublicMemberProfileSummary,
@@ -9897,10 +9903,11 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         variant="dark"
       />
 
-      {/* Spacious, Minimalistic Admin & Moderator Control Center Modal */}
-      {isModeratorAnywhere && (
-        <AdminControlCenterModal
-          isOpen={showAdminDrawer}
+      {/* Spacious, Minimalistic Admin & Moderator Control Center Modal (Lazy-loaded) */}
+      {isModeratorAnywhere && showAdminDrawer && (
+        <React.Suspense fallback={null}>
+          <AdminControlCenterModal
+            isOpen={showAdminDrawer}
           onClose={() => setShowAdminDrawer(false)}
           activeTab={adminTab}
           onChangeTab={(nextTab) => setAdminTab(nextTab)}
@@ -9996,16 +10003,21 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
           globalSettings={globalSettings}
           onUpdateGlobalSettings={handleUpdateGlobalSettings}
         />
+        </React.Suspense>
       )}
 
       {/* Feature Suggestions & Feedback Centre Modal */}
-      <FeedbackCenterModal
-        isOpen={showFeedbackModal}
-        onClose={() => setShowFeedbackModal(false)}
-        authorProfile={builderProfile}
-        onOpenAuthModal={(mode) => onOpenAuthModal(mode === 'signup' ? 'join' : 'signin')}
-        variant="dark"
-      />
+      {showFeedbackModal && (
+        <React.Suspense fallback={null}>
+          <FeedbackCenterModal
+            isOpen={showFeedbackModal}
+            onClose={() => setShowFeedbackModal(false)}
+            authorProfile={builderProfile}
+            onOpenAuthModal={(mode) => onOpenAuthModal(mode === 'signup' ? 'join' : 'signin')}
+            variant="dark"
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 };

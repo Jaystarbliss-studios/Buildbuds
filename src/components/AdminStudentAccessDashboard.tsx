@@ -730,7 +730,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
         message:
           res.emailStatus === 'sent'
             ? `Email notification sent to ${req.email}!`
-            : `Email delivery status: ${res.emailStatus} (${res.emailError || 'Check RESEND_API_KEY'})`,
+            : `Email delivery status: ${res.emailStatus} (${res.emailError || 'Check server email delivery settings'})`,
       });
     } catch (err) {
       setFeedbackBanner({

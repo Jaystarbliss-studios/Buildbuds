@@ -3,10 +3,10 @@ import {
   BUILD_BUDS_SERVICE_ID,
   ECOSYSTEM_API_VERSION,
   getBuildBudsServiceId,
-  getExplicitInboundExpectedKeyId,
-  getInboundKeyIdDisplay,
-  getOutboundKeyId,
+  getInboundWebhookHmacConfig,
+  getOutboundHmacConfig,
   isSecureHttpsUrl,
+  isSsoStateSecretConfigured,
   signServiceRequest,
 } from './ecosystemSecurity.ts';
 import {
@@ -129,9 +129,14 @@ export async function recordIntegrationFailureCounter(params: {
 
 export interface JaystarblissConfigState {
   configured: boolean;
+  outboundConfigured: boolean;
+  inboundWebhookConfigured: boolean;
   serviceId: string;
   outboundKeyId: string;
+  outboundKeyIdPrevious: string;
   inboundKeyId: string;
+  inboundWebhookKeyId: string;
+  inboundWebhookKeyIdPrevious: string;
   inboundKeyIdStrict: boolean;
   outboundKeyConfigured: boolean;
   inboundKeyConfigured: boolean;
@@ -139,17 +144,19 @@ export interface JaystarblissConfigState {
   baseHost: string | null;
   hmacSecretConfigured: boolean;
   rotationSecretConfigured: boolean;
+  outboundRotationConfigured: boolean;
+  inboundWebhookRotationConfigured: boolean;
+  ssoStateSecretConfigured: boolean;
   ssoAuthorizeUrl: string;
   ssoConfigured: boolean;
 }
 
 export function getJaystarblissConfigState(): JaystarblissConfigState {
   const rawBaseUrl = (process.env.JBS_INTEGRATION_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  const hmacSecret = (process.env.JBS_INTEGRATION_HMAC_SECRET || '').trim();
-  const prevSecret = (process.env.JBS_INTEGRATION_HMAC_SECRET_PREVIOUS || '').trim();
-  const outboundKeyId = getOutboundKeyId();
-  const explicitInboundKey = getExplicitInboundExpectedKeyId();
-  const inboundKeyId = getInboundKeyIdDisplay();
+  const outboundCfg = getOutboundHmacConfig();
+  const inboundCfg = getInboundWebhookHmacConfig();
+  const ssoStateSecretConfigured = isSsoStateSecretConfigured();
+
   // Canonical V1.1 Jaystarbliss SSO portal handoff page
   const ssoAuthorizeUrl = (
     process.env.JBS_SSO_AUTHORIZE_URL ||
@@ -166,21 +173,36 @@ export function getJaystarblissConfigState(): JaystarblissConfigState {
     }
   }
 
-  const configured = validBaseUrl && Boolean(hmacSecret);
-  const ssoConfigured = configured && Boolean(ssoAuthorizeUrl && isSecureHttpsUrl(ssoAuthorizeUrl, true));
+  const outboundKeyConfigured = Boolean(outboundCfg.primarySecret && outboundCfg.primaryKeyId);
+  const inboundKeyConfigured = Boolean(inboundCfg.primarySecret && inboundCfg.primaryKeyId);
+  const outboundConfigured = validBaseUrl && outboundKeyConfigured;
+  const inboundWebhookConfigured = inboundKeyConfigured;
+  const configured = outboundConfigured && inboundWebhookConfigured;
+  const ssoConfigured =
+    outboundConfigured &&
+    ssoStateSecretConfigured &&
+    Boolean(ssoAuthorizeUrl && isSecureHttpsUrl(ssoAuthorizeUrl, true));
 
   return {
     configured,
+    outboundConfigured,
+    inboundWebhookConfigured,
     serviceId: getBuildBudsServiceId(),
-    outboundKeyId,
-    inboundKeyId,
-    inboundKeyIdStrict: Boolean(explicitInboundKey),
-    outboundKeyConfigured: Boolean(hmacSecret && outboundKeyId),
-    inboundKeyConfigured: Boolean(hmacSecret && (explicitInboundKey || inboundKeyId)),
+    outboundKeyId: outboundCfg.primaryKeyId,
+    outboundKeyIdPrevious: outboundCfg.previousKeyId,
+    inboundKeyId: inboundCfg.primaryKeyId,
+    inboundWebhookKeyId: inboundCfg.primaryKeyId,
+    inboundWebhookKeyIdPrevious: inboundCfg.previousKeyId,
+    inboundKeyIdStrict: true,
+    outboundKeyConfigured,
+    inboundKeyConfigured,
     baseUrl: validBaseUrl ? rawBaseUrl : '',
     baseHost,
-    hmacSecretConfigured: Boolean(hmacSecret),
-    rotationSecretConfigured: Boolean(prevSecret),
+    hmacSecretConfigured: outboundKeyConfigured && inboundKeyConfigured,
+    rotationSecretConfigured: Boolean(outboundCfg.previousSecret || inboundCfg.previousSecret),
+    outboundRotationConfigured: Boolean(outboundCfg.previousSecret && outboundCfg.previousKeyId),
+    inboundWebhookRotationConfigured: Boolean(inboundCfg.previousSecret && inboundCfg.previousKeyId),
+    ssoStateSecretConfigured,
     ssoAuthorizeUrl,
     ssoConfigured,
   };
@@ -213,18 +235,19 @@ export async function jaystarblissSignedRequest<T>(params: {
   fetchImpl?: typeof fetch;
 }): Promise<JaystarblissApiResult<T>> {
   const cfg = getJaystarblissConfigState();
-  if (!cfg.configured) {
+  const outboundCfg = getOutboundHmacConfig();
+  if (!cfg.outboundConfigured || !outboundCfg.primarySecret) {
     return {
       ok: false,
       status: 503,
       notConfigured: true,
       retriesUsed: 0,
       error:
-        'Jaystarbliss Studios Integration API is not yet configured (missing JBS_INTEGRATION_API_BASE_URL or JBS_INTEGRATION_HMAC_SECRET).',
+        'Jaystarbliss Studios Outbound Integration API is not yet configured (missing JBS_INTEGRATION_API_BASE_URL or JBS_OUTBOUND_HMAC_SECRET).',
     };
   }
 
-  const secret = (process.env.JBS_INTEGRATION_HMAC_SECRET || '').trim();
+  const secret = outboundCfg.primarySecret;
   const maxRetries = Math.min(Math.max(params.maxRetries ?? 2, 0), 3);
   const timeoutMs = params.timeoutMs ?? 10_000;
   const fetcher = params.fetchImpl || fetch;

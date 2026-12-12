@@ -161,11 +161,11 @@ export const AdminEcosystemPanel: React.FC<AdminEcosystemPanelProps> = ({
             <div className="text-xs font-bold text-white">
               {connection?.ssoConfigured
                 ? `Configured (${connection.serviceId || 'build-buds'})`
-                : 'Waiting for JBS API URL & Secret'}
+                : 'Waiting for Directional JBS Keys / SSO Secret'}
             </div>
             <div className="text-[11px] text-white/45">
-              Keys: Out <span className="font-mono">{connection?.outboundKeyId || 'bb-v1'}</span> •
-              In <span className="font-mono">{connection?.inboundKeyId || 'jbs-v1'}</span>
+              Keys: Out <span className="font-mono">{connection?.outboundKeyId || 'jbs-bb-k1'}</span> •
+              In <span className="font-mono">{connection?.inboundKeyId || 'jbs-wh-k1'}</span>
               {connection?.inboundKeyIdStrict ? ' (strict)' : ''}
             </div>
             <div className="text-[11px] text-white/45 truncate">

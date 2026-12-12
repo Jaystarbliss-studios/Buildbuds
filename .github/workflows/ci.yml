@@ -5,23 +5,24 @@ on:
     branches:
       - main
       - fix/jaystarbliss-integration-security
+      - fix/netlify-production-readiness
   pull_request:
     branches:
       - main
 
 jobs:
   verify:
-    name: Typecheck, Integration Tests, Firestore Rules & Build
+    name: Typecheck, Ecosystem Tests, Firestore Rules & Build
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24.24.0
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24.24.0'
           cache: 'npm'
 
       - name: Set up Java 21 (for Firebase Firestore Emulator)
@@ -30,16 +31,19 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install dependencies
+      - name: Install dependencies (strict lockfile)
         run: npm ci
 
       - name: TypeScript lint (tsc --noEmit)
         run: npm run lint
 
-      - name: Run integration & domain unit tests
+      - name: Run full test suite
         run: npm test
 
-      - name: Install Firebase CLI & run Firestore Rules Emulator Suite (8 Role Tiers)
+      - name: Run ecosystem integration test suite
+        run: npm run test:ecosystem
+
+      - name: Install Firebase CLI & run Firestore Rules Emulator Suite
         run: |
           npm install -g firebase-tools
           firebase emulators:exec --project buildbuds-rules-test --only firestore "npm run test:rules"

@@ -49,11 +49,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       action: 'sso_start',
       status: 'not_configured',
       httpStatus: 503,
-      message: 'Jaystarbliss SSO requested before JBS_SSO_AUTHORIZE_URL / HMAC secret configured.',
+      message:
+        'Jaystarbliss SSO requested before JBS_INTEGRATION_API_BASE_URL, JBS_OUTBOUND_HMAC_SECRET, or JBS_SSO_STATE_SECRET configured.',
     });
     return res.status(503).json({
       error:
-        'Jaystarbliss Studios SSO is awaiting external configuration (JBS_INTEGRATION_API_BASE_URL and JBS_INTEGRATION_HMAC_SECRET).',
+        'Jaystarbliss Studios SSO is awaiting external configuration (JBS_INTEGRATION_API_BASE_URL, JBS_OUTBOUND_HMAC_SECRET, and JBS_SSO_STATE_SECRET).',
       configured: false,
     });
   }
