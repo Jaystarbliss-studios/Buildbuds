@@ -20,21 +20,6 @@ import communityStatisticsHandler from '../../api/v1/integrations/jaystarbliss/c
 import webhooksHandler from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
 import healthHandler from '../../api/v1/integrations/jaystarbliss/health.ts';
 
-interface NetlifyEvent {
-  httpMethod: string;
-  path: string;
-  headers: Record<string, string | undefined>;
-  queryStringParameters?: Record<string, string | undefined> | null;
-  body?: string | null;
-  isBase64Encoded?: boolean;
-}
-
-interface NetlifyResponse {
-  statusCode: number;
-  headers: Record<string, string>;
-  body: string;
-}
-
 type ApiResponseLike = {
   status: (code: number) => ApiResponseLike;
   json: (payload: unknown) => void;
@@ -87,43 +72,53 @@ function resolveApiRouteKey(eventPath: string): string {
   return normalized;
 }
 
-export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => {
-  const routeKey = resolveApiRouteKey(event.path);
+// Netlify Functions v2 (Web Request -> Response) removes the legacy 4KB AWS Lambda env var limit.
+export default async function apiFunction(req: Request): Promise<Response> {
+  const parsedUrl = new URL(req.url);
+  const routeKey = resolveApiRouteKey(parsedUrl.pathname);
   const routeHandler = ROUTES[routeKey];
 
   if (!routeHandler) {
-    return {
-      statusCode: 404,
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      },
-      body: JSON.stringify({ error: `API route not found: /api/${routeKey}` }),
-    };
+    return new Response(
+      JSON.stringify({ error: `API route not found: /api/${routeKey}` }),
+      {
+        status: 404,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      }
+    );
   }
 
+  const method = (req.method || 'GET').toUpperCase();
   let parsedBody: unknown = RAW_BODY_ROUTES.has(routeKey) ? '' : {};
-  if (event.body) {
-    const rawBody = event.isBase64Encoded
-      ? Buffer.from(event.body, 'base64').toString('utf8')
-      : event.body;
-    if (RAW_BODY_ROUTES.has(routeKey)) {
-      parsedBody = rawBody;
-    } else {
-      try {
-        parsedBody = JSON.parse(rawBody);
-      } catch {
+  if (method !== 'GET' && method !== 'HEAD') {
+    const rawBody = await req.text();
+    if (rawBody) {
+      if (RAW_BODY_ROUTES.has(routeKey)) {
         parsedBody = rawBody;
+      } else {
+        try {
+          parsedBody = JSON.parse(rawBody);
+        } catch {
+          parsedBody = rawBody;
+        }
       }
     }
   }
 
   // Normalize headers to lowercase for consistent handler lookups (e.g. `authorization`, `x-jbs-*`)
   const normalizedHeaders: Record<string, string | undefined> = {};
-  for (const [key, value] of Object.entries(event.headers || {})) {
+  req.headers.forEach((value, key) => {
     normalizedHeaders[key.toLowerCase()] = value;
-  }
+  });
+
+  const queryParams: Record<string, string | undefined> = {};
+  parsedUrl.searchParams.forEach((value, key) => {
+    queryParams[key] = value;
+  });
 
   let statusCode = 200;
   let responseBodyStr = '';
@@ -157,11 +152,11 @@ export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => 
   try {
     await routeHandler(
       {
-        method: event.httpMethod,
-        url: event.path,
+        method,
+        url: `${parsedUrl.pathname}${parsedUrl.search}`,
         headers: normalizedHeaders,
         body: parsedBody,
-        query: event.queryStringParameters || {},
+        query: queryParams,
       },
       resAdapter
     );
@@ -176,9 +171,8 @@ export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => 
     responseBodyStr = JSON.stringify({ ok: true });
   }
 
-  return {
-    statusCode,
+  return new Response(responseBodyStr, {
+    status: statusCode,
     headers: responseHeaders,
-    body: responseBodyStr,
-  };
-};
+  });
+}
