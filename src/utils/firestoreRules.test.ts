@@ -33,6 +33,8 @@ test('firestore.rules fails closed in isApprovedStudent() using hasActiveJaystar
   const approvedStart = RULES.indexOf('function isApprovedStudent()');
   const approvedBlock = RULES.slice(approvedStart, approvedStart + 1200);
   assert.match(approvedBlock, /hasActiveJaystarblissPrivateHubLink\(\)/);
+  assert.match(approvedBlock, /hasAdminApprovedStudentAccess\(\)/);
+  assert.match(approvedBlock, /isNotSuspendedJaystarblissLink\(\)/);
   assert.match(approvedBlock, /isNotRevokedMembership\(\)/);
   assert.match(approvedBlock, /isAdmin\(\)/);
   assert.match(approvedBlock, /isGlobalModeratorUser\(\)/);
@@ -259,6 +261,23 @@ test(
           uid: 'uid_active_hub',
           status: 'approved',
         });
+        // Tier 4b: Admin-approved Private Hub student WITHOUT a jaystarblissIdentityLinks doc
+        await db.doc('users/uid_admin_approved').set({
+          uid: 'uid_admin_approved',
+          displayName: 'Admin Approved Student',
+          avatarColor: '#000',
+          role: 'member',
+          status: 'active',
+          accountType: 'student',
+          isApprovedStudent: true,
+          studentAccessStatus: 'approved',
+          schoolNameVerified: true,
+          publishingDisabled: false,
+        });
+        await db.doc('communityMemberships/uid_admin_approved').set({
+          uid: 'uid_admin_approved',
+          status: 'approved',
+        });
         // Tier 5: Suspended/revoked student
         await db.doc('users/uid_revoked').set({
           uid: 'uid_revoked',
@@ -315,6 +334,7 @@ test(
       const publicDb = testEnv.authenticatedContext('uid_public').firestore();
       const regOnlyDb = testEnv.authenticatedContext('uid_reg_only').firestore();
       const activeHubDb = testEnv.authenticatedContext('uid_active_hub').firestore();
+      const adminApprovedDb = testEnv.authenticatedContext('uid_admin_approved').firestore();
       const revokedDb = testEnv.authenticatedContext('uid_revoked').firestore();
       const chanModDb = testEnv.authenticatedContext('uid_chan_mod').firestore();
       const globalModDb = testEnv.authenticatedContext('uid_global_mod').firestore();
@@ -380,6 +400,31 @@ test(
       );
       await assertFails(
         activeHubDb.doc('jaystarblissIdentityLinks/uid_active_hub').update({ identityStatus: 'admin' })
+      );
+
+      // 4b. Admin-approved student without a Jaystarbliss SSO link CAN read & post Hub messages,
+      //     yet still CANNOT self-create publicPosts or write identityLinks
+      await assertSucceeds(adminApprovedDb.doc('messages/msg_1').get());
+      await assertSucceeds(
+        adminApprovedDb.doc('messages/msg_admin_approved_new').set({
+          channelId: 'general',
+          authorId: 'uid_admin_approved',
+          authorName: 'Admin Approved Student',
+          text: 'Admin-approved builder message',
+        })
+      );
+      await assertFails(
+        adminApprovedDb.doc('publicPosts/post_admin_approved_spoof').set({
+          id: 'post_admin_approved_spoof',
+          authorId: 'uid_admin_approved',
+          title: 'Spoofed direct post',
+          status: 'published',
+        })
+      );
+      await assertFails(
+        adminApprovedDb.doc('jaystarblissIdentityLinks/uid_admin_approved').set({
+          identityStatus: 'active_private_hub',
+        })
       );
 
       // 5. Suspended/revoked student is strictly denied Hub access

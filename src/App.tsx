@@ -261,6 +261,7 @@ function BuildBudsApp() {
   const [studentRequest, setStudentRequest] = useState<StudentAccessRequest | null>(null);
   const [identityLink, setIdentityLink] = useState<JaystarblissIdentityLink | null | undefined>(undefined);
   const [isMembershipChecking, setIsMembershipChecking] = useState<boolean>(false);
+  const [checkedMembershipUid, setCheckedMembershipUid] = useState<string | null>(null);
 
   // Public Auth Modal state (supports both 'signin' and 'join' modes)
   const [isPublicAuthOpen, setIsPublicAuthOpen] = useState(false);
@@ -403,19 +404,32 @@ function BuildBudsApp() {
     if (!currentUser) {
       setMembership(null);
       setStudentRequest(null);
+      setIdentityLink(undefined);
       setIsMembershipChecking(false);
+      setCheckedMembershipUid(null);
       return;
     }
 
+    const activeUid = currentUser.uid;
     setIsMembershipChecking(true);
     let memLoaded = false;
     let reqLoaded = false;
     let linkLoaded = false;
+    let finished = false;
     const markCheckDone = () => {
-      if (memLoaded && reqLoaded && linkLoaded) {
+      if (!finished && memLoaded && reqLoaded && linkLoaded) {
+        finished = true;
+        setCheckedMembershipUid(activeUid);
         setIsMembershipChecking(false);
       }
     };
+    const safetyTimer = window.setTimeout(() => {
+      if (!finished) {
+        finished = true;
+        setCheckedMembershipUid(activeUid);
+        setIsMembershipChecking(false);
+      }
+    }, 4000);
 
     const unsubUserDoc = onSnapshot(
       doc(db, 'users', currentUser.uid),
@@ -497,6 +511,7 @@ function BuildBudsApp() {
     );
 
     return () => {
+      window.clearTimeout(safetyTimer);
       unsubUserDoc();
       unsubIdentityLink();
       unsubMembership();
@@ -647,7 +662,9 @@ function BuildBudsApp() {
   const isModeratorOrAdmin = isAdmin || builderProfile?.role === 'moderator';
 
   // Student Hub Approval Gate:
-  // Active Jaystarbliss Private Hub entitlement (`jaystarblissIdentityLinks/{uid}`), or Admin/Moderator role
+  // Active Jaystarbliss Private Hub entitlement (`jaystarblissIdentityLinks/{uid}`),
+  // Admin-approved membership (`communityMemberships/{uid}` / `studentAccessRequests/{uid}`),
+  // or Admin/Moderator role.
   const isApprovedForHub = isApprovedStudentMember({
     user: currentUser,
     profile: builderProfile,
@@ -655,6 +672,10 @@ function BuildBudsApp() {
     studentRequest,
     identityLink,
   });
+
+  const isCheckingCurrentUserMembership = Boolean(
+    currentUser && (isMembershipChecking || checkedMembershipUid !== currentUser.uid)
+  );
 
   const handleSelectInboxNotification = useCallback(
     (notif: UserNotificationItem) => {
@@ -841,6 +862,8 @@ function BuildBudsApp() {
     setBuilderProfile(null);
     setMembership(null);
     setStudentRequest(null);
+    setIdentityLink(undefined);
+    setCheckedMembershipUid(null);
     if (currentPath.startsWith('/hub') || currentPath.startsWith('/admin')) {
       navigateTo('/community');
     }
@@ -982,6 +1005,7 @@ function BuildBudsApp() {
           accessStatus={studentAccessStatus}
           existingRequest={studentRequest}
           isApprovedForHub={isApprovedForHub}
+          isCheckingAccess={!isApprovedForHub && isCheckingCurrentUserMembership}
           viewMode={viewMode}
           onNavigate={navigateTo}
           onRequireAuth={(desc) => handleRequirePublicAuth(desc)}
@@ -995,7 +1019,7 @@ function BuildBudsApp() {
 
   // ROUTE 3: PRIVATE REAL-TIME STUDENT HUB (/hub)
   if (cleanPathname === '/hub') {
-    if (isAuthChecking || (currentUser && !isApprovedForHub && isMembershipChecking)) {
+    if (isAuthChecking || (currentUser && !isApprovedForHub && isCheckingCurrentUserMembership)) {
       return (
         <div className="fixed inset-0 bg-[#06060c] text-white flex flex-col items-center justify-center p-6 select-none">
           <img

@@ -47,6 +47,36 @@ service cloud.firestore {
         get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('explicitPrivateHubGrant', true) != false;
     }
 
+    function isNotSuspendedJaystarblissLink() {
+      return !exists(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') != 'suspended_or_revoked';
+    }
+
+    function hasAdminApprovedStudentAccess() {
+      return isAuthenticated() &&
+        (
+          (
+            exists(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)).data.get('status', '') == 'approved'
+          ) ||
+          (
+            exists(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)).data.get('status', '') == 'approved'
+          ) ||
+          (
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isApprovedStudent', false) == true &&
+            !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('studentAccessStatus', 'approved') in ['rejected', 'revoked', 'suspended'])
+          ) ||
+          (
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('accountType', 'public') == 'student' &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isApprovedStudent', true) != false &&
+            !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('studentAccessStatus', 'approved') in ['rejected', 'revoked', 'suspended'])
+          )
+        );
+    }
+
     function isPublicCommunityMember() {
       return isAuthenticated() && isNotBanned();
     }
@@ -57,7 +87,10 @@ service cloud.firestore {
           isAdmin() ||
           isGlobalModeratorUser() ||
           (
-            hasActiveJaystarblissPrivateHubLink() &&
+            (
+              hasActiveJaystarblissPrivateHubLink() ||
+              (hasAdminApprovedStudentAccess() && isNotSuspendedJaystarblissLink())
+            ) &&
             isNotRevokedMembership() &&
             isActiveUser()
           )

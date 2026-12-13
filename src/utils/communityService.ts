@@ -1541,6 +1541,7 @@ export async function adminMigrateLegacyBuilderToStudent(
     {
       accountType: 'student',
       isApprovedStudent: true,
+      studentAccessStatus: 'approved',
       updatedAt: nowIso,
     },
     { merge: true }

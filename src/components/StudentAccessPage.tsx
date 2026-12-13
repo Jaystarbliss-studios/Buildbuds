@@ -42,6 +42,7 @@ interface StudentAccessPageProps {
   accessStatus: StudentAccessStatus;
   existingRequest: StudentAccessRequest | null;
   isApprovedForHub: boolean;
+  isCheckingAccess?: boolean;
   viewMode: 'form' | 'status';
   onNavigate: (path: string) => void;
   onRequireAuth: (actionDescription: string) => void;
@@ -54,6 +55,7 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
   accessStatus,
   existingRequest,
   isApprovedForHub,
+  isCheckingAccess = false,
   viewMode,
   onNavigate,
   onRequireAuth,
@@ -182,11 +184,16 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
         confirmedDeclaration,
       });
       setIsEditingExisting(false);
-      setSuccessMsg(
-        'Your student verification application has been submitted! Our admin team will verify your details against official Jaystarbliss Studios student records.'
-      );
       onRequestSubmitted(saved);
-      onNavigate('/student-access/status');
+      if (saved.status === 'approved') {
+        setSuccessMsg('Your student membership is already approved! Opening the Build Buds Student Hub...');
+        onNavigate('/hub');
+      } else {
+        setSuccessMsg(
+          'Your student verification application has been submitted! Our admin team will verify your details against official Jaystarbliss Studios student records.'
+        );
+        onNavigate('/student-access/status');
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not submit application.');
     } finally {
@@ -196,8 +203,9 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
 
   const showStatusCard =
     isApprovedForHub ||
+    accessStatus === 'suspended' ||
     (accessStatus !== 'not_requested' && !isEditingExisting) ||
-    viewMode === 'status';
+    (viewMode === 'status' && Boolean(existingRequest));
 
   return (
     <div className="min-h-screen bg-[#FFFDF5] text-black font-sans flex flex-col">
@@ -278,7 +286,20 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
               </button>
             </div>
           </div>
-        ) : showStatusCard && existingRequest ? (
+        ) : isCheckingAccess ? (
+          /* Checking Membership State */
+          <div className="rounded-3xl border-3 border-black bg-white p-8 text-center brand-shadow space-y-3">
+            <div className="w-12 h-12 mx-auto rounded-2xl border-2 border-black bg-[#FFF025] flex items-center justify-center animate-pulse">
+              <ShieldCheck className="w-6 h-6 text-black" />
+            </div>
+            <h2 className="font-chewy text-2xl text-black">
+              Checking your student access...
+            </h2>
+            <p className="text-sm text-slate-600 max-w-md mx-auto">
+              Verifying your Build Buds Student Hub approval status.
+            </p>
+          </div>
+        ) : showStatusCard && (isApprovedForHub || existingRequest || accessStatus === 'suspended') ? (
           /* Status View Card */
           <div className="rounded-3xl border-3 border-black bg-white p-6 sm:p-8 brand-shadow space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 border-black pb-4">
@@ -287,29 +308,29 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
                   Student Verification Status
                 </div>
                 <h2 className="font-chewy text-2xl sm:text-3xl text-black mt-0.5">
-                  {existingRequest.fullName}
+                  {existingRequest?.fullName || builderProfile?.displayName || currentUser.displayName || 'Build Buds Student'}
                 </h2>
               </div>
 
-              {isApprovedForHub || existingRequest.status === 'approved' ? (
+              {isApprovedForHub ? (
                 <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl border-2 border-black bg-emerald-400 text-black text-xs font-black uppercase">
                   <CheckCircle2 className="w-4 h-4" />
                   <span>Approved Student</span>
                 </span>
-              ) : existingRequest.status === 'pending' ? (
+              ) : accessStatus === 'suspended' || existingRequest?.status === 'suspended' ? (
+                <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl border-2 border-black bg-rose-600 text-white text-xs font-black uppercase">
+                  <XCircle className="w-4 h-4" />
+                  <span>Access Suspended</span>
+                </span>
+              ) : existingRequest?.status === 'pending' ? (
                 <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl border-2 border-black bg-[#FFF025] text-black text-xs font-black uppercase">
                   <Clock className="w-4 h-4" />
                   <span>Pending Admin Review</span>
                 </span>
-              ) : existingRequest.status === 'more_information_required' ? (
+              ) : existingRequest?.status === 'more_information_required' ? (
                 <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl border-2 border-black bg-amber-300 text-black text-xs font-black uppercase">
                   <AlertTriangle className="w-4 h-4" />
                   <span>More Info Required</span>
-                </span>
-              ) : existingRequest.status === 'suspended' ? (
-                <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl border-2 border-black bg-rose-600 text-white text-xs font-black uppercase">
-                  <XCircle className="w-4 h-4" />
-                  <span>Access Suspended</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl border-2 border-black bg-rose-100 text-rose-900 text-xs font-black uppercase">
@@ -331,10 +352,16 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
                 Verification Update
               </div>
               <p className="text-sm font-semibold text-black leading-relaxed">
-                {existingRequest.publicStatusNote ||
-                  (existingRequest.status === 'pending'
-                    ? 'Your application is in the verification queue. An administrator will check your details against official Jaystarbliss Studios student records and notify you by email and in-app notification.'
-                    : 'Please review your application details below.')}
+                {isApprovedForHub
+                  ? existingRequest?.publicStatusNote ||
+                    'Your Jaystarbliss Studios student membership is approved! You can enter the Build Buds Private Student Hub now.'
+                  : accessStatus === 'suspended' || existingRequest?.status === 'suspended'
+                    ? existingRequest?.publicStatusNote ||
+                      'Your Private Student Hub access is currently suspended or revoked. Please contact an administrator for assistance.'
+                    : existingRequest?.publicStatusNote ||
+                      (existingRequest?.status === 'pending'
+                        ? 'Your application is in the verification queue. An administrator will check your details against official Jaystarbliss Studios student records and notify you by email and in-app notification.'
+                        : 'Please review your application details below.')}
               </p>
             </div>
 
@@ -344,27 +371,35 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
                 <span className="font-black text-slate-500 uppercase text-[11px] block">
                   Authenticated Email
                 </span>
-                <span className="font-bold text-black">{existingRequest.email}</span>
+                <span className="font-bold text-black">
+                  {existingRequest?.email || currentUser.email || 'Not set'}
+                </span>
               </div>
               <div>
                 <span className="font-black text-slate-500 uppercase text-[11px] block">
                   School Name
                 </span>
-                <span className="font-bold text-black">{existingRequest.schoolName}</span>
+                <span className="font-bold text-black">
+                  {existingRequest?.schoolName || builderProfile?.schoolName || 'Jaystarbliss Studios Student'}
+                </span>
               </div>
               <div>
                 <span className="font-black text-slate-500 uppercase text-[11px] block">
                   Class / Grade
                 </span>
-                <span className="font-bold text-black">{existingRequest.gradeLevel}</span>
+                <span className="font-bold text-black">
+                  {existingRequest?.gradeLevel || builderProfile?.gradeLevel || 'Student Builder'}
+                </span>
               </div>
               <div>
                 <span className="font-black text-slate-500 uppercase text-[11px] block">
                   Registered Programme
                 </span>
-                <span className="font-bold text-black">{existingRequest.programme}</span>
+                <span className="font-bold text-black">
+                  {existingRequest?.programme || builderProfile?.primaryInterest || 'Build Buds Creator Programme'}
+                </span>
               </div>
-              {existingRequest.studentReference && (
+              {existingRequest?.studentReference && (
                 <div className="sm:col-span-2">
                   <span className="font-black text-slate-500 uppercase text-[11px] block">
                     Student Reference / ID
@@ -384,7 +419,7 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
                 &larr; Explore Public Community
               </button>
 
-              {isApprovedForHub || existingRequest.status === 'approved' ? (
+              {isApprovedForHub ? (
                 <button
                   type="button"
                   onClick={() => onNavigate('/hub')}
@@ -394,8 +429,8 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
                   <ArrowRight className="w-4 h-4 stroke-[2.5]" />
                 </button>
               ) : (
-                (existingRequest.status === 'more_information_required' ||
-                  existingRequest.status === 'rejected') && (
+                (existingRequest?.status === 'more_information_required' ||
+                  existingRequest?.status === 'rejected') && (
                   <button
                     type="button"
                     onClick={() => setIsEditingExisting(true)}

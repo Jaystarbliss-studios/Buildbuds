@@ -360,36 +360,60 @@ export function isApprovedStudentMember(params: {
     return true;
   }
 
-  if (membership?.status === 'suspended' || membership?.status === 'revoked') return false;
-
-  // Authoritative Jaystarbliss identity link check when available
-  if (identityLink !== undefined) {
-    if (!identityLink) return false;
-    return (
-      identityLink.identityStatus === 'active_private_hub' &&
-      identityLink.privateHubAccess === true &&
-      identityLink.explicitPrivateHubGrant !== false
-    );
-  }
-
-  if (membership?.status === 'approved') return true;
-
+  // Fail closed immediately on any explicit revocation or suspension across membership, identity link, or request
   if (
-    studentRequest?.status === 'pending' ||
-    studentRequest?.status === 'rejected' ||
-    studentRequest?.status === 'more_information_required' ||
+    membership?.status === 'suspended' ||
+    membership?.status === 'revoked' ||
+    identityLink?.identityStatus === 'suspended_or_revoked' ||
     studentRequest?.status === 'suspended'
   ) {
     return false;
   }
-  if (studentRequest?.status === 'approved') return true;
 
-  // Explicitly revoked on profile document
-  if (profile?.isApprovedStudent === false || profile?.studentAccessStatus === 'rejected') {
+  // Authoritative grant #1: Active Jaystarbliss Studios Private Hub identity link
+  if (
+    identityLink &&
+    identityLink.identityStatus === 'active_private_hub' &&
+    identityLink.privateHubAccess === true &&
+    identityLink.explicitPrivateHubGrant !== false
+  ) {
+    return true;
+  }
+
+  // Authoritative grant #2: Admin-approved Private Student Hub membership (`communityMemberships/{uid}`)
+  if (membership?.status === 'approved') {
+    return true;
+  }
+
+  // Authoritative grant #3: Admin-approved student access request (`studentAccessRequests/{uid}`)
+  if (studentRequest?.status === 'approved') {
+    return true;
+  }
+
+  // If a Jaystarbliss identity link exists without Private Hub access (e.g. `registered_student` or `identity_verified`)
+  // and no explicit admin-approved membership/request was granted above, deny Private Hub access.
+  if (identityLink) {
     return false;
   }
 
-  // Existing approved student profile flags (display fallback only)
+  if (
+    studentRequest?.status === 'pending' ||
+    studentRequest?.status === 'rejected' ||
+    studentRequest?.status === 'more_information_required'
+  ) {
+    return false;
+  }
+
+  // Explicitly revoked or rejected on profile document
+  if (
+    profile?.isApprovedStudent === false ||
+    profile?.studentAccessStatus === 'rejected' ||
+    profile?.studentAccessStatus === 'revoked'
+  ) {
+    return false;
+  }
+
+  // Existing admin-approved student profile flags (protected against client self-modification by firestore.rules)
   if (
     profile?.isApprovedStudent === true ||
     profile?.studentAccessStatus === 'approved' ||
