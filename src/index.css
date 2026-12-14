@@ -181,3 +181,50 @@ html {
   background-clip: text;
   color: transparent;
 }
+
+/* Smooth Private Chat Micro-Interactions (Compositor-Only) */
+.hub-scroll {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+@keyframes chatPopIn {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes chatMsgFadeIn {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.chat-pop-in {
+  animation: chatPopIn 170ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.chat-msg-enter {
+  animation: chatMsgFadeIn 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-pop-in,
+  .chat-msg-enter,
+  .animate-emote-3d-pop,
+  .emote-3d-hover:hover .emote-3d-svg {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+

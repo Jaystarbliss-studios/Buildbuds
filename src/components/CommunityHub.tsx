@@ -56,6 +56,9 @@ import {
   Search,
   MessageSquarePlus,
   ChevronDown,
+  ChevronRight,
+  Smile,
+  Paperclip,
 } from 'lucide-react';
 import {
   db,
@@ -458,6 +461,33 @@ function extractMessageMillis(data: Record<string, unknown>): number {
   return Date.now();
 }
 
+const COMPOSER_QUICK_EMOJIS = [
+  '😀', '😂', '🔥', '❤️', '👍', '🎉',
+  '🚀', '💯', '🙌', '🤩', '😮', '💡',
+  '🎮', '💻', '🎨', '🎬', '📚', '👏',
+  '⚡', '😎', '🤔', '👋', '🙏', '🥳',
+] as const;
+
+function formatCompactRelativeTime(millis?: number): string {
+  if (!millis || !Number.isFinite(millis) || millis <= 0) return '';
+  const diffMs = Math.max(0, Date.now() - millis);
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return 'now';
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 7) return `${diffDays}d`;
+  try {
+    return new Date(millis).toLocaleDateString('en-GB', {
+      day: 'numeric',
+      month: 'short',
+    });
+  } catch {
+    return '';
+  }
+}
+
 interface CommunityHubProps {
   currentUser: User | null;
   builderProfile: BuilderProfile | null;
@@ -514,6 +544,18 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   const [channelDirectorySearchQuery, setChannelDirectorySearchQuery] = useState<string>('');
   const [channelDirectorySortOrder, setChannelDirectorySortOrder] = useState<'newest' | 'oldest'>('newest');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [sidebarSearchQuery, setSidebarSearchQuery] = useState<string>('');
+  const [sidebarCategoryFilter, setSidebarCategoryFilter] = useState<
+    'ALL' | 'SOCIAL' | 'CREATOR SHOWCASES' | 'INFORMATION'
+  >('ALL');
+  const [dismissedNotifBanner, setDismissedNotifBanner] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('buildbuds_hub_notif_banner_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [showComposerEmojiPicker, setShowComposerEmojiPicker] = useState<boolean>(false);
 
   // Real-time Firestore state (100% real data, zero seed/demo users) + instant optimistic buffer
   const [firestoreMessages, setFirestoreMessages] = useState<HubMessage[]>([]);
@@ -725,6 +767,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   const chatScrollContainerRef = useRef<HTMLDivElement>(null);
   const unreadDividerRef = useRef<HTMLDivElement>(null);
   const subGroupsDropdownRef = useRef<HTMLDivElement>(null);
+  const composerEmojiRef = useRef<HTMLDivElement>(null);
   const floatingDateTimeoutRef = useRef<number | null>(null);
   const hasInitialScrolledStreamRef = useRef<string>('');
   const hasScrolledToUnreadForStreamRef = useRef<string>('');
@@ -1602,6 +1645,30 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [isSubGroupsMenuOpen]);
+
+  // Close the Composer Emoji Picker on outside click or Escape key
+  useEffect(() => {
+    if (!showComposerEmojiPicker) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        composerEmojiRef.current &&
+        !composerEmojiRef.current.contains(event.target as Node)
+      ) {
+        setShowComposerEmojiPicker(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowComposerEmojiPicker(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showComposerEmojiPicker]);
 
   // Close Account & Profile Settings modal cleanly on Escape key (unless actively saving)
   useEffect(() => {
@@ -5395,13 +5462,13 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
     <div
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
-      className="fixed inset-0 z-50 flex flex-col bg-[#0B0D12] text-[#E6E8EE] font-sans select-none overflow-hidden"
+      className="fixed inset-0 z-50 flex bg-[#121214] text-[#F1F2F6] font-sans select-none overflow-hidden"
     >
       {/* GLOBAL HUB STATUS / ERROR TOAST (visible across Chat, Showcase Directory & Modals) */}
       {(composerError || composerNotice) && (
-        <div className="fixed top-16 right-4 z-[80] max-w-md space-y-2 pointer-events-auto">
+        <div className="fixed top-4 right-4 z-[80] max-w-md space-y-2 pointer-events-auto chat-pop-in">
           {composerError && (
-            <div className="px-3.5 py-2.5 rounded-xl bg-rose-950/95 border border-rose-500/45 text-rose-100 text-xs font-medium flex items-center gap-2 shadow-2xl">
+            <div className="px-3.5 py-2.5 rounded-2xl bg-rose-950/95 border border-rose-500/40 text-rose-100 text-xs font-medium flex items-center gap-2 shadow-2xl">
               <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
               <span className="flex-1">{composerError}</span>
               <button
@@ -5415,7 +5482,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
             </div>
           )}
           {composerNotice && (
-            <div className="px-3.5 py-2.5 rounded-xl bg-emerald-950/95 border border-emerald-500/45 text-emerald-100 text-xs font-medium flex items-center gap-2 shadow-2xl">
+            <div className="px-3.5 py-2.5 rounded-2xl bg-emerald-950/95 border border-emerald-500/40 text-emerald-100 text-xs font-medium flex items-center gap-2 shadow-2xl">
               <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
               <span className="flex-1">{composerNotice}</span>
               <button
@@ -5431,590 +5498,29 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         </div>
       )}
 
-      {/* SHARP, MINIMALISTIC TOP HEADER */}
-      <header className="h-14 shrink-0 bg-[#101218] border-b border-white/[0.07] px-3 sm:px-4 flex items-center justify-between gap-3 z-30">
-        {/* Left: Mobile Channels Drawer Toggle + Back to Website + Active Channel Name */}
-        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
-          {/* Mobile Left-Sidebar Drawer Button with Unread Dot */}
-          <button
-            type="button"
-            onClick={() => setMobileSidebarOpen((prev) => !prev)}
-            title="Open Channels Panel (or swipe right from left edge)"
-            aria-label="Toggle Channels Panel"
-            className="lg:hidden relative p-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-white/85 border border-white/[0.08] transition-colors cursor-pointer shrink-0"
-          >
-            <Menu className="w-4 h-4" />
-            {hasAnyUnreadOtherChannel && (
-              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#FFF025] ring-2 ring-[#101218]" />
-            )}
-          </button>
-
-          {!isStandaloneApp && (
-            <button
-              type="button"
-              onClick={handleBackToWebsiteFromHub}
-              title="Back to Build Buds Website"
-              aria-label="Back to Website"
-              className="px-2 py-1.5 rounded-lg text-white/60 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer flex items-center gap-1 shrink-0"
-            >
-              <ChevronLeft className="w-4 h-4" />
-              <span className="hidden md:inline text-xs font-medium">Website</span>
-            </button>
-          )}
-
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="text-white/30 font-mono text-sm font-semibold shrink-0">#</span>
-            <span className="text-sm shrink-0">{activeChannel.emoji}</span>
-            <h1 className="font-semibold text-white text-sm sm:text-[15px] tracking-tight truncate">
-              {viewMode === 'showcase' ? 'Shared Creations' : activeChannel.name}
-            </h1>
-            {activeSubGroupId && viewMode === 'chat' && (
-              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/[0.09] text-white/85 text-xs font-medium truncate max-w-[160px]">
-                / {activeSubGroup?.name || 'Sub-Group'}
-              </span>
-            )}
-            {effectiveChatLocked && (
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/20 text-rose-300 text-[10px] font-medium shrink-0">
-                <Lock className="w-2.5 h-2.5" />
-                <span className="hidden sm:inline">Locked</span>
-              </span>
-            )}
-            <span className="hidden xl:inline-block text-xs text-white/40 truncate max-w-md ml-2 pl-3 border-l border-white/[0.08]">
-              {activeSubGroup ? activeSubGroup.description : activeChannel.description}
-            </span>
-          </div>
-        </div>
-
-        {/* Right: Online Counter + Inbox Bell + User Profile Avatar & Minimalistic Dropdown */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {/* Live Online Counter */}
-          <button
-            type="button"
-            onClick={() => {
-              setIsProfileMenuOpen(false);
-              setShowAdminDrawer(false);
-              setActiveThreadMessage(null);
-              setShowMembersDrawer((prev) => !prev);
-            }}
-            title={`${liveOnlineCount} total online in community • ${activeChannelOnlineCount} in #${activeChannel.name}`}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium tabular-nums cursor-pointer transition-colors ${
-              showMembersDrawer
-                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40'
-                : 'bg-white/[0.04] border-white/[0.08] text-white/80 hover:bg-white/[0.08] hover:text-white'
-            }`}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            <span>{liveOnlineCount} online</span>
-          </button>
-
-          {/* Inbox Notifications Bell with Numeric Badge */}
-          {currentUser && onOpenInbox && (
-            <button
-              type="button"
-              onClick={() => {
-                setIsProfileMenuOpen(false);
-                onOpenInbox();
-              }}
-              title="Open Inbox Center"
-              aria-label={`Inbox Notifications (${unreadNotifCount} unread)`}
-              className="relative p-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white transition-colors cursor-pointer shrink-0"
-            >
-              <Bell className="w-4 h-4" />
-              {unreadNotifCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#B11469] text-white text-[10px] font-black flex items-center justify-center tabular-nums ring-2 ring-[#141519]">
-                  {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
-                </span>
-              )}
-            </button>
-          )}
-
-          {/* Account Icon -> Minimalistic Grouped Profile Dropdown (holds Channel Mod / Admin Center) */}
-          {currentUser && builderProfile ? (
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                onClick={() => setIsProfileMenuOpen((prev) => !prev)}
-                title="Account, Notifications & Moderation"
-                aria-label="Account Menu"
-                aria-expanded={isProfileMenuOpen}
-                className="relative rounded-full focus:outline-none transition-transform hover:scale-105 cursor-pointer shrink-0 flex items-center"
-              >
-                <VerifiedAvatarFrame
-                  src={getLiveUserAvatarUrl(currentUser.uid, builderProfile.avatarUrl)}
-                  alt={builderProfile.displayName}
-                  isVerified={true}
-                  sizeClass="w-9 h-9"
-                  ringPaddingClass="p-[2px]"
-                >
-                  <span
-                    className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-[#141519] ${
-                      userStatus === 'suspended' ? 'bg-amber-400' : 'bg-emerald-400'
-                    }`}
-                  />
-                </VerifiedAvatarFrame>
-                {isModeratorAnywhere &&
-                  openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0) > 0 && (
-                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#FFF025] text-black text-[10px] font-black flex items-center justify-center tabular-nums ring-2 ring-[#141519]">
-                      {openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0)}
-                    </span>
-                  )}
-              </button>
-
-              {isProfileMenuOpen && (
-                <>
-                  <div
-                    className="fixed inset-0 z-40"
-                    onClick={() => setIsProfileMenuOpen(false)}
-                    aria-hidden="true"
-                  />
-                  <div className="fixed right-2.5 top-16 sm:absolute sm:right-0 sm:top-12 w-[min(calc(100vw-1.25rem),18.5rem)] rounded-2xl bg-[#161820] border border-white/12 shadow-[0_18px_48px_rgba(0,0,0,0.75)] divide-y divide-white/10 z-50 overflow-hidden text-left">
-                    {/* Group 1: Identity & Role Info */}
-                    <div className="p-3.5 space-y-2">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <VerifiedAvatarFrame
-                          src={getLiveUserAvatarUrl(currentUser.uid, builderProfile.avatarUrl)}
-                          alt={builderProfile.displayName}
-                          isVerified={true}
-                          sizeClass="w-9 h-9"
-                          ringPaddingClass="p-[2px]"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-sm font-semibold text-white truncate">
-                            {builderProfile.displayName}
-                          </div>
-                          <div className="text-[11px] text-white/55 truncate">
-                            {isSuperAdmin
-                              ? 'Super Admin'
-                              : isGlobalModerator
-                                ? 'Global Moderator'
-                                : moderatedChannelIds.length > 0
-                                  ? `Channel Moderator (${moderatedChannelIds.length})`
-                                  : 'Verified Student'}
-                            {builderProfile.schoolName ? ` • ${builderProfile.schoolName}` : ''}
-                          </div>
-                        </div>
-                      </div>
-
-                      {isModeratorAnywhere && (
-                        <div className="pt-1.5 border-t border-white/[0.08] flex items-center justify-between text-[11px] text-white/60">
-                          <span>
-                            Open Reports:{' '}
-                            <strong className="text-white tabular-nums">{openReportsCount}</strong>
-                          </span>
-                          <span>
-                            {isSuperAdmin ? 'Access Requests: ' : 'Mod Channels: '}
-                            <strong className="text-white tabular-nums">
-                              {isSuperAdmin
-                                ? pendingHubRequestsCount
-                                : isGlobalModerator
-                                  ? 'All'
-                                  : moderatedChannelIds.length}
-                            </strong>
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Group 2: Inbox & Notifications */}
-                    <div className="py-1.5">
-                      {onOpenInbox && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsProfileMenuOpen(false);
-                            onOpenInbox();
-                          }}
-                          className="w-full px-3.5 py-2 text-xs text-white/90 hover:bg-white/[0.06] flex items-center justify-between cursor-pointer"
-                        >
-                          <span className="flex items-center gap-2.5">
-                            <Bell className="w-4 h-4 text-white/60" />
-                            <span>Inbox Center</span>
-                          </span>
-                          {unreadNotifCount > 0 && (
-                            <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#B11469] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
-                              {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
-                            </span>
-                          )}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsProfileMenuOpen(false);
-                          setShowFeedbackModal(true);
-                        }}
-                        className="w-full px-3.5 py-2 text-xs text-white/90 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer"
-                      >
-                        <MessageSquarePlus className="w-4 h-4 text-[#FFF025]" />
-                        <span>Feedback &amp; Suggestions</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsProfileMenuOpen(false);
-                          handleOpenProfileSettings('notifications');
-                        }}
-                        className="w-full px-3.5 py-2 text-xs text-white/80 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer"
-                      >
-                        <BellOff className="w-4 h-4 text-white/60" />
-                        <span>Push Preferences</span>
-                      </button>
-                    </div>
-
-                    {/* Group 3: Moderation & Admin Center */}
-                    {isModeratorAnywhere && (
-                      <div className="py-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const defaultCh =
-                              isSuperAdmin ||
-                              isGlobalModerator ||
-                              moderatedChannelIds.includes(activeChannelId)
-                                ? activeChannelId
-                                : moderatedChannelIds[0] || activeChannelId;
-                            setSelectedAdminChannelId(defaultCh);
-                            setAdminTab(
-                              openReportsCount > 0
-                                ? 'reports'
-                                : isSuperAdmin
-                                  ? 'overview'
-                                  : 'channels'
-                            );
-                            setActiveThreadMessage(null);
-                            setShowMembersDrawer(false);
-                            setIsProfileMenuOpen(false);
-                            setShowAdminDrawer(true);
-                          }}
-                          className="w-full px-3.5 py-2 text-xs text-white hover:bg-white/[0.06] flex items-center justify-between cursor-pointer font-medium"
-                        >
-                          <span className="flex items-center gap-2.5">
-                            <ShieldCheck className="w-4 h-4 text-[#FFF025]" />
-                            <span>
-                              {isSuperAdmin ? 'Admin Control Center' : 'Channel Mod Center'}
-                            </span>
-                          </span>
-                          {openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0) > 0 && (
-                            <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#FFF025] text-black text-[10px] font-black flex items-center justify-center tabular-nums">
-                              {openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0)}
-                            </span>
-                          )}
-                        </button>
-                        {isSuperAdmin && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsProfileMenuOpen(false);
-                              window.history.pushState({}, '', '/admin/student-access');
-                              window.dispatchEvent(new PopStateEvent('popstate'));
-                            }}
-                            className="w-full px-3.5 py-2 text-xs text-white/75 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer"
-                          >
-                            <Crown className="w-4 h-4 text-white/55" />
-                            <span>Student Verification Portal</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Group 4: Profile Settings & Session */}
-                    <div className="py-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsProfileMenuOpen(false);
-                          handleOpenProfileSettings('profile');
-                        }}
-                        className="w-full px-3.5 py-2 text-xs text-white/85 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer"
-                      >
-                        <UserCog className="w-4 h-4 text-white/60" />
-                        <span>Edit Profile &amp; Avatar</span>
-                      </button>
-                      {!isStandaloneApp && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsProfileMenuOpen(false);
-                            handleBackToWebsiteFromHub();
-                          }}
-                          className="w-full px-3.5 py-2 text-xs text-white/75 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer"
-                        >
-                          <ChevronLeft className="w-4 h-4 text-white/60" />
-                          <span>Back to Website</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsProfileMenuOpen(false);
-                          handleSignOutFromHub();
-                        }}
-                        className="w-full px-3.5 py-2 text-xs text-rose-400 hover:bg-rose-500/10 flex items-center gap-2.5 cursor-pointer"
-                      >
-                        <LogOut className="w-4 h-4" />
-                        <span>Sign Out</span>
-                      </button>
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => onOpenAuthModal('signin')}
-              className="px-3 py-1.5 rounded-xl bg-[#FFF025] hover:bg-[#ffe500] text-black text-xs font-black cursor-pointer shrink-0"
-            >
-              Sign In
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* MAIN WORKSPACE */}
-      <div className="flex-1 flex min-h-0 relative overflow-hidden">
-        {/* MOBILE SIDEBAR BACKDROP OVERLAY */}
-        {mobileSidebarOpen && (
-          <div
-            onClick={() => setMobileSidebarOpen(false)}
-            aria-hidden="true"
-            className="fixed inset-0 bg-black/65 backdrop-blur-[1px] z-30 lg:hidden animate-fade-in"
-          />
-        )}
-
-        {/* LEFT SIDEBAR: Categorized Channels & Sub-Groups (Slide-over on mobile, static on desktop) */}
+      {/* MAIN SPLIT-PANE WORKSPACE */}
+      <div className="flex-1 flex min-h-0 min-w-0 relative overflow-hidden">
+        {/* LEFT SIDEBAR: Full-height Conversations, Online Builders & Quick Search */}
         <aside
           aria-label="Community Channels Sidebar"
           className={`${
             mobileSidebarOpen
-              ? 'fixed inset-y-0 left-0 z-40 w-72 max-w-[84vw] flex shadow-2xl'
-              : 'hidden lg:flex lg:w-64'
-          } flex-col bg-[#0E1016] border-r border-white/[0.07] shrink-0 select-none transition-transform duration-200`}
+              ? 'fixed inset-0 z-40 flex w-full'
+              : 'hidden lg:flex lg:w-[336px] xl:w-[360px]'
+          } flex-col bg-[#121214] border-r border-white/[0.06] shrink-0 select-none`}
         >
-          {/* Brand Banner inside Sidebar */}
-          <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <img
-                src="/assets/aistudio/images/aurora logo (1).png"
-                alt="Build Buds"
-                className="w-7 h-7 rounded-lg object-contain bg-black/40 p-0.5 border border-white/[0.1]"
-              />
-              <div>
-                <div className="text-xs font-semibold tracking-wide text-white">
-                  <span>Build Buds Hub</span>
-                </div>
-                <div className="text-[11px] text-white/40">Student Community</div>
-              </div>
-            </div>
-            {mobileSidebarOpen && (
-              <button
-                type="button"
-                onClick={() => setMobileSidebarOpen(false)}
-                aria-label="Close Channels Panel"
-                className="lg:hidden p-1.5 rounded-lg bg-white/[0.05] text-white/70 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-
-          {/* Scrollable Channel Categories */}
-          <div className="flex-1 overflow-y-auto hub-scroll px-2.5 py-3 space-y-5">
-            {(['INFORMATION', 'CREATOR SHOWCASES', 'SOCIAL'] as const).map((category) => {
-              const categoryChannels = allChannels.filter((c) => c.category === category);
-              return (
-                <div key={category}>
-                  <div className="px-2 mb-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-white/35 flex items-center justify-between">
-                    <span>{category}</span>
-                  </div>
-                  <div className="space-y-0.5">
-                    {categoryChannels.map((channel) => {
-                      const isSelected = channel.id === activeChannelId && viewMode === 'chat';
-                      const chCfg = channelConfigs[channel.id];
-                      const isChannelLocked = chCfg?.isLocked || globalSettings.globalChatLocked;
-                      const isModForThisChannel =
-                        currentUser && chCfg?.moderatorIds?.includes(currentUser.uid);
-                      const categoryLinkCount = channel.defaultCreationCategory
-                        ? sharedLinkCountsByCategory[channel.defaultCreationCategory] || 0
-                        : 0;
-                      const { hasUnread, hasMention } = channelUnreadMap[channel.id] || {
-                        hasUnread: false,
-                        hasMention: false,
-                      };
-
-                      return (
-                        <div key={channel.id} className="space-y-0.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActiveChannelId(channel.id);
-                              setActiveSubGroupId(null);
-                              setViewMode('chat');
-                              setMobileSidebarOpen(false);
-                            }}
-                            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left text-[13px] transition-colors cursor-pointer relative group ${
-                              isSelected
-                                ? 'bg-white/[0.08] text-white font-semibold'
-                                : hasUnread
-                                  ? 'text-white font-medium hover:bg-white/[0.04]'
-                                  : 'text-white/60 font-normal hover:bg-white/[0.04] hover:text-white/90'
-                            }`}
-                          >
-                            {isSelected && (
-                              <span className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] bg-[#FFF025] rounded-r" />
-                            )}
-
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="text-white/30 font-mono text-xs">#</span>
-                              <span className="text-xs shrink-0">{channel.emoji}</span>
-                              <span className="truncate">{channel.name}</span>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {hasMention && (
-                                <span
-                                  title="You were tagged in this channel"
-                                  className="px-1.5 py-0.2 rounded-full bg-[#B11469] text-white text-[10px] font-bold"
-                                >
-                                  @
-                                </span>
-                              )}
-                              {!hasMention && hasUnread && (
-                                <span
-                                  title="Unread messages"
-                                  className="w-1.5 h-1.5 rounded-full bg-[#FFF025]"
-                                />
-                              )}
-                              {isModForThisChannel && (
-                                <span
-                                  title="You are a Moderator for this channel"
-                                  className="px-1 py-0.2 rounded bg-white/[0.08] text-white/75 text-[9px] font-semibold"
-                                >
-                                  MOD
-                                </span>
-                              )}
-                              {channel.category === 'CREATOR SHOWCASES' && (
-                                <span
-                                  title={`${categoryLinkCount} ${channel.name.toLowerCase()} link${
-                                    categoryLinkCount === 1 ? '' : 's'
-                                  } shared`}
-                                  className={`text-[10px] font-mono tabular-nums ${
-                                    isSelected ? 'text-[#FFF025] font-semibold' : 'text-white/40'
-                                  }`}
-                                >
-                                  {categoryLinkCount}
-                                </span>
-                              )}
-                              {isChannelLocked && (
-                                <Lock className="w-3 h-3 text-rose-400/80 shrink-0" />
-                              )}
-                            </div>
-                          </button>
-
-                          {/* Nested Sub-Groups under the currently active channel (bounded height so many sub-groups never overflow sidebar) */}
-                          {isSelected && visibleSubGroups.length > 0 && (
-                            <div className="pl-5 pr-1 py-1 space-y-0.5 border-l border-white/[0.08] ml-3.5 max-h-44 overflow-y-auto hub-scroll">
-                              {visibleSubGroups.map((grp) => {
-                                const isGrpSelected = activeSubGroupId === grp.id;
-                                return (
-                                  <button
-                                    key={grp.id}
-                                    type="button"
-                                    onClick={() => {
-                                      setActiveSubGroupId(grp.id);
-                                      setViewMode('chat');
-                                      setMobileSidebarOpen(false);
-                                    }}
-                                    className={`w-full flex items-center justify-between px-2 py-1.5 rounded-md text-left text-xs transition-colors cursor-pointer ${
-                                      isGrpSelected
-                                        ? 'bg-[#FFF025]/15 text-[#FFF025] font-semibold'
-                                        : 'text-white/55 hover:bg-white/[0.04] hover:text-white/90'
-                                    }`}
-                                  >
-                                    <span className="truncate flex items-center gap-1.5">
-                                      {grp.isPrivate ? (
-                                        <Lock className="w-3 h-3 shrink-0 opacity-75" />
-                                      ) : (
-                                        <Users className="w-3 h-3 shrink-0 opacity-70" />
-                                      )}
-                                      <span className="truncate">{grp.name}</span>
-                                    </span>
-                                    <span className="text-[10px] font-mono opacity-55 tabular-nums">
-                                      {grp.memberIds.length}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-
-                    {/* Shared Creations Directory link tucked neatly under CREATOR SHOWCASES */}
-                    {category === 'CREATOR SHOWCASES' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowcaseFilter('all');
-                          setViewMode('showcase');
-                          setMobileSidebarOpen(false);
-                        }}
-                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left text-[13px] transition-colors cursor-pointer mt-1 ${
-                          viewMode === 'showcase'
-                            ? 'bg-[#FFF025]/12 text-[#FFF025] font-semibold border border-[#FFF025]/25'
-                            : 'text-white/60 hover:bg-white/[0.04] hover:text-white/90'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <LayoutGrid className="w-3.5 h-3.5 text-[#FFF025]/85 shrink-0" />
-                          <span className="truncate">All Shared Links</span>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {unreadShowcaseCount > 0 && (
-                            <span className="px-1.5 py-0.2 rounded-full bg-[#B11469] text-white text-[10px] font-bold tabular-nums">
-                              {unreadShowcaseCount}
-                            </span>
-                          )}
-                          <span className="text-[10px] font-mono text-white/45 tabular-nums">
-                            {deduplicatedSharedLinks.length}
-                          </span>
-                        </div>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Feedback & Suggestions Quick Trigger */}
-          <div className="px-2.5 pb-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                setMobileSidebarOpen(false);
-                setShowFeedbackModal(true);
-              }}
-              className="w-full px-3 py-2 rounded-lg bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.07] text-xs font-medium text-white/75 hover:text-white flex items-center justify-between gap-2 cursor-pointer transition-colors"
-            >
-              <span className="flex items-center gap-2 truncate">
-                <MessageSquarePlus className="w-3.5 h-3.5 text-[#FFF025]/85 shrink-0" />
-                <span className="truncate">Feedback &amp; Ideas</span>
-              </span>
-              <span className="text-[10px] font-mono text-[#FFF025]/80">+pts</span>
-            </button>
-          </div>
-
-          {/* Bottom Authenticated Builder Status Pod */}
-          <div className="p-3 bg-[#0B0D12] border-t border-white/[0.07]">
+          {/* SIDEBAR TOP UTILITY BAR: Profile Avatar | Brand Mark | Quick Action Buttons */}
+          <div className="h-14 px-3.5 flex items-center justify-between gap-2 shrink-0 relative z-30">
+            {/* Left: User Profile Avatar with Settings Badge + Grouped Profile/Admin Menu */}
             {currentUser && builderProfile ? (
-              <div className="flex items-center justify-between gap-2">
+              <div className="relative shrink-0">
                 <button
                   type="button"
-                  onClick={() => handleOpenProfileSettings('profile')}
-                  title="Open Account & Profile Settings"
-                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left p-1 -m-1 rounded-xl hover:bg-white/5 transition-colors cursor-pointer group/pod"
+                  onClick={() => setIsProfileMenuOpen((prev) => !prev)}
+                  title="Account, Profile & Moderation"
+                  aria-label="Account Menu"
+                  aria-expanded={isProfileMenuOpen}
+                  className="relative rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0FADFF] transition-transform duration-150 hover:scale-105 cursor-pointer flex items-center"
                 >
                   <VerifiedAvatarFrame
                     src={getLiveUserAvatarUrl(currentUser.uid, builderProfile.avatarUrl)}
@@ -6023,69 +5529,1142 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                     sizeClass="w-9 h-9"
                     ringPaddingClass="p-[2px]"
                   >
-                    <span
-                      className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-[#0b0c0f] ${
-                        userStatus === 'suspended' ? 'bg-amber-400' : 'bg-emerald-400'
-                      }`}
-                    />
+                    <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#1E1E22] border border-white/15 flex items-center justify-center text-white/85">
+                      <Settings className="w-2.5 h-2.5" />
+                    </span>
                   </VerifiedAvatarFrame>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-bold text-white truncate flex items-center gap-1">
-                      <span className="truncate">{builderProfile.displayName}</span>
-                      {isSuperAdmin ? (
-                        <span className="px-1 py-0.2 text-[9px] rounded bg-[#FFF025] text-black font-black uppercase">
-                          ADMIN
-                        </span>
-                      ) : isCurrentChannelModerator ? (
-                        <span className="px-1 py-0.2 text-[9px] rounded bg-emerald-400 text-black font-black uppercase">
-                          MOD
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="text-[10px] text-white/50 truncate">
-                      {userStatus === 'suspended' ? (
-                        <span className="text-amber-400 font-bold">Suspended (Read-Only)</span>
-                      ) : (
-                        <span>Tap to edit profile & avatar</span>
-                      )}
-                    </div>
-                  </div>
+                  {isModeratorAnywhere &&
+                    openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0) > 0 && (
+                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#FFF025] text-black text-[10px] font-black flex items-center justify-center tabular-nums ring-2 ring-[#121214]">
+                        {openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0)}
+                      </span>
+                    )}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleSignOutFromHub}
-                  title="Sign Out"
-                  aria-label="Sign Out"
-                  className="p-2 rounded-lg text-white/50 hover:text-rose-400 hover:bg-white/10 transition-colors cursor-pointer shrink-0"
-                >
-                  <LogOut className="w-4 h-4" />
-                </button>
+                {isProfileMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-40"
+                      onClick={() => setIsProfileMenuOpen(false)}
+                      aria-hidden="true"
+                    />
+                    <div className="fixed left-3 top-14 w-[min(calc(100vw-1.5rem),18.5rem)] rounded-2xl bg-[#1C1C21] border border-white/[0.1] shadow-[0_20px_50px_rgba(0,0,0,0.8)] divide-y divide-white/[0.08] z-50 overflow-hidden text-left chat-pop-in">
+                      {/* Group 1: Identity & Role Info */}
+                      <div className="p-3.5 space-y-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <VerifiedAvatarFrame
+                            src={getLiveUserAvatarUrl(currentUser.uid, builderProfile.avatarUrl)}
+                            alt={builderProfile.displayName}
+                            isVerified={true}
+                            sizeClass="w-9 h-9"
+                            ringPaddingClass="p-[2px]"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-semibold text-white truncate">
+                              {builderProfile.displayName}
+                            </div>
+                            <div className="text-[11px] text-white/55 truncate">
+                              {isSuperAdmin
+                                ? 'Super Admin'
+                                : isGlobalModerator
+                                  ? 'Global Moderator'
+                                  : moderatedChannelIds.length > 0
+                                    ? `Channel Moderator (${moderatedChannelIds.length})`
+                                    : 'Verified Student'}
+                              {builderProfile.schoolName ? ` · ${builderProfile.schoolName}` : ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        {isModeratorAnywhere && (
+                          <div className="pt-1.5 border-t border-white/[0.07] flex items-center justify-between text-[11px] text-white/60">
+                            <span>
+                              Open Reports:{' '}
+                              <strong className="text-white tabular-nums">{openReportsCount}</strong>
+                            </span>
+                            <span>
+                              {isSuperAdmin ? 'Access Requests: ' : 'Mod Channels: '}
+                              <strong className="text-white tabular-nums">
+                                {isSuperAdmin
+                                  ? pendingHubRequestsCount
+                                  : isGlobalModerator
+                                    ? 'All'
+                                    : moderatedChannelIds.length}
+                              </strong>
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Group 2: Inbox & Notifications */}
+                      <div className="py-1.5">
+                        {onOpenInbox && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsProfileMenuOpen(false);
+                              onOpenInbox();
+                            }}
+                            className="w-full px-3.5 py-2 text-xs text-white/90 hover:bg-white/[0.06] flex items-center justify-between cursor-pointer transition-colors"
+                          >
+                            <span className="flex items-center gap-2.5">
+                              <Bell className="w-4 h-4 text-white/60" />
+                              <span>Inbox Center</span>
+                            </span>
+                            {unreadNotifCount > 0 && (
+                              <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#B11469] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                                {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
+                              </span>
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsProfileMenuOpen(false);
+                            setShowFeedbackModal(true);
+                          }}
+                          className="w-full px-3.5 py-2 text-xs text-white/90 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer transition-colors"
+                        >
+                          <MessageSquarePlus className="w-4 h-4 text-[#FFF025]" />
+                          <span>Feedback &amp; Suggestions</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsProfileMenuOpen(false);
+                            handleOpenProfileSettings('notifications');
+                          }}
+                          className="w-full px-3.5 py-2 text-xs text-white/80 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer transition-colors"
+                        >
+                          <BellOff className="w-4 h-4 text-white/60" />
+                          <span>Push Preferences</span>
+                        </button>
+                      </div>
+
+                      {/* Group 3: Moderation & Admin Center */}
+                      {isModeratorAnywhere && (
+                        <div className="py-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const defaultCh =
+                                isSuperAdmin ||
+                                isGlobalModerator ||
+                                moderatedChannelIds.includes(activeChannelId)
+                                  ? activeChannelId
+                                  : moderatedChannelIds[0] || activeChannelId;
+                              setSelectedAdminChannelId(defaultCh);
+                              setAdminTab(
+                                openReportsCount > 0
+                                  ? 'reports'
+                                  : isSuperAdmin
+                                    ? 'overview'
+                                    : 'channels'
+                              );
+                              setActiveThreadMessage(null);
+                              setShowMembersDrawer(false);
+                              setIsProfileMenuOpen(false);
+                              setShowAdminDrawer(true);
+                            }}
+                            className="w-full px-3.5 py-2 text-xs text-white hover:bg-white/[0.06] flex items-center justify-between cursor-pointer font-medium transition-colors"
+                          >
+                            <span className="flex items-center gap-2.5">
+                              <ShieldCheck className="w-4 h-4 text-[#FFF025]" />
+                              <span>
+                                {isSuperAdmin ? 'Admin Control Center' : 'Channel Mod Center'}
+                              </span>
+                            </span>
+                            {openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0) > 0 && (
+                              <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#FFF025] text-black text-[10px] font-black flex items-center justify-center tabular-nums">
+                                {openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0)}
+                              </span>
+                            )}
+                          </button>
+                          {isSuperAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsProfileMenuOpen(false);
+                                window.history.pushState({}, '', '/admin/student-access');
+                                window.dispatchEvent(new PopStateEvent('popstate'));
+                              }}
+                              className="w-full px-3.5 py-2 text-xs text-white/75 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer transition-colors"
+                            >
+                              <Crown className="w-4 h-4 text-white/55" />
+                              <span>Student Verification Portal</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Group 4: Profile Settings & Session */}
+                      <div className="py-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsProfileMenuOpen(false);
+                            handleOpenProfileSettings('profile');
+                          }}
+                          className="w-full px-3.5 py-2 text-xs text-white/85 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer transition-colors"
+                        >
+                          <UserCog className="w-4 h-4 text-white/60" />
+                          <span>Edit Profile &amp; Avatar</span>
+                        </button>
+                        {!isStandaloneApp && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsProfileMenuOpen(false);
+                              handleBackToWebsiteFromHub();
+                            }}
+                            className="w-full px-3.5 py-2 text-xs text-white/75 hover:bg-white/[0.06] flex items-center gap-2.5 cursor-pointer transition-colors"
+                          >
+                            <ChevronLeft className="w-4 h-4 text-white/60" />
+                            <span>Back to Website</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsProfileMenuOpen(false);
+                            handleSignOutFromHub();
+                          }}
+                          className="w-full px-3.5 py-2 text-xs text-rose-400 hover:bg-rose-500/10 flex items-center gap-2.5 cursor-pointer transition-colors"
+                        >
+                          <LogOut className="w-4 h-4" />
+                          <span>Sign Out</span>
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
-              <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => onOpenAuthModal('signin')}
+                className="px-3 py-1.5 rounded-full bg-[#FFF025] hover:bg-[#f2e21f] text-black text-xs font-bold cursor-pointer shrink-0 transition-colors"
+              >
+                Sign In
+              </button>
+            )}
+
+            {/* Center: Build Buds Brand Emblem */}
+            <button
+              type="button"
+              onClick={() => {
+                if (!isStandaloneApp) {
+                  handleBackToWebsiteFromHub();
+                } else {
+                  setViewMode('chat');
+                  setActiveChannelId('general-chat');
+                  setActiveSubGroupId(null);
+                  setMobileSidebarOpen(false);
+                }
+              }}
+              title={isStandaloneApp ? 'Build Buds Hub' : 'Back to Build Buds Website'}
+              className="flex items-center gap-2 px-2 py-1 rounded-full hover:bg-white/[0.05] transition-colors cursor-pointer"
+            >
+              <img
+                src="/assets/aistudio/images/aurora logo (1).png"
+                alt="Build Buds"
+                className="w-7 h-7 rounded-lg object-contain"
+              />
+              <span className="text-[14px] font-bold tracking-tight text-white whitespace-nowrap">
+                Build Buds
+              </span>
+            </button>
+
+            {/* Right: Circular Utility Buttons (Inbox + New Sub-Group / Close on Mobile) */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {currentUser && onOpenInbox && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsProfileMenuOpen(false);
+                    onOpenInbox();
+                  }}
+                  title="Inbox Notifications"
+                  aria-label={`Inbox Notifications (${unreadNotifCount} unread)`}
+                  className="relative w-9 h-9 rounded-full bg-[#222227] hover:bg-[#2C2C33] text-white/85 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <Bell className="w-4 h-4" />
+                  {unreadNotifCount > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[17px] h-[17px] px-1 rounded-full bg-[#B11469] text-white text-[10px] font-bold flex items-center justify-center tabular-nums ring-2 ring-[#121214]">
+                      {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {currentUser && canUserCreateSubGroup ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileSidebarOpen(false);
+                    setShowCreateGroupModal(true);
+                  }}
+                  title="Create New Sub-Group"
+                  aria-label="Create New Sub-Group"
+                  className="w-9 h-9 rounded-full bg-[#0FADFF] hover:bg-[#22B5FF] text-white flex items-center justify-center transition-all duration-150 active:scale-95 cursor-pointer shadow-sm"
+                >
+                  <MessageSquarePlus className="w-4 h-4 stroke-[2.2]" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileSidebarOpen(false);
+                    setShowFeedbackModal(true);
+                  }}
+                  title="Feedback & Suggestions"
+                  aria-label="Feedback and Suggestions"
+                  className="w-9 h-9 rounded-full bg-[#0FADFF] hover:bg-[#22B5FF] text-white flex items-center justify-center transition-all duration-150 active:scale-95 cursor-pointer"
+                >
+                  <MessageSquarePlus className="w-4 h-4 stroke-[2.2]" />
+                </button>
+              )}
+
+              {mobileSidebarOpen && (
+                <button
+                  type="button"
+                  onClick={() => setMobileSidebarOpen(false)}
+                  aria-label="Return to Chat"
+                  className="lg:hidden w-9 h-9 rounded-full bg-[#222227] hover:bg-[#2C2C33] text-white/80 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* OPTIONAL DISMISSIBLE NOTIFICATION BANNER (matches sleek sky-blue strip, 100% functional) */}
+          {currentUser && browserPermission === 'default' && !dismissedNotifBanner && (
+            <div className="bg-[#0FADFF] text-white px-4 py-3 flex items-center justify-between gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenProfileSettings('notifications')}
+                className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer group"
+              >
+                <div className="w-9 h-9 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+                  <Bell className="w-4 h-4 text-white" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-bold leading-snug">
+                    Keep up with your builders
+                  </div>
+                  <div className="text-[12px] text-white/90 leading-snug">
+                    <span className="underline font-semibold group-hover:text-white">
+                      Enable alerts
+                    </span>{' '}
+                    for replies and mentions
+                  </div>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDismissedNotifBanner(true);
+                  try {
+                    window.localStorage.setItem('buildbuds_hub_notif_banner_dismissed', '1');
+                  } catch {
+                    // Ignore storage error
+                  }
+                }}
+                aria-label="Dismiss notifications prompt"
+                className="p-1.5 rounded-full hover:bg-white/15 text-white/90 hover:text-white transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* PILL SEARCH BAR + ALL SHARED LINKS SHORTCUT CHIP */}
+          <div className="px-3 pt-2.5 pb-2 shrink-0">
+            <div className="flex items-center gap-2 rounded-full bg-[#1E1E22] border border-white/[0.05] focus-within:border-white/[0.16] focus-within:bg-[#232329] pl-3.5 pr-1.5 h-10 transition-colors">
+              <Search className="w-4 h-4 text-white/45 shrink-0 pointer-events-none" />
+              <input
+                type="search"
+                value={sidebarSearchQuery}
+                onChange={(e) => setSidebarSearchQuery(e.target.value)}
+                placeholder="Search"
+                aria-label="Search channels and sub-groups"
+                className="w-full min-w-0 bg-transparent text-[13.5px] text-white placeholder:text-white/45 focus:outline-none"
+              />
+              {sidebarSearchQuery ? (
+                <button
+                  type="button"
+                  onClick={() => setSidebarSearchQuery('')}
+                  aria-label="Clear search"
+                  className="p-1 rounded-full text-white/50 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowcaseFilter('all');
+                    setViewMode(viewMode === 'showcase' ? 'chat' : 'showcase');
+                    setMobileSidebarOpen(false);
+                  }}
+                  title="Browse All Shared Creation Links"
+                  className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full text-[11.5px] font-semibold transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                    viewMode === 'showcase'
+                      ? 'bg-[#FFF025] text-black'
+                      : 'bg-[#2B2B32] hover:bg-[#35353E] text-white/90'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+                  <span>Showcase</span>
+                  {unreadShowcaseCount > 0 && viewMode !== 'showcase' && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#FFF025]" />
+                  )}
+                  <ChevronRight className="w-3 h-3 opacity-65 shrink-0" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* ACTIVE ONLINE BUILDERS HORIZONTAL AVATAR STRIP */}
+          <div className="px-3.5 py-2.5 border-b border-white/[0.06] shrink-0">
+            <div className="flex items-start gap-3 overflow-x-auto no-scrollbar">
+              {effectiveOnlineMembers.slice(0, 14).map((member) => {
+                const memberName = getLiveUserDisplayName(member.uid, member.displayName);
+                const memberAvatar = getLiveUserAvatarUrl(member.uid, member.avatarUrl);
+                return (
+                  <button
+                    key={member.uid}
+                    type="button"
+                    onClick={() =>
+                      handleOpenMemberProfile({
+                        uid: member.uid,
+                        displayName: memberName,
+                        avatarUrl: memberAvatar,
+                        avatarColor: member.avatarColor,
+                      })
+                    }
+                    title={`${memberName} — online in #${member.activeChannelId.split('__group__')[0]}`}
+                    className="flex flex-col items-center gap-1 w-14 shrink-0 group cursor-pointer focus:outline-none"
+                  >
+                    <div className="p-[2px] rounded-full bg-gradient-to-tr from-[#0FADFF] via-[#38BDF8] to-[#FFF025] transition-transform duration-150 group-hover:scale-105">
+                      <div className="w-11 h-11 rounded-full bg-[#121214] p-[2px]">
+                        <img
+                          src={memberAvatar}
+                          alt={memberName}
+                          className="w-full h-full rounded-full object-cover bg-[#222227]"
+                        />
+                      </div>
+                    </div>
+                    <span className="text-[11px] font-medium text-white/80 group-hover:text-white truncate w-full text-center leading-tight">
+                      {memberName}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {/* Open Full Members Drawer Tile */}
+              <button
+                type="button"
+                onClick={() => {
+                  setIsProfileMenuOpen(false);
+                  setShowAdminDrawer(false);
+                  setActiveThreadMessage(null);
+                  setShowMembersDrawer(true);
+                  setMobileSidebarOpen(false);
+                }}
+                title={`View all ${registeredUsers.length} verified builders (${liveOnlineCount} online)`}
+                className="flex flex-col items-center gap-1 w-14 shrink-0 group cursor-pointer focus:outline-none"
+              >
+                <div className="w-12 h-12 rounded-full bg-[#1E1E22] group-hover:bg-[#28282F] border border-white/[0.08] flex flex-col items-center justify-center transition-colors">
+                  <Users className="w-4 h-4 text-white/75 group-hover:text-white" />
+                  <span className="text-[10px] font-semibold text-white/60 tabular-nums leading-none mt-0.5">
+                    {registeredUsers.length}
+                  </span>
+                </div>
+                <span className="text-[11px] font-medium text-white/55 group-hover:text-white/90 truncate w-full text-center leading-tight">
+                  Builders
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* COMPACT SEGMENTED CATEGORY FILTER */}
+          {!sidebarSearchQuery.trim() && (
+            <div className="px-3 pt-2 pb-1 flex items-center gap-1 shrink-0">
+              {(
+                [
+                  { id: 'ALL', label: 'All' },
+                  { id: 'SOCIAL', label: 'Chat' },
+                  { id: 'CREATOR SHOWCASES', label: 'Showcases' },
+                  { id: 'INFORMATION', label: 'Info' },
+                ] as const
+              ).map((tab) => {
+                const isTabActive = sidebarCategoryFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setSidebarCategoryFilter(tab.id)}
+                    className={`flex-1 py-1.5 px-2 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      isTabActive
+                        ? 'bg-[#26262C] text-white font-semibold'
+                        : 'text-white/50 hover:text-white/80 hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* SCROLLABLE CONVERSATION LIST (Channels & Sub-Groups) */}
+          <div className="flex-1 overflow-y-auto hub-scroll px-2 py-1.5 space-y-0.5">
+            {(() => {
+              const q = sidebarSearchQuery.trim().toLowerCase();
+              const filteredChannels = allChannels.filter((ch) => {
+                if (q) {
+                  const matchesChannel =
+                    ch.name.toLowerCase().includes(q) ||
+                    ch.description.toLowerCase().includes(q);
+                  const matchesSubGroup = allAccessibleSubGroups.some(
+                    (g) => g.channelId === ch.id && g.name.toLowerCase().includes(q)
+                  );
+                  return matchesChannel || matchesSubGroup;
+                }
+                if (sidebarCategoryFilter === 'ALL') return true;
+                return ch.category === sidebarCategoryFilter;
+              });
+
+              if (filteredChannels.length === 0) {
+                return (
+                  <div className="px-4 py-10 text-center space-y-2">
+                    <p className="text-xs text-white/45">
+                      No rooms match &ldquo;{sidebarSearchQuery}&rdquo;.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setSidebarSearchQuery('')}
+                      className="text-xs font-semibold text-[#0FADFF] hover:underline cursor-pointer"
+                    >
+                      Clear search
+                    </button>
+                  </div>
+                );
+              }
+
+              return filteredChannels.map((channel) => {
+                const isSelected = channel.id === activeChannelId && viewMode === 'chat';
+                const chCfg = channelConfigs[channel.id];
+                const isChannelLocked = chCfg?.isLocked || globalSettings.globalChatLocked;
+                const categoryLinkCount = channel.defaultCreationCategory
+                  ? sharedLinkCountsByCategory[channel.defaultCreationCategory] || 0
+                  : 0;
+                const { hasUnread, hasMention } = channelUnreadMap[channel.id] || {
+                  hasUnread: false,
+                  hasMention: false,
+                };
+                const activity = channelActivityMap[channel.id];
+                const relativeTime = formatCompactRelativeTime(activity?.lastMessageAtMillis);
+                const channelSubGroupsForRow = allAccessibleSubGroups.filter(
+                  (g) =>
+                    g.channelId === channel.id &&
+                    (!q || g.name.toLowerCase().includes(q))
+                );
+                const showNestedSubGroups =
+                  (isSelected && visibleSubGroups.length > 0) ||
+                  (Boolean(q) && channelSubGroupsForRow.length > 0);
+                const nestedList = isSelected && !q ? visibleSubGroups : channelSubGroupsForRow;
+
+                return (
+                  <div key={channel.id} className="space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveChannelId(channel.id);
+                        setActiveSubGroupId(null);
+                        setViewMode('chat');
+                        setMobileSidebarOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-3 px-2.5 py-2.5 rounded-xl text-left transition-colors duration-150 cursor-pointer group ${
+                        isSelected
+                          ? 'bg-[#24242A]'
+                          : 'hover:bg-[#1B1B20]'
+                      }`}
+                    >
+                      {/* Circular Channel Avatar */}
+                      <div className="relative shrink-0">
+                        <div
+                          className={`w-11 h-11 rounded-full flex items-center justify-center text-lg transition-colors ${
+                            isSelected
+                              ? 'bg-[#31313A] ring-2 ring-white/15'
+                              : hasUnread || hasMention
+                                ? 'bg-[#23232A] ring-2 ring-[#0FADFF]/60'
+                                : 'bg-[#1D1D22] group-hover:bg-[#25252C]'
+                          }`}
+                        >
+                          <span>{channel.emoji}</span>
+                        </div>
+                        {hasMention && (
+                          <span
+                            title="You were mentioned"
+                            className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#B11469] text-white text-[9px] font-black flex items-center justify-center ring-2 ring-[#121214]"
+                          >
+                            @
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Center Title + Clean Status Line */}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`text-[14.5px] leading-snug truncate ${
+                              isSelected || hasUnread || hasMention
+                                ? 'font-semibold text-white'
+                                : 'font-medium text-white/90'
+                            }`}
+                          >
+                            {channel.name}
+                          </span>
+                          {isChannelLocked && (
+                            <Lock className="w-3 h-3 text-rose-400/80 shrink-0" />
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 text-[12px] mt-0.5 min-w-0">
+                          {hasMention ? (
+                            <>
+                              <span className="w-2 h-2 rounded-[2px] bg-[#B11469] shrink-0" />
+                              <span className="font-semibold text-[#FF5CA8] truncate">
+                                Mentioned you
+                              </span>
+                              {relativeTime && (
+                                <>
+                                  <span className="text-white/30">·</span>
+                                  <span className="text-white/45 tabular-nums shrink-0">
+                                    {relativeTime}
+                                  </span>
+                                </>
+                              )}
+                            </>
+                          ) : hasUnread ? (
+                            <>
+                              <span className="w-2 h-2 rounded-[2px] bg-[#0FADFF] shrink-0" />
+                              <span className="font-semibold text-[#0FADFF] truncate">
+                                {activity?.lastMessageAuthorName
+                                  ? `New from ${activity.lastMessageAuthorName}`
+                                  : 'New message'}
+                              </span>
+                              {relativeTime && (
+                                <>
+                                  <span className="text-white/30">·</span>
+                                  <span className="text-white/45 tabular-nums shrink-0">
+                                    {relativeTime}
+                                  </span>
+                                </>
+                              )}
+                            </>
+                          ) : activity?.lastMessageAtMillis ? (
+                            <>
+                              <span className="text-white/50 truncate">
+                                {activity.lastMessagePreview
+                                  ? `${activity.lastMessageAuthorName}: ${activity.lastMessagePreview}`
+                                  : `Last active · ${activity.lastMessageAuthorName}`}
+                              </span>
+                              {relativeTime && (
+                                <>
+                                  <span className="text-white/30 shrink-0">·</span>
+                                  <span className="text-white/40 tabular-nums shrink-0">
+                                    {relativeTime}
+                                  </span>
+                                </>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-white/40 truncate">
+                              {channel.description}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Right Subtle Metric / Affordance */}
+                      <div className="shrink-0 flex items-center gap-1.5 text-white/35 group-hover:text-white/65 transition-colors">
+                        {channel.category === 'CREATOR SHOWCASES' && categoryLinkCount > 0 ? (
+                          <span className="text-[11px] font-mono tabular-nums text-white/45">
+                            {categoryLinkCount}
+                          </span>
+                        ) : channelSubGroupsForRow.length > 0 ? (
+                          <span
+                            title={`${channelSubGroupsForRow.length} sub-group${
+                              channelSubGroupsForRow.length === 1 ? '' : 's'
+                            }`}
+                            className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-white/45"
+                          >
+                            <Users className="w-3 h-3" />
+                            <span>{channelSubGroupsForRow.length}</span>
+                          </span>
+                        ) : (
+                          <MessageSquare className="w-4 h-4 opacity-50 group-hover:opacity-90" />
+                        )}
+                      </div>
+                    </button>
+
+                    {/* Nested Sub-Groups under Active / Searched Channel */}
+                    {showNestedSubGroups && nestedList.length > 0 && (
+                      <div className="ml-6 pl-3 pr-1 py-1 space-y-0.5 border-l border-white/[0.08] max-h-48 overflow-y-auto hub-scroll">
+                        {nestedList.map((grp) => {
+                          const isGrpSelected =
+                            activeChannelId === channel.id && activeSubGroupId === grp.id;
+                          return (
+                            <button
+                              key={grp.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveChannelId(channel.id);
+                                setActiveSubGroupId(grp.id);
+                                setViewMode('chat');
+                                setMobileSidebarOpen(false);
+                              }}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer ${
+                                isGrpSelected
+                                  ? 'bg-[#0FADFF]/15 text-[#38BDF8] font-semibold'
+                                  : 'text-white/65 hover:bg-white/[0.05] hover:text-white'
+                              }`}
+                            >
+                              <span className="truncate flex items-center gap-2 min-w-0">
+                                {grp.isPrivate ? (
+                                  <Lock className="w-3 h-3 shrink-0 opacity-75" />
+                                ) : (
+                                  <Users className="w-3 h-3 shrink-0 opacity-70" />
+                                )}
+                                <span className="truncate">{grp.name}</span>
+                              </span>
+                              <span className="text-[10px] font-mono opacity-55 tabular-nums shrink-0">
+                                {grp.memberIds.length}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              });
+            })()}
+          </div>
+
+          {/* COMPACT SIDEBAR FOOTER (Feedback + Back to Website / Sign In) */}
+          <div className="px-3 py-2 border-t border-white/[0.06] bg-[#121214] flex items-center justify-between gap-2 shrink-0">
+            {currentUser && builderProfile ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileSidebarOpen(false);
+                    setShowFeedbackModal(true);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-full text-xs font-medium text-white/65 hover:text-white hover:bg-[#1E1E22] transition-colors cursor-pointer truncate"
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5 text-[#FFF025] shrink-0" />
+                  <span className="truncate">Feedback &amp; Ideas</span>
+                </button>
+                {!isStandaloneApp && (
+                  <button
+                    type="button"
+                    onClick={handleBackToWebsiteFromHub}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium text-white/55 hover:text-white hover:bg-[#1E1E22] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Website</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <div className="w-full flex items-center gap-2">
                 <button
                   type="button"
                   onClick={handleQuickGoogleSignIn}
-                  className="w-full py-2 px-3 rounded-xl bg-[#FFF025] hover:bg-[#ffe500] text-black font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-transform active:scale-95"
+                  className="flex-1 py-2 px-3 rounded-full bg-[#FFF025] hover:bg-[#f2e21f] text-black font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                 >
-                  <LogIn className="w-3.5 h-3.5 stroke-[2.5]" />
-                  <span>Sign In with Google</span>
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Google Sign In</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => onOpenAuthModal('join')}
-                  className="w-full py-1.5 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-white/90 font-bold text-[11px] cursor-pointer transition-colors"
+                  className="py-2 px-3 rounded-full bg-[#222227] hover:bg-[#2C2C33] text-white/90 font-semibold text-xs cursor-pointer transition-colors"
                 >
-                  Or Sign Up with Email
+                  Email
                 </button>
               </div>
             )}
           </div>
         </aside>
 
-        {/* CENTER COLUMN: Live Chat Stream OR Shared Creations Directory */}
-        <main className="flex-1 flex flex-col min-w-0 bg-[#0E1015]">
+        {/* RIGHT CHAT PANE: Clean Top Header + Floating Rounded Chat Surface */}
+        <main className="flex-1 flex flex-col min-w-0 bg-[#121214] lg:p-2.5 lg:pl-2.5">
+          {/* SINGLE UNIFIED CHAT HEADER (matches sleek reference bar above the rounded chat card) */}
+          <header className="h-14 px-2.5 sm:px-3 flex items-center justify-between gap-2 shrink-0 relative z-20">
+            {/* Left: Circular Back Button + Room Avatar + Title */}
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.innerWidth < 1024) {
+                    setMobileSidebarOpen(true);
+                  } else if (viewMode === 'showcase') {
+                    setViewMode('chat');
+                  } else if (activeSubGroupId) {
+                    setActiveSubGroupId(null);
+                  } else if (!isStandaloneApp) {
+                    handleBackToWebsiteFromHub();
+                  }
+                }}
+                title={
+                  viewMode === 'showcase'
+                    ? 'Back to Chat'
+                    : activeSubGroupId
+                      ? 'Back to Main Channel'
+                      : 'Open Conversations / Back'
+                }
+                aria-label="Back or Open Conversations"
+                className="relative w-9 h-9 rounded-full bg-[#1E1E22] hover:bg-[#2A2A31] text-white/85 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <ChevronLeft className="w-5 h-5" />
+                {hasAnyUnreadOtherChannel && (
+                  <span className="lg:hidden absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-[#0FADFF] ring-2 ring-[#121214]" />
+                )}
+              </button>
+
+              <div className="w-9 h-9 rounded-full bg-[#232329] border border-white/[0.06] flex items-center justify-center text-base shrink-0">
+                {viewMode === 'showcase' ? (
+                  <LayoutGrid className="w-4 h-4 text-[#FFF025]" />
+                ) : activeSubGroup ? (
+                  <Users className="w-4 h-4 text-[#0FADFF]" />
+                ) : (
+                  <span>{activeChannel.emoji}</span>
+                )}
+              </div>
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <h1 className="font-semibold text-white text-[15px] tracking-tight truncate leading-tight">
+                    {viewMode === 'showcase'
+                      ? 'All Shared Creations'
+                      : activeSubGroup
+                        ? activeSubGroup.name
+                        : activeChannel.name}
+                  </h1>
+                  {effectiveChatLocked && viewMode === 'chat' && (
+                    <Lock className="w-3.5 h-3.5 text-rose-400 shrink-0" aria-label="Locked" />
+                  )}
+                </div>
+                <div className="text-[11.5px] text-white/45 truncate leading-tight flex items-center gap-1.5">
+                  {viewMode === 'showcase' ? (
+                    <span className="tabular-nums">
+                      {deduplicatedSharedLinks.length} unique links
+                    </span>
+                  ) : activeSubGroup ? (
+                    <>
+                      <span className="shrink-0">#{activeChannel.name}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums shrink-0">
+                        {activeSubGroup.memberIds.length} members
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="tabular-nums shrink-0">
+                        {activeChannelOnlineCount} active here
+                      </span>
+                      <span aria-hidden="true" className="hidden md:inline">·</span>
+                      <span className="hidden md:inline truncate">
+                        {activeChannel.description}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Right: Scalable Sub-Groups Switcher Pill + Grouped Action Pill + Right Circular Button */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {/* Scalable Sub-Groups Vertical Popover Switcher (scales to 100+ sub-groups) */}
+              {viewMode === 'chat' && (
+                <div className="relative" ref={subGroupsDropdownRef}>
+                  <button
+                    type="button"
+                    onClick={() => setIsSubGroupsMenuOpen((prev) => !prev)}
+                    aria-haspopup="listbox"
+                    aria-expanded={isSubGroupsMenuOpen}
+                    title="Switch between Main Channel and Sub-Groups"
+                    className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-full text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      isSubGroupsMenuOpen || activeSubGroupId
+                        ? 'bg-[#2A2A32] text-white border border-white/[0.14]'
+                        : 'bg-[#1E1E22] hover:bg-[#28282F] text-white/85 border border-white/[0.06]'
+                    }`}
+                  >
+                    {activeSubGroup?.isPrivate ? (
+                      <Lock className="w-3.5 h-3.5 text-[#0FADFF] shrink-0" />
+                    ) : (
+                      <Users className="w-3.5 h-3.5 text-white/65 shrink-0" />
+                    )}
+                    <span className="hidden sm:inline max-w-[120px] truncate">
+                      {activeSubGroup ? activeSubGroup.name : 'Sub-Groups'}
+                    </span>
+                    <span className="text-[11px] font-mono text-white/50 tabular-nums">
+                      {visibleSubGroups.length}
+                    </span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 text-white/55 transition-transform duration-150 ${
+                        isSubGroupsMenuOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {isSubGroupsMenuOpen && (() => {
+                    const filteredSubGroups = filterSubGroupsList(
+                      visibleSubGroups,
+                      subGroupSearchQuery
+                    );
+                    return (
+                      <div
+                        role="listbox"
+                        aria-label={`Sub-groups in #${activeChannel.name}`}
+                        className="absolute right-0 top-full mt-2 w-[min(calc(100vw-1.5rem),21rem)] rounded-2xl bg-[#1C1C21] border border-white/[0.1] shadow-[0_20px_50px_rgba(0,0,0,0.8)] overflow-hidden z-50 chat-pop-in"
+                      >
+                        <div className="px-3.5 py-2.5 border-b border-white/[0.07] flex items-center justify-between gap-2">
+                          <div className="text-xs font-semibold text-white truncate">
+                            {activeChannel.name} Rooms
+                          </div>
+                          <span className="text-[11px] font-mono text-white/45 tabular-nums shrink-0">
+                            {visibleSubGroups.length}{' '}
+                            {visibleSubGroups.length === 1 ? 'sub-group' : 'sub-groups'}
+                          </span>
+                        </div>
+
+                        {visibleSubGroups.length >= 4 && (
+                          <div className="p-2 border-b border-white/[0.07]">
+                            <div className="relative">
+                              <Search className="w-3.5 h-3.5 text-white/40 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                              <input
+                                type="search"
+                                value={subGroupSearchQuery}
+                                onChange={(e) => setSubGroupSearchQuery(e.target.value)}
+                                placeholder="Search sub-groups..."
+                                autoFocus
+                                className="w-full h-8 pl-8 pr-3 rounded-full bg-[#121214] border border-white/[0.1] focus:border-[#0FADFF] text-xs text-white placeholder:text-white/40 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="max-h-72 overflow-y-auto hub-scroll p-1.5 space-y-0.5">
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={!activeSubGroupId}
+                            onClick={() => {
+                              setActiveSubGroupId(null);
+                              setViewMode('chat');
+                              setIsSubGroupsMenuOpen(false);
+                            }}
+                            className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left text-xs transition-colors cursor-pointer ${
+                              !activeSubGroupId
+                                ? 'bg-[#0FADFF]/15 text-[#38BDF8] font-semibold'
+                                : 'text-white/80 hover:bg-white/[0.06] hover:text-white font-medium'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <span className="text-sm">{activeChannel.emoji}</span>
+                              <span className="truncate">Main Room</span>
+                            </span>
+                            {!activeSubGroupId && <Check className="w-3.5 h-3.5 shrink-0" />}
+                          </button>
+
+                          <div className="px-3 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-white/40">
+                            Sub-Groups
+                          </div>
+
+                          {filteredSubGroups.length === 0 ? (
+                            <div className="px-3 py-4 text-center text-xs text-white/45">
+                              {visibleSubGroups.length === 0
+                                ? 'No sub-groups in this room yet.'
+                                : 'No sub-groups match your search.'}
+                            </div>
+                          ) : (
+                            filteredSubGroups.map((grp) => {
+                              const isGrpSelected = activeSubGroupId === grp.id;
+                              return (
+                                <button
+                                  key={grp.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isGrpSelected}
+                                  onClick={() => {
+                                    setActiveSubGroupId(grp.id);
+                                    setViewMode('chat');
+                                    setIsSubGroupsMenuOpen(false);
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left text-xs transition-colors cursor-pointer ${
+                                    isGrpSelected
+                                      ? 'bg-[#0FADFF]/15 text-[#38BDF8] font-semibold'
+                                      : 'text-white/80 hover:bg-white/[0.06] hover:text-white font-medium'
+                                  }`}
+                                >
+                                  <span className="flex items-center gap-2 min-w-0 flex-1">
+                                    {grp.isPrivate ? (
+                                      <Lock className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                                    ) : (
+                                      <Users className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                                    )}
+                                    <span className="min-w-0 flex-1">
+                                      <span className="block truncate">{grp.name}</span>
+                                      {grp.description && (
+                                        <span className="block text-[10px] text-white/45 font-normal truncate">
+                                          {grp.description}
+                                        </span>
+                                      )}
+                                    </span>
+                                  </span>
+                                  <span className="flex items-center gap-1.5 shrink-0">
+                                    <span className="text-[10px] font-mono text-white/45 tabular-nums">
+                                      {grp.memberIds.length}
+                                    </span>
+                                    {isGrpSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {currentUser && canUserCreateSubGroup && (
+                          <div className="p-1.5 border-t border-white/[0.07]">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsSubGroupsMenuOpen(false);
+                                setShowCreateGroupModal(true);
+                              }}
+                              className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] text-xs font-semibold text-[#0FADFF] transition-colors cursor-pointer"
+                            >
+                              <FolderPlus className="w-3.5 h-3.5" />
+                              <span>Create Sub-Group</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {/* Grouped Pill Action Cluster (Members + Group Manage / New Group) */}
+              <div className="inline-flex items-center h-9 px-1 rounded-full bg-[#1E1E22] border border-white/[0.06]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsProfileMenuOpen(false);
+                    setShowAdminDrawer(false);
+                    setActiveThreadMessage(null);
+                    setShowMembersDrawer((prev) => !prev);
+                  }}
+                  title={`${liveOnlineCount} online · View all builders`}
+                  className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full text-xs font-medium tabular-nums transition-colors cursor-pointer ${
+                    showMembersDrawer
+                      ? 'bg-[#2F2F38] text-white'
+                      : 'text-white/80 hover:text-white hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>{liveOnlineCount}</span>
+                </button>
+
+                {activeSubGroup && viewMode === 'chat' && (
+                  <>
+                    <span className="w-px h-4 bg-white/[0.1] mx-0.5" aria-hidden="true" />
+                    <button
+                      type="button"
+                      onClick={() => setShowManageGroupModal(true)}
+                      title="Manage Sub-Group Members"
+                      className="inline-flex items-center justify-center w-7 h-7 rounded-full text-white/80 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
+
+                {currentUser && canUserCreateSubGroup && viewMode === 'chat' && (
+                  <>
+                    <span className="w-px h-4 bg-white/[0.1] mx-0.5 hidden sm:block" aria-hidden="true" />
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateGroupModal(true)}
+                      title="Create New Sub-Group"
+                      className="hidden sm:inline-flex items-center justify-center w-7 h-7 rounded-full text-white/80 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {/* Rightmost Circular Action Button: Admin/Mod Center OR Notification Settings */}
+              {isModeratorAnywhere ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const defaultCh =
+                      isSuperAdmin ||
+                      isGlobalModerator ||
+                      moderatedChannelIds.includes(activeChannelId)
+                        ? activeChannelId
+                        : moderatedChannelIds[0] || activeChannelId;
+                    setSelectedAdminChannelId(defaultCh);
+                    setAdminTab(
+                      openReportsCount > 0
+                        ? 'reports'
+                        : isSuperAdmin
+                          ? 'overview'
+                          : 'channels'
+                    );
+                    setActiveThreadMessage(null);
+                    setShowMembersDrawer(false);
+                    setIsProfileMenuOpen(false);
+                    setShowAdminDrawer(true);
+                  }}
+                  title={isSuperAdmin ? 'Admin Control Center' : 'Channel Mod Center'}
+                  aria-label="Open Moderation Center"
+                  className="relative w-9 h-9 rounded-full bg-[#1E1E22] hover:bg-[#2A2A31] border border-white/[0.06] text-[#FFF025] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0) > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#FFF025] text-black text-[9px] font-black flex items-center justify-center tabular-nums ring-2 ring-[#121214]">
+                      {openReportsCount + (isSuperAdmin ? pendingHubRequestsCount : 0)}
+                    </span>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleOpenProfileSettings('notifications')}
+                  title="Notification Settings"
+                  aria-label="Notification Settings"
+                  className="w-9 h-9 rounded-full bg-[#1E1E22] hover:bg-[#2A2A31] border border-white/[0.06] text-white/80 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                >
+                  <Bell className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </header>
+
+          {/* FLOATING ROUNDED DARK CHAT SURFACE (matches sleek matte card canvas in reference) */}
+          <div className="flex-1 flex flex-col min-h-0 bg-[#1B1B1F] rounded-t-2xl lg:rounded-2xl border border-white/[0.06] overflow-hidden">
           {viewMode === 'showcase' ? (
             /* SHARED LINKS & COVERS DIRECTORY VIEW (CLEAN LIST LAYOUT WITH SIDE PREVIEW) */
             <div className="flex-1 overflow-y-auto hub-scroll p-4 sm:p-6">
@@ -6391,266 +6970,43 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
           ) : (
             /* DISCORD-STYLE REAL-TIME CHAT FEED */
             <>
-              {/* COMPACT SCALABLE ROOM & SUB-GROUPS SWITCHER BAR (replaces sprawling horizontal tabs) */}
-              <div className="bg-[#101218] border-b border-white/[0.07] px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 shrink-0 relative z-20">
-                <div className="flex items-center gap-1.5 min-w-0" ref={subGroupsDropdownRef}>
-                  {activeSubGroupId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveSubGroupId(null);
-                        setIsSubGroupsMenuOpen(false);
-                      }}
-                      title="Back to Main Channel"
-                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs font-medium text-white/75 hover:text-white transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-                    >
-                      <ChevronLeft className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Main</span>
-                    </button>
-                  )}
-
-                  <div className="relative min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => setIsSubGroupsMenuOpen((prev) => !prev)}
-                      aria-haspopup="listbox"
-                      aria-expanded={isSubGroupsMenuOpen}
-                      className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors cursor-pointer max-w-[230px] sm:max-w-[300px] ${
-                        isSubGroupsMenuOpen || activeSubGroupId
-                          ? 'bg-white/[0.07] border-white/[0.14] text-white font-semibold'
-                          : 'bg-white/[0.04] border-white/[0.08] text-white/85 hover:bg-white/[0.08] font-medium'
-                      }`}
-                    >
-                      {activeSubGroup ? (
-                        activeSubGroup.isPrivate ? (
-                          <Lock className="w-3.5 h-3.5 text-[#FFF025] shrink-0" />
-                        ) : (
-                          <Users className="w-3.5 h-3.5 text-[#FFF025] shrink-0" />
-                        )
-                      ) : (
-                        <Users className="w-3.5 h-3.5 text-white/55 shrink-0" />
-                      )}
-
-                      <span className="truncate">
-                        {activeSubGroup ? activeSubGroup.name : 'Sub-Groups'}
-                      </span>
-
-                      <span className="text-[10px] font-mono text-white/55 tabular-nums shrink-0">
-                        ({visibleSubGroups.length})
-                      </span>
-
-                      <ChevronDown
-                        className={`w-3.5 h-3.5 text-white/55 shrink-0 transition-transform ${
-                          isSubGroupsMenuOpen ? 'rotate-180' : ''
-                        }`}
-                      />
-                    </button>
-
-                    {/* Clean Vertical Sub-Groups Popover List (scales smoothly to 100+ sub-groups) */}
-                    {isSubGroupsMenuOpen && (() => {
-                      const filteredSubGroups = filterSubGroupsList(
-                        visibleSubGroups,
-                        subGroupSearchQuery
-                      );
-                      return (
-                        <div
-                          role="listbox"
-                          aria-label={`Sub-groups in #${activeChannel.name}`}
-                          className="absolute left-0 top-full mt-1.5 w-[min(calc(100vw-1.5rem),21rem)] rounded-xl bg-[#161820] border border-white/[0.12] shadow-[0_18px_48px_rgba(0,0,0,0.75)] overflow-hidden z-50"
-                        >
-                          <div className="px-3 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2">
-                            <div className="text-xs font-semibold text-white truncate">
-                              #{activeChannel.name} Rooms
-                            </div>
-                            <span className="text-[10px] font-mono text-white/45 tabular-nums shrink-0">
-                              {visibleSubGroups.length}{' '}
-                              {visibleSubGroups.length === 1 ? 'sub-group' : 'sub-groups'}
-                            </span>
-                          </div>
-
-                          {visibleSubGroups.length >= 4 && (
-                            <div className="p-2 border-b border-white/[0.07]">
-                              <div className="relative">
-                                <Search className="w-3.5 h-3.5 text-white/40 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                                <input
-                                  type="search"
-                                  value={subGroupSearchQuery}
-                                  onChange={(e) => setSubGroupSearchQuery(e.target.value)}
-                                  placeholder="Search sub-groups..."
-                                  autoFocus
-                                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-[#101218] border border-white/[0.1] focus:border-[#FFF025] text-xs text-white placeholder:text-white/40 focus:outline-none"
-                                />
-                              </div>
-                            </div>
-                          )}
-
-                          <div className="max-h-72 overflow-y-auto hub-scroll p-1.5 space-y-0.5">
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={!activeSubGroupId}
-                              onClick={() => {
-                                setActiveSubGroupId(null);
-                                setViewMode('chat');
-                                setIsSubGroupsMenuOpen(false);
-                              }}
-                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
-                                !activeSubGroupId
-                                  ? 'bg-[#FFF025]/15 text-[#FFF025] font-semibold'
-                                  : 'text-white/80 hover:bg-white/[0.06] hover:text-white font-medium'
-                              }`}
-                            >
-                              <span className="flex items-center gap-2 min-w-0">
-                                <span className="font-mono text-white/45">#</span>
-                                <span className="truncate">Main Channel</span>
-                              </span>
-                              {!activeSubGroupId && <Check className="w-3.5 h-3.5 shrink-0" />}
-                            </button>
-
-                            <div className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-white/40">
-                              Sub-Groups
-                            </div>
-
-                            {filteredSubGroups.length === 0 ? (
-                              <div className="px-3 py-4 text-center text-xs text-white/45">
-                                {visibleSubGroups.length === 0
-                                  ? 'No sub-groups created in this channel yet.'
-                                  : 'No sub-groups match your search.'}
-                              </div>
-                            ) : (
-                              filteredSubGroups.map((grp) => {
-                                const isGrpSelected = activeSubGroupId === grp.id;
-                                return (
-                                  <button
-                                    key={grp.id}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={isGrpSelected}
-                                    onClick={() => {
-                                      setActiveSubGroupId(grp.id);
-                                      setViewMode('chat');
-                                      setIsSubGroupsMenuOpen(false);
-                                    }}
-                                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
-                                      isGrpSelected
-                                        ? 'bg-[#FFF025]/15 text-[#FFF025] font-semibold'
-                                        : 'text-white/80 hover:bg-white/[0.06] hover:text-white font-medium'
-                                    }`}
-                                  >
-                                    <span className="flex items-center gap-2 min-w-0 flex-1">
-                                      {grp.isPrivate ? (
-                                        <Lock className="w-3.5 h-3.5 shrink-0 opacity-75" />
-                                      ) : (
-                                        <Users className="w-3.5 h-3.5 shrink-0 opacity-70" />
-                                      )}
-                                      <span className="min-w-0 flex-1">
-                                        <span className="block truncate">{grp.name}</span>
-                                        {grp.description && (
-                                          <span className="block text-[10px] text-white/45 font-normal truncate">
-                                            {grp.description}
-                                          </span>
-                                        )}
-                                      </span>
-                                    </span>
-                                    <span className="flex items-center gap-1.5 shrink-0">
-                                      <span className="text-[10px] font-mono text-white/45 tabular-nums">
-                                        {grp.memberIds.length}
-                                      </span>
-                                      {isGrpSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
-                                    </span>
-                                  </button>
-                                );
-                              })
-                            )}
-                          </div>
-
-                          {currentUser && canUserCreateSubGroup && (
-                            <div className="p-1.5 border-t border-white/[0.08]">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setIsSubGroupsMenuOpen(false);
-                                  setShowCreateGroupModal(true);
-                                }}
-                                className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-[#FFF025] transition-colors cursor-pointer"
-                              >
-                                <FolderPlus className="w-3.5 h-3.5" />
-                                <span>Create New Sub-Group</span>
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {activeSubGroup && (
-                    <button
-                      type="button"
-                      onClick={() => setShowManageGroupModal(true)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-xs font-medium text-white/85 cursor-pointer whitespace-nowrap transition-colors"
-                    >
-                      <Users className="w-3.5 h-3.5 text-[#FFF025]/85" />
-                      <span className="hidden sm:inline">Members</span>
-                      <span className="font-mono text-[11px] tabular-nums">
-                        ({activeSubGroup.memberIds.length})
-                      </span>
-                    </button>
-                  )}
-
-                  {currentUser && canUserCreateSubGroup && (
-                    <button
-                      type="button"
-                      onClick={() => setShowCreateGroupModal(true)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-xs font-medium text-[#FFF025] cursor-pointer shrink-0 whitespace-nowrap transition-colors"
-                    >
-                      <FolderPlus className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">New Sub-Group</span>
-                      <span className="sm:hidden">New</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
               {/* Showcase Category Header Toolbar (only on main showcase channel, never inside a sub-group) */}
               {activeChannel.defaultCreationCategory && !activeSubGroupId && !effectiveBanLinks && !isKickedFromActiveChannel && (
-                <div className="bg-[#12141C] border-b border-white/[0.07] px-3 sm:px-5 py-2.5 shrink-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="bg-[#202026] border-b border-white/[0.06] px-3 sm:px-5 py-2.5 shrink-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <div className="flex items-center gap-2 text-xs text-white/80 min-w-0">
-                    <span className="font-bold text-white shrink-0">
+                    <span className="font-semibold text-white shrink-0">
                       {activeChannel.name}
                     </span>
                     <span aria-hidden="true" className="text-white/35">·</span>
-                    <span className="font-mono text-[#FFF025] font-bold tabular-nums shrink-0">
+                    <span className="font-mono text-[#FFF025] font-semibold tabular-nums shrink-0">
                       {activeChannelCategoryLinks.length}{' '}
                       {activeChannelCategoryLinks.length === 1 ? 'link' : 'links'}
                     </span>
                     <span aria-hidden="true" className="text-white/35 hidden md:inline">·</span>
-                    <span className="text-white/60 truncate hidden md:inline">
+                    <span className="text-white/55 truncate hidden md:inline">
                       Showing only {activeChannel.name.toLowerCase()} shared across Build Buds.
                     </span>
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
                     <div className="relative flex-1 sm:w-44">
-                      <Search className="w-3.5 h-3.5 text-white/40 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <Search className="w-3.5 h-3.5 text-white/40 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type="search"
                         value={channelDirectorySearchQuery}
                         onChange={(e) => setChannelDirectorySearchQuery(e.target.value)}
                         placeholder={`Search ${activeChannel.name.toLowerCase()}...`}
-                        className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-[#101218] border border-white/15 focus:border-[#FFF025] text-xs text-white placeholder:text-white/40 focus:outline-none"
+                        className="w-full h-8 pl-8 pr-3 rounded-full bg-[#16161A] border border-white/[0.09] focus:border-[#0FADFF] text-xs text-white placeholder:text-white/40 focus:outline-none"
                       />
                     </div>
 
-                    <div className="inline-flex items-center h-8 rounded-lg bg-[#101218] border border-white/15 p-0.5 shrink-0">
+                    <div className="inline-flex items-center h-8 rounded-full bg-[#16161A] border border-white/[0.09] p-0.5 shrink-0">
                       <button
                         type="button"
                         onClick={() => setChannelDirectorySortOrder('newest')}
-                        className={`inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                        className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                           channelDirectorySortOrder === 'newest'
-                            ? 'bg-[#FFF025] text-black font-black'
+                            ? 'bg-[#FFF025] text-black font-bold'
                             : 'text-white/70 hover:text-white'
                         }`}
                       >
@@ -6660,9 +7016,9 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                       <button
                         type="button"
                         onClick={() => setChannelDirectorySortOrder('oldest')}
-                        className={`h-7 px-2 rounded-md text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                        className={`h-7 px-2.5 rounded-full text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                           channelDirectorySortOrder === 'oldest'
-                            ? 'bg-[#FFF025] text-black font-black'
+                            ? 'bg-[#FFF025] text-black font-bold'
                             : 'text-white/70 hover:text-white'
                         }`}
                       >
@@ -6676,7 +7032,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                         setLinkCategoryInput(activeChannel.defaultCreationCategory!);
                         setShowAttachmentDrawer(true);
                       }}
-                      className="h-8 px-2.5 rounded-lg bg-[#FFF025]/15 hover:bg-[#FFF025]/25 border border-[#FFF025]/35 text-xs font-bold text-[#FFF025] cursor-pointer whitespace-nowrap"
+                      className="h-8 px-3 rounded-full bg-[#FFF025]/15 hover:bg-[#FFF025]/25 border border-[#FFF025]/35 text-xs font-semibold text-[#FFF025] cursor-pointer whitespace-nowrap transition-colors"
                     >
                       + Share {activeChannel.name.replace(/s$/, '')}
                     </button>
@@ -6686,7 +7042,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
               {/* Pinned Messages Bar (Visible when channel has pinned messages) */}
               {!isKickedFromActiveChannel && pinnedMessagesInChannel.length > 0 && (
-                <div className="bg-[#181a22] border-b border-[#FFF025]/25 px-3 sm:px-5 py-2 shrink-0">
+                <div className="bg-[#222228] border-b border-white/[0.07] px-3 sm:px-5 py-2 shrink-0">
                   <div className="flex items-center justify-between gap-2">
                     <button
                       type="button"
@@ -7212,13 +7568,13 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                             {showDateDivider && (
                               <div
                                 data-chat-date-label={dateLabel}
-                                className="flex items-center gap-3 py-3 select-none"
+                                className="flex items-center gap-3 py-3.5 select-none"
                               >
-                                <span className="h-px flex-1 bg-white/[0.07]" />
-                                <span className="px-3 py-0.5 rounded-full bg-[#161820] border border-white/[0.08] text-[11px] font-medium text-white/65 tabular-nums whitespace-nowrap">
+                                <span className="h-px flex-1 bg-white/[0.06]" />
+                                <span className="text-[11px] font-medium text-white/45 tabular-nums whitespace-nowrap">
                                   {dateLabel}
                                 </span>
-                                <span className="h-px flex-1 bg-white/[0.07]" />
+                                <span className="h-px flex-1 bg-white/[0.06]" />
                               </div>
                             )}
 
@@ -7230,14 +7586,14 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                                 aria-label={`${streamUnreadBoundary.unreadCount} unread messages`}
                                 className="flex items-center gap-3 py-2.5 select-none"
                               >
-                                <span className="h-px flex-1 bg-[#FFF025]/35" />
-                                <span className="px-3 py-0.5 rounded-full bg-[#FFF025]/12 border border-[#FFF025]/35 text-[11px] font-semibold text-[#FFF025] tabular-nums whitespace-nowrap">
+                                <span className="h-px flex-1 bg-[#0FADFF]/45" />
+                                <span className="text-[11px] font-semibold text-[#0FADFF] tabular-nums whitespace-nowrap">
                                   {streamUnreadBoundary.unreadCount}{' '}
                                   {streamUnreadBoundary.unreadCount === 1
-                                    ? 'Unread Message'
-                                    : 'Unread Messages'}
+                                    ? 'New Message'
+                                    : 'New Messages'}
                                 </span>
-                                <span className="h-px flex-1 bg-[#FFF025]/35" />
+                                <span className="h-px flex-1 bg-[#0FADFF]/45" />
                               </div>
                             )}
 
@@ -7378,19 +7734,19 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                                     WebkitTouchCallout: 'none',
                                   }
                             }
-                            className={`group relative rounded-xl px-2 sm:px-2.5 -mx-2 sm:-mx-2.5 hover:bg-white/[0.035] transition-all duration-200 ${
-                              isFirstInGroup ? 'mt-4 first:mt-0 pt-1.5 pb-1' : 'mt-0.5 py-0.5'
+                            className={`group relative rounded-2xl px-2.5 sm:px-3 -mx-2.5 sm:-mx-3 hover:bg-white/[0.03] transition-colors duration-150 chat-msg-enter ${
+                              isFirstInGroup ? 'mt-4 first:mt-0 pt-2 pb-1' : 'mt-0.5 py-0.5'
                             } ${
                               isHighlightedForMe
-                                ? 'bg-[#FFF025]/[0.05] border-l-2 border-l-[#FFF025]'
+                                ? 'bg-[#FFF025]/[0.06] ring-1 ring-inset ring-[#FFF025]/25'
                                 : ''
                             } ${
-                              msg.isPinned
-                                ? 'bg-[#FFF025]/[0.03] border-l-2 border-l-[#FFF025]/60'
+                              msg.isPinned && !isHighlightedForMe
+                                ? 'bg-white/[0.03] ring-1 ring-inset ring-white/[0.08]'
                                 : ''
                             } ${
                               isJumpHighlighted
-                                ? 'ring-2 ring-[#FFF025] bg-[#FFF025]/15 shadow-[0_0_24px_rgba(255,240,37,0.2)]'
+                                ? 'ring-2 ring-[#0FADFF] bg-[#0FADFF]/12 shadow-[0_0_24px_rgba(15,173,255,0.2)]'
                                 : ''
                             }`}
                           >
@@ -8031,24 +8387,24 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                     onClick={handleScrollToBottom}
                     title="Jump to latest message"
                     aria-label="Jump to latest message"
-                    className="absolute bottom-4 right-4 sm:right-6 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#FFF025] hover:bg-[#f2e21f] text-black shadow-lg text-xs font-semibold cursor-pointer transition-colors"
+                    className="absolute bottom-4 right-4 sm:right-6 z-20 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#2A2A32] hover:bg-[#35353F] border border-white/[0.1] text-white shadow-xl text-xs font-semibold cursor-pointer transition-all duration-150 active:scale-95 chat-pop-in"
                   >
-                    <ArrowDown className="w-3.5 h-3.5 stroke-[2.5]" />
+                    <ArrowDown className="w-3.5 h-3.5 text-[#0FADFF] stroke-[2.5]" />
                     <span className="hidden sm:inline">Latest</span>
                   </button>
                 )}
                 </div>
               )}
 
-              {/* BOTTOM COMPOSER AREA */}
-              <div className="p-2.5 sm:px-5 sm:pb-3.5 bg-[#101218] border-t border-white/[0.07] space-y-2">
+              {/* BOTTOM FLOATING PILL COMPOSER AREA (matches sleek reference composer) */}
+              <div className="px-3 sm:px-4 py-3 bg-[#1B1B1F] border-t border-white/[0.05] space-y-2 relative">
                 {/* Single Calm Inline Typing Status Line */}
                 {typingUsersInChannel.length > 0 && (
-                  <div className="px-1 flex items-center gap-2 text-xs text-white/55">
+                  <div className="px-2 flex items-center gap-2 text-xs text-white/55">
                     <span className="inline-flex items-center gap-0.5">
-                      <span className="w-1 h-1 rounded-full bg-white/60 animate-bounce [animation-delay:-0.3s]" />
-                      <span className="w-1 h-1 rounded-full bg-white/60 animate-bounce [animation-delay:-0.15s]" />
-                      <span className="w-1 h-1 rounded-full bg-white/60 animate-bounce" />
+                      <span className="w-1 h-1 rounded-full bg-[#0FADFF] animate-bounce [animation-delay:-0.3s]" />
+                      <span className="w-1 h-1 rounded-full bg-[#0FADFF] animate-bounce [animation-delay:-0.15s]" />
+                      <span className="w-1 h-1 rounded-full bg-[#0FADFF] animate-bounce" />
                     </span>
                     <span className="font-medium text-white/80">
                       {typingUsersInChannel.map((u) => u.displayName).join(', ')}
@@ -8061,17 +8417,17 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
                 {/* Suspended Account Read-Only Banner */}
                 {userStatus === 'suspended' && (
-                  <div className="px-3.5 py-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-bold flex items-center gap-2">
+                  <div className="px-3.5 py-2 rounded-2xl bg-amber-500/12 border border-amber-500/25 text-amber-300 text-xs font-medium flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0" />
                     <span>
-                      Your account is currently suspended (Read-Only Mode). You can browse channels and read messages, but posting and reacting are disabled.
+                      Your account is currently suspended (Read-Only Mode). You can read messages, but posting and reacting are disabled.
                     </span>
                   </div>
                 )}
 
                 {/* Channel Locked / Member Posting Disabled Notice */}
                 {!canUserSendMessageInChannel && userStatus === 'active' && !isKickedFromActiveChannel && (
-                  <div className="px-3.5 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center gap-2">
+                  <div className="px-3.5 py-2 rounded-2xl bg-rose-500/12 border border-rose-500/25 text-rose-300 text-xs font-medium flex items-center gap-2">
                     <Lock className="w-4 h-4 shrink-0" />
                     <span>
                       {effectiveChatLocked
@@ -8083,24 +8439,34 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
                 {/* Notices & Errors */}
                 {composerError && (
-                  <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      <span>{composerError}</span>
+                  <div className="px-3.5 py-2 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs font-medium flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                      <span className="truncate">{composerError}</span>
                     </div>
-                    <button onClick={() => setComposerError(null)} className="cursor-pointer">
+                    <button
+                      type="button"
+                      onClick={() => setComposerError(null)}
+                      aria-label="Dismiss composer error"
+                      className="cursor-pointer p-1 text-rose-300 hover:text-white shrink-0"
+                    >
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 )}
 
                 {composerNotice && (
-                  <div className="px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-bold flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      <span>{composerNotice}</span>
+                  <div className="px-3.5 py-2 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-xs font-medium flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                      <span className="truncate">{composerNotice}</span>
                     </div>
-                    <button onClick={() => setComposerNotice(null)} className="cursor-pointer">
+                    <button
+                      type="button"
+                      onClick={() => setComposerNotice(null)}
+                      aria-label="Dismiss composer notice"
+                      className="cursor-pointer p-1 text-emerald-300 hover:text-white shrink-0"
+                    >
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
@@ -8108,12 +8474,12 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
                 {/* Replying-To Banner */}
                 {replyingTo && (
-                  <div className="flex items-center justify-between px-3.5 py-1.5 rounded-xl bg-[#1f2129] border border-white/10 text-xs">
+                  <div className="flex items-center justify-between px-3.5 py-2 rounded-2xl bg-[#24242B] border border-white/[0.08] text-xs chat-pop-in">
                     <div className="flex items-center gap-2 truncate">
-                      <Reply className="w-3.5 h-3.5 text-[#FFF025] shrink-0" />
-                      <span className="text-white/65 shrink-0">Replying to</span>
+                      <Reply className="w-3.5 h-3.5 text-[#0FADFF] shrink-0" />
+                      <span className="text-white/60 shrink-0">Replying to</span>
                       <span
-                        className="font-bold shrink-0"
+                        className="font-semibold shrink-0"
                         style={{ color: replyingTo.authorColor || '#FFF025' }}
                       >
                         @{replyingTo.authorName}
@@ -8125,7 +8491,8 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                     <button
                       type="button"
                       onClick={() => setReplyingTo(null)}
-                      className="text-white/50 hover:text-white cursor-pointer shrink-0"
+                      aria-label="Cancel reply"
+                      className="text-white/50 hover:text-white cursor-pointer shrink-0 p-0.5"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -8137,7 +8504,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                   linkUrlInput &&
                   effectiveEnableLinkPreviews &&
                   (!effectiveBanLinks || isSuperAdmin || isCurrentChannelModerator) && (
-                    <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-[#141720] border border-white/[0.09] text-xs">
+                    <div className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-2xl bg-[#24242B] border border-white/[0.08] text-xs chat-pop-in">
                       <div className="flex items-center gap-2.5 min-w-0">
                         {customCoverDataUrl || fetchedLinkPreviewImage ? (
                           <img
@@ -8146,11 +8513,11 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                             onError={(e) => {
                               e.currentTarget.style.display = 'none';
                             }}
-                            className="w-10 h-10 rounded-lg object-cover border border-white/[0.1] shrink-0"
+                            className="w-10 h-10 rounded-xl object-cover border border-white/[0.1] shrink-0"
                           />
                         ) : (
-                          <div className="w-9 h-9 rounded-lg bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
-                            <LinkIcon className="w-3.5 h-3.5 text-[#FFF025]/85" />
+                          <div className="w-9 h-9 rounded-xl bg-white/[0.05] border border-white/[0.08] flex items-center justify-center shrink-0">
+                            <LinkIcon className="w-3.5 h-3.5 text-[#0FADFF]" />
                           </div>
                         )}
                         <div className="min-w-0">
@@ -8158,7 +8525,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                             <span className="font-semibold text-white truncate">
                               {linkTitleInput || fetchedLinkPreviewTitle || linkUrlInput}
                             </span>
-                            <span className="text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-white/[0.06] text-[#FFF025]/90">
+                            <span className="text-[10px] font-mono uppercase text-white/50 shrink-0">
                               {linkCategoryInput}
                             </span>
                             {isFetchingLinkPreview && (
@@ -8186,7 +8553,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                               setFetchedLinkPreviewDesc(meta.description || '');
                             }
                           }}
-                          className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white/75 font-medium text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
+                          className="px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/80 font-medium text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
                           title="Re-fetch live link preview"
                         >
                           <RefreshCw className={`w-3 h-3 ${isFetchingLinkPreview ? 'animate-spin' : ''}`} />
@@ -8195,7 +8562,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                         <button
                           type="button"
                           onClick={() => setShowAttachmentDrawer(true)}
-                          className="px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-white font-medium text-[11px] cursor-pointer transition-colors"
+                          className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white font-medium text-[11px] cursor-pointer transition-colors"
                         >
                           Customize
                         </button>
@@ -8221,10 +8588,10 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
                 {/* Attach Link & Upload Cover Art Drawer */}
                 {showAttachmentDrawer && (!effectiveBanLinks || isSuperAdmin || isCurrentChannelModerator) && (
-                  <div className="p-3.5 rounded-2xl bg-[#141720] border border-white/[0.09] space-y-3">
+                  <div className="p-3.5 rounded-2xl bg-[#24242B] border border-white/[0.09] space-y-3 chat-pop-in">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-white">
-                        <LinkIcon className="w-3.5 h-3.5 text-[#FFF025]" />
+                        <LinkIcon className="w-3.5 h-3.5 text-[#0FADFF]" />
                         <span>Attach Creation Link &amp; Cover</span>
                       </div>
                       <button
@@ -8246,7 +8613,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                           onChange={(e) =>
                             setLinkCategoryInput(e.target.value as CreationCategory)
                           }
-                          className="w-full px-2.5 py-2 rounded-xl bg-[#0E1016] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-[#FFF025]/60"
+                          className="w-full px-2.5 py-2 rounded-xl bg-[#16161B] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-[#0FADFF]"
                         >
                           <option value="game">🎮 Game Link</option>
                           <option value="website">🌐 Website Link</option>
@@ -8266,7 +8633,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                             setLinkUrlInput(e.target.value);
                           }}
                           placeholder="https://your-site.netlify.app"
-                          className="w-full px-3 py-2 rounded-xl bg-[#0E1016] border border-white/[0.1] text-xs text-white placeholder-white/30 focus:outline-none focus:border-[#FFF025]/60"
+                          className="w-full px-3 py-2 rounded-xl bg-[#16161B] border border-white/[0.1] text-xs text-white placeholder-white/30 focus:outline-none focus:border-[#0FADFF]"
                         />
                         <div className="text-[10px] text-white/45 mt-1">
                           Private Hub accepts any http/https link (Netlify, Vercel, .com, .name.ng, Google Drive, GitHub).
@@ -8275,16 +8642,16 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
 
                       <div className="sm:col-span-4">
                         <label className="block text-[10px] font-semibold uppercase tracking-wider text-white/45 mb-1">
-                          Cover Image (Cloudinary — Optional)
+                          Cover Image (Optional)
                         </label>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
                             onClick={() => fileInputRef.current?.click()}
                             disabled={isCompressingImage}
-                            className="flex-1 py-2 px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-xs font-medium text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                            className="flex-1 py-2 px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-medium text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
                           >
-                            <ImageIcon className="w-3.5 h-3.5 text-[#FFF025]" />
+                            <ImageIcon className="w-3.5 h-3.5 text-[#0FADFF]" />
                             <span>
                               {isCompressingImage
                                 ? 'Uploading...'
@@ -8306,7 +8673,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                         </div>
                         <div className="text-[10px] text-white/45 mt-1 truncate">
                           {customCoverDataUrl
-                            ? 'Using uploaded Cloudinary image.'
+                            ? 'Using uploaded image.'
                             : fetchedLinkPreviewImage
                               ? 'Detected preview image from your link.'
                               : isFetchingLinkPreview
@@ -8322,14 +8689,14 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                         value={linkTitleInput}
                         onChange={(e) => setLinkTitleInput(e.target.value)}
                         placeholder={fetchedLinkPreviewTitle || 'Title of your link, website, or game...'}
-                        className="w-full px-3 py-1.5 rounded-xl bg-[#0E1016] border border-white/[0.1] text-xs text-white placeholder-white/35 focus:outline-none focus:border-[#FFF025]/60"
+                        className="w-full px-3 py-1.5 rounded-xl bg-[#16161B] border border-white/[0.1] text-xs text-white placeholder-white/35 focus:outline-none focus:border-[#0FADFF]"
                       />
                       <input
                         type="text"
                         value={linkDescInput}
                         onChange={(e) => setLinkDescInput(e.target.value)}
                         placeholder={fetchedLinkPreviewDesc || 'Short description (optional)...'}
-                        className="w-full px-3 py-1.5 rounded-xl bg-[#0E1016] border border-white/[0.1] text-xs text-white placeholder-white/35 focus:outline-none focus:border-[#FFF025]/60"
+                        className="w-full px-3 py-1.5 rounded-xl bg-[#16161B] border border-white/[0.1] text-xs text-white placeholder-white/35 focus:outline-none focus:border-[#0FADFF]"
                       />
                     </div>
                   </div>
@@ -8343,40 +8710,31 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                   className="hidden"
                 />
 
-                {/* Unified Sharp Composer Bar */}
+                {/* SLEEK FLOATING PILL COMPOSER ROW: Camera | Rounded Input w/ Inline Send | Emoji | Attach */}
                 <form
                   onSubmit={handleSendMessage}
-                  className="flex items-end gap-1.5 p-1.5 rounded-2xl bg-[#151821] border border-white/[0.09] focus-within:border-[#FFF025]/45 transition-colors"
+                  className="flex items-end gap-2"
                 >
+                  {/* Left Circular Camera / Image Upload Button */}
                   {(!effectiveBanLinks || isSuperAdmin || isCurrentChannelModerator) && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={!canUserSendMessageInChannel}
-                        onClick={() => setShowAttachmentDrawer((prev) => !prev)}
-                        title="Attach link or upload image to Cloudinary"
-                        className={`p-2.5 rounded-xl transition-colors cursor-pointer shrink-0 disabled:opacity-40 ${
-                          showAttachmentDrawer || linkUrlInput || customCoverDataUrl
-                            ? 'bg-[#FFF025] text-black'
-                            : 'text-white/60 hover:text-white hover:bg-white/[0.07]'
-                        }`}
-                      >
-                        <Plus className="w-4 h-4 stroke-[2.25]" />
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={!canUserSendMessageInChannel || isCompressingImage}
-                        onClick={() => fileInputRef.current?.click()}
-                        title="Upload Cover Image via Cloudinary"
-                        className="hidden sm:flex p-2.5 rounded-xl text-white/60 hover:text-[#FFF025] hover:bg-white/[0.07] transition-colors cursor-pointer shrink-0 disabled:opacity-40"
-                      >
-                        <ImageIcon className="w-4 h-4" />
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      disabled={!canUserSendMessageInChannel || isCompressingImage}
+                      onClick={() => fileInputRef.current?.click()}
+                      title="Upload image"
+                      aria-label="Upload image"
+                      className={`w-10 h-10 rounded-full flex items-center justify-center transition-all duration-150 cursor-pointer shrink-0 disabled:opacity-40 active:scale-95 ${
+                        customCoverDataUrl
+                          ? 'bg-[#0FADFF] text-white'
+                          : 'bg-[#2A2A31] hover:bg-[#35353E] text-white/80 hover:text-white'
+                      }`}
+                    >
+                      <Camera className="w-[18px] h-[18px]" />
+                    </button>
                   )}
 
-                  <div className="flex-1 relative min-w-0">
+                  {/* Center Pill Input with Inline Send Arrow */}
+                  <div className="flex-1 flex items-end gap-1.5 rounded-[22px] bg-[#2A2A31] border border-white/[0.06] focus-within:border-[#0FADFF]/60 focus-within:bg-[#303038] pl-4 pr-1.5 py-1 min-h-[42px] transition-colors relative min-w-0">
                     <MentionAutocompletePopover
                       inputValue={messageText}
                       onSelectMention={(nextVal) => handleInputChange(nextVal)}
@@ -8405,50 +8763,106 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                       }}
                       placeholder={
                         !currentUser
-                          ? 'Sign in to send messages...'
+                          ? 'Sign in to send a chat...'
                           : userStatus === 'suspended'
                             ? 'Account suspended (Read-Only Mode)'
                             : !canUserSendMessageInChannel
-                              ? 'Channel is locked or restricted'
+                              ? 'Room is locked or restricted'
                               : activeSubGroupId
-                                ? `Message ${activeSubGroup?.name || 'sub-group'}...`
-                                : `Message #${activeChannel.name}...`
+                                ? `Send a chat to ${activeSubGroup?.name || 'sub-group'}`
+                                : `Send a chat to ${activeChannel.name}`
                       }
-                      className="w-full px-2.5 py-2 bg-transparent text-sm font-sans text-white placeholder-white/35 focus:outline-none disabled:opacity-50 resize-none leading-relaxed max-h-36 overflow-y-auto"
+                      className="w-full py-1.5 bg-transparent text-[14.5px] font-sans text-white placeholder-white/45 focus:outline-none disabled:opacity-50 resize-none leading-snug max-h-36 overflow-y-auto"
                     />
                     {cooldownRemaining > 0 && !isSuperAdmin && !isCurrentChannelModerator && (
-                      <span className="absolute right-2 top-2.5 text-[11px] font-mono text-amber-400 tabular-nums">
+                      <span className="self-center pr-1 text-[11px] font-mono text-amber-400 tabular-nums shrink-0">
                         {cooldownRemaining}s
                       </span>
                     )}
+                    <button
+                      type="submit"
+                      disabled={
+                        !canUserSendMessageInChannel ||
+                        isCompressingImage ||
+                        (cooldownRemaining > 0 && !isSuperAdmin && !isCurrentChannelModerator)
+                      }
+                      className="w-8 h-8 mb-0.5 rounded-full flex items-center justify-center text-[#0FADFF] hover:bg-[#0FADFF]/15 disabled:opacity-35 cursor-pointer transition-all duration-150 active:scale-90 shrink-0"
+                      title="Send Message (Enter)"
+                      aria-label="Send Message"
+                    >
+                      <Send className="w-[17px] h-[17px] stroke-[2.2]" />
+                    </button>
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={
-                      !canUserSendMessageInChannel ||
-                      isCompressingImage ||
-                      (cooldownRemaining > 0 && !isSuperAdmin && !isCurrentChannelModerator)
-                    }
-                    className="p-2.5 rounded-xl bg-[#FFF025] hover:bg-[#f2e21f] disabled:opacity-35 text-black cursor-pointer transition-colors shrink-0"
-                    title="Send Message (Enter)"
-                  >
-                    <Send className="w-4 h-4 stroke-[2.25]" />
-                  </button>
+                  {/* Right Circular Quick Emoji Picker Button */}
+                  <div className="relative shrink-0" ref={composerEmojiRef}>
+                    {showComposerEmojiPicker && (
+                      <div className="absolute right-0 bottom-12 w-64 p-2.5 rounded-2xl bg-[#24242B] border border-white/[0.1] shadow-[0_16px_42px_rgba(0,0,0,0.75)] z-40 chat-pop-in">
+                        <div className="grid grid-cols-6 gap-1">
+                          {COMPOSER_QUICK_EMOJIS.map((emoji) => (
+                            <button
+                              key={emoji}
+                              type="button"
+                              onClick={() => {
+                                handleInputChange(`${messageText}${emoji}`);
+                                setShowComposerEmojiPicker(false);
+                                window.requestAnimationFrame(() => {
+                                  composerTextareaRef.current?.focus();
+                                });
+                              }}
+                              className="h-9 rounded-xl hover:bg-white/[0.09] text-lg flex items-center justify-center transition-transform duration-100 active:scale-90 cursor-pointer"
+                            >
+                              {emoji}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!canUserSendMessageInChannel}
+                      onClick={() => setShowComposerEmojiPicker((prev) => !prev)}
+                      title="Insert Emoji"
+                      aria-label="Insert Emoji"
+                      aria-expanded={showComposerEmojiPicker}
+                      className={`w-10 h-10 rounded-full flex items-center justify-center transition-all duration-150 cursor-pointer disabled:opacity-40 active:scale-95 ${
+                        showComposerEmojiPicker
+                          ? 'bg-[#0FADFF] text-white'
+                          : 'bg-[#2A2A31] hover:bg-[#35353E] text-white/80 hover:text-white'
+                      }`}
+                    >
+                      <Smile className="w-[18px] h-[18px]" />
+                    </button>
+                  </div>
+
+                  {/* Right Circular Attach Link / Creation Card Button */}
+                  {(!effectiveBanLinks || isSuperAdmin || isCurrentChannelModerator) && (
+                    <button
+                      type="button"
+                      disabled={!canUserSendMessageInChannel}
+                      onClick={() => setShowAttachmentDrawer((prev) => !prev)}
+                      title="Attach creation link or cover"
+                      aria-label="Attach creation link or cover"
+                      className={`w-10 h-10 rounded-full flex items-center justify-center transition-all duration-150 cursor-pointer shrink-0 disabled:opacity-40 active:scale-95 ${
+                        showAttachmentDrawer || linkUrlInput
+                          ? 'bg-[#FFF025] text-black'
+                          : 'bg-[#2A2A31] hover:bg-[#35353E] text-white/80 hover:text-white'
+                      }`}
+                    >
+                      <Paperclip className="w-[18px] h-[18px]" />
+                    </button>
+                  )}
                 </form>
-                <div className="hidden sm:flex items-center justify-between px-1 text-[10px] text-white/30">
-                  <span>Enter to send · Shift+Enter for new line · Ctrl+K to focus</span>
-                  <span>Type @ to mention a builder</span>
-                </div>
               </div>
             </>
           )}
+          </div>
         </main>
 
         {/* RIGHT DRAWER: Thread Replies OR Real Online Members
             Responsive: Full-screen slide-over on mobile (<sm), 384px drawer on tablet/desktop */}
         {(activeThreadMessage || showMembersDrawer) && (
-          <aside className="fixed inset-y-0 right-0 z-40 w-full sm:w-[400px] lg:static lg:w-80 xl:w-[380px] bg-[#121317] border-l border-white/10 flex flex-col shrink-0 lg:z-20 shadow-2xl">
+          <aside className="fixed inset-y-0 right-0 z-40 w-full sm:w-[400px] lg:static lg:w-80 xl:w-[370px] bg-[#16161B] border-l border-white/[0.07] flex flex-col shrink-0 lg:z-20 shadow-2xl chat-pop-in">
             {activeThreadMessage ? (
               /* THREAD REPLIES PANEL (WITH EDIT & DELETE FOR REPLIES + ACCURATE COUNT) */
               <>
