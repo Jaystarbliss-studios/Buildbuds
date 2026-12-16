@@ -825,7 +825,7 @@ export function parseHubDeepLinkParams(path: string): HubDeepLinkTarget | null {
 }
 
 /**
- * Resolves the startup route for installed PWA launches so `/` or empty paths
+ * Resolves the startup route for installed PWA launches so `/`, `/home`, or empty paths
  * open straight at `/community` rather than the marketing homepage.
  */
 export function resolveStandaloneInitialRoute(
@@ -835,7 +835,10 @@ export function resolveStandaloneInitialRoute(
 ): string {
   const safePath = pathname || '/';
   const safeSearch = search || '';
-  if (isStandalone && (safePath === '/' || safePath === '')) {
+  if (
+    isStandalone &&
+    (safePath === '/' || safePath === '' || safePath === '/home' || safePath === '/home/')
+  ) {
     return `/community${safeSearch}`;
   }
   return `${safePath}${safeSearch}`;

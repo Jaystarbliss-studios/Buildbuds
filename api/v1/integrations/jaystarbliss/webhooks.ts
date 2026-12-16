@@ -14,11 +14,14 @@ import {
   recordIntegrationFailureCounter,
 } from '../../../_lib/jaystarblissClient.ts';
 import {
+  adminActivateIdentityLinkAtomically,
   adminGetDoc,
   adminQueryCollectionEquals,
+  adminRevokeIdentityLinkAtomically,
   adminSetDoc,
   isFirestoreAdminConfigured,
 } from '../../../_lib/firestoreAdmin.ts';
+import { sanitizePlainText } from '../../../_lib/ecosystemSecurity.ts';
 import type {
   CanonicalWebhookEnvelope,
   EcosystemWebhookEventType,
@@ -97,7 +100,10 @@ export function parseCanonicalWebhookEnvelope(rawBody: string): ParsedWebhookEnv
 
   const rawEntityType = typeof parsed.entityType === 'string' ? parsed.entityType.trim() : '';
   const entityType =
-    rawEntityType === 'school' || rawEntityType === 'student' || rawEntityType === 'showcase'
+    rawEntityType === 'school' ||
+    rawEntityType === 'student' ||
+    rawEntityType === 'showcase' ||
+    rawEntityType === 'identity_link'
       ? rawEntityType
       : undefined;
 
@@ -594,6 +600,391 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         eventType,
         forwardDocId,
         status: nextStatus,
+      });
+    }
+
+    // 4. Two-Sided Student Identity Link Lifecycle Webhooks (Authoritative from Jaystarbliss Super Admin)
+    if (
+      eventType === 'identity_link.approved' ||
+      eventType === 'identity_link.rejected' ||
+      eventType === 'identity_link.revoked' ||
+      eventType === 'identity_link.unlinked'
+    ) {
+      const requestId = sanitizePlainText(payload.requestId || entityId, 128);
+      const buildBudsUid = sanitizePlainText(payload.buildBudsUid, 128);
+      const jaystarblissStudentId = sanitizePlainText(payload.jaystarblissStudentId, 120);
+
+      // 4a. Identity Link Rejected by Jaystarbliss Super Admin
+      if (eventType === 'identity_link.rejected') {
+        const reason = sanitizePlainText(
+          payload.reason || payload.decisionReason || 'Rejected by Jaystarbliss Studios Super Admin.',
+          300
+        );
+        if (requestId) {
+          await adminSetDoc(
+            `jaystarblissIdentityLinkRequests/${requestId}`,
+            {
+              status: 'REJECTED',
+              decisionReason: reason,
+              decidedAt: nowIso,
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+        }
+        await markEventProcessed({
+          entityType: 'identity_link',
+          entityId: requestId || buildBudsUid || jaystarblissStudentId,
+          status: 'REJECTED',
+        });
+        await markVerifiedJaystarblissCommunication({
+          lastWebhookReceivedAt: nowIso,
+          lastWebhookSuccessAt: nowIso,
+        });
+        await recordIntegrationDiagnostic({
+          category: 'identity_link',
+          action: eventType,
+          status: 'denied',
+          httpStatus: 200,
+          actorUid: buildBudsUid || undefined,
+          correlationId: requestId || deliveryId || eventId,
+          message: `Jaystarbliss Studios rejected identity link request ${requestId || '(none)'}: ${reason}`,
+        });
+        return res.status(200).json({
+          received: true,
+          eventId,
+          deliveryId,
+          eventType,
+          requestId,
+          status: 'REJECTED',
+        });
+      }
+
+      // 4b. Identity Link Revoked / Unlinked by Jaystarbliss Studios
+      if (eventType === 'identity_link.revoked' || eventType === 'identity_link.unlinked') {
+        let resolvedUid = buildBudsUid;
+        let resolvedStudentId = jaystarblissStudentId;
+
+        if (!resolvedUid && resolvedStudentId) {
+          const idxSnap = await adminGetDoc(`jaystarblissStudentIndex/${resolvedStudentId}`);
+          if (idxSnap.exists && typeof idxSnap.data?.buildBudsUid === 'string') {
+            resolvedUid = idxSnap.data.buildBudsUid;
+          }
+        }
+        if (!resolvedStudentId && resolvedUid) {
+          const linkSnap = await adminGetDoc(`jaystarblissIdentityLinks/${resolvedUid}`);
+          if (linkSnap.exists && typeof linkSnap.data?.jaystarblissStudentId === 'string') {
+            resolvedStudentId = linkSnap.data.jaystarblissStudentId;
+          }
+        }
+
+        if (!resolvedUid || !resolvedStudentId) {
+          return res.status(400).json({
+            error: 'buildBudsUid or jaystarblissStudentId is required to revoke an identity link.',
+          });
+        }
+
+        const reason = sanitizePlainText(
+          payload.reason || payload.decisionReason || 'Revoked by Jaystarbliss Studios.',
+          300
+        );
+
+        await adminRevokeIdentityLinkAtomically({
+          buildBudsUid: resolvedUid,
+          jaystarblissStudentId: resolvedStudentId,
+          reason,
+          nowIso,
+          requestId: requestId || undefined,
+        });
+
+        await adminSetDoc(
+          `users/${resolvedUid}`,
+          {
+            isApprovedStudent: false,
+            studentAccessStatus: 'revoked',
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+
+        await markEventProcessed({
+          entityType: 'identity_link',
+          entityId: resolvedUid,
+          status: 'REVOKED',
+        });
+        await markVerifiedJaystarblissCommunication({
+          lastWebhookReceivedAt: nowIso,
+          lastWebhookSuccessAt: nowIso,
+        });
+        await recordIntegrationDiagnostic({
+          category: 'identity_link',
+          action: eventType,
+          status: 'success',
+          httpStatus: 200,
+          actorUid: resolvedUid,
+          correlationId: requestId || deliveryId || eventId,
+          message: `Atomically revoked identity link between ${resolvedUid} and ${resolvedStudentId}: ${reason}`,
+        });
+
+        return res.status(200).json({
+          received: true,
+          eventId,
+          deliveryId,
+          eventType,
+          buildBudsUid: resolvedUid,
+          jaystarblissStudentId: resolvedStudentId,
+          status: 'REVOKED',
+        });
+      }
+
+      // 4c. Identity Link Approved by Jaystarbliss Super Admin -> Atomic Activation Transaction
+      if (!buildBudsUid || !jaystarblissStudentId) {
+        return res.status(400).json({
+          error: 'identity_link.approved requires both buildBudsUid and jaystarblissStudentId.',
+        });
+      }
+
+      // Verify existing Build Buds user exists (never create shadow account; preserve existing UID & data)
+      const userSnap = await adminGetDoc(`users/${buildBudsUid}`);
+      if (!userSnap.exists || !userSnap.data) {
+        if (requestId) {
+          await adminSetDoc(
+            `jaystarblissIdentityLinkRequests/${requestId}`,
+            {
+              status: 'SYNC_FAILED',
+              syncError: 'Target Build Buds user account does not exist.',
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+        }
+        return res.status(404).json({ error: 'Target Build Buds user account does not exist.' });
+      }
+
+      // Transition request into APPROVED_SYNC_PENDING before atomic commit
+      if (requestId) {
+        await adminSetDoc(
+          `jaystarblissIdentityLinkRequests/${requestId}`,
+          {
+            status: 'APPROVED_SYNC_PENDING',
+            decidedAt: nowIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+      }
+
+      const rawStatus = String(
+        payload.identityStatus || (payload.privateHubAccess === true ? 'active_private_hub' : 'identity_verified')
+      ) as StudentEntitlementState;
+      const safeStatus: StudentEntitlementState = VALID_ENTITLEMENT_STATES.has(rawStatus)
+        ? rawStatus
+        : 'identity_verified';
+
+      const explicitGrant =
+        payload.explicitPrivateHubGrant !== false && payload.schoolAffiliationOnly !== true;
+      const privateHubAccess =
+        safeStatus === 'active_private_hub' &&
+        payload.privateHubAccess === true &&
+        explicitGrant;
+
+      const schoolId = typeof payload.schoolId === 'string' ? payload.schoolId.trim() : '';
+      const schoolName = typeof payload.schoolName === 'string' ? payload.schoolName.trim() : '';
+
+      const linkRecord: Record<string, unknown> = {
+        buildBudsUid,
+        jaystarblissStudentId,
+        linkStatus: 'ACTIVE',
+        ...(requestId ? { linkRequestId: requestId } : {}),
+        verifiedAt: typeof payload.verifiedAt === 'string' ? payload.verifiedAt : nowIso,
+        approvedByJaystarblissAt: nowIso,
+        identityStatus: safeStatus,
+        privateHubAccess,
+        explicitPrivateHubGrant: privateHubAccess,
+        entitlementCheckedAt: nowIso,
+        entitlementLastUpdatedAt:
+          typeof payload.entitlementLastUpdatedAt === 'string'
+            ? payload.entitlementLastUpdatedAt
+            : nowIso,
+        displayName:
+          typeof payload.displayName === 'string' && payload.displayName.trim()
+            ? payload.displayName.trim()
+            : String(userSnap.data.displayName || 'Builder'),
+        ...(schoolId ? { schoolId } : {}),
+        ...(schoolName ? { schoolName } : {}),
+        ...(typeof payload.publicityPermission === 'string'
+          ? { publicityPermission: payload.publicityPermission }
+          : {}),
+        ...(typeof payload.approvedPublicityPreference === 'string' &&
+        VALID_PUBLICITY_PREFERENCES.has(
+          payload.approvedPublicityPreference as PublicityAttributionPreference
+        )
+          ? { approvedPublicityPreference: payload.approvedPublicityPreference }
+          : {}),
+        ...(payload.publicityConsentEvidence &&
+        typeof payload.publicityConsentEvidence === 'object' &&
+        !Array.isArray(payload.publicityConsentEvidence)
+          ? { publicityConsentEvidence: payload.publicityConsentEvidence }
+          : {}),
+        linkSource: 'jaystarbliss_approved_link',
+        linkedAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const indexRecord: Record<string, unknown> = {
+        jaystarblissStudentId,
+        buildBudsUid,
+        linkStatus: 'ACTIVE',
+        ...(requestId ? { linkRequestId: requestId } : {}),
+        updatedAt: nowIso,
+      };
+
+      const membershipUpdate: Record<string, unknown> = privateHubAccess
+        ? {
+            uid: buildBudsUid,
+            status: 'approved',
+            approvedBy: 'jaystarbliss_identity_link_webhook',
+            approvedAt: nowIso,
+            privateHubAccess: true,
+            jaystarblissStudentId,
+            jaystarblissIdentityStatus: safeStatus,
+            ...(schoolName ? { schoolName } : {}),
+            updatedAt: nowIso,
+          }
+        : {
+            uid: buildBudsUid,
+            status: safeStatus === 'suspended_or_revoked' ? 'suspended' : 'revoked',
+            privateHubAccess: false,
+            jaystarblissStudentId,
+            jaystarblissIdentityStatus: safeStatus,
+            updatedAt: nowIso,
+          };
+
+      try {
+        const txResult = await adminActivateIdentityLinkAtomically({
+          buildBudsUid,
+          jaystarblissStudentId,
+          linkRecord,
+          indexRecord,
+          requestId: requestId || undefined,
+          requestUpdate: requestId
+            ? {
+                status: 'ACTIVE',
+                activatedAt: nowIso,
+                syncError: '',
+                updatedAt: nowIso,
+              }
+            : undefined,
+          membershipUpdate,
+        });
+
+        if (txResult.status === 'conflict') {
+          if (requestId) {
+            await adminSetDoc(
+              `jaystarblissIdentityLinkRequests/${requestId}`,
+              {
+                status: 'SYNC_FAILED',
+                syncError: txResult.conflictReason || '1-to-1 identity link conflict.',
+                updatedAt: nowIso,
+              },
+              { merge: true }
+            );
+          }
+          await recordIntegrationFailureCounter({
+            counterField: 'failedIdentitySyncCount',
+            extraFields: {
+              lastIdentitySyncError: txResult.conflictReason || '1-to-1 identity link conflict.',
+              lastIdentitySyncErrorAt: nowIso,
+            },
+          });
+          await recordIntegrationDiagnostic({
+            category: 'identity_link',
+            action: eventType,
+            status: 'denied',
+            httpStatus: 409,
+            actorUid: buildBudsUid,
+            correlationId: requestId || deliveryId || eventId,
+            message: txResult.conflictReason || '1-to-1 identity link conflict.',
+          });
+          return res.status(409).json({
+            error: txResult.conflictReason || '1-to-1 identity link conflict.',
+            requestId,
+          });
+        }
+      } catch (txErr) {
+        const txMsg =
+          txErr instanceof Error ? txErr.message : 'Atomic identity link activation failed.';
+        if (requestId) {
+          await adminSetDoc(
+            `jaystarblissIdentityLinkRequests/${requestId}`,
+            {
+              status: 'SYNC_FAILED',
+              syncError: sanitizePlainText(txMsg, 300),
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+        }
+        await recordIntegrationFailureCounter({
+          counterField: 'failedIdentitySyncCount',
+          extraFields: {
+            lastIdentitySyncError: sanitizePlainText(txMsg, 300),
+            lastIdentitySyncErrorAt: nowIso,
+          },
+        });
+        throw txErr;
+      }
+
+      // Sync verified school affiliation on existing user doc without touching posts/projects/messages
+      if (schoolName || privateHubAccess) {
+        await adminSetDoc(
+          `users/${buildBudsUid}`,
+          {
+            ...(schoolName
+              ? {
+                  schoolName,
+                  ...(schoolId ? { schoolId } : {}),
+                  schoolNameVerified: true,
+                }
+              : {}),
+            accountType: privateHubAccess ? 'student' : String(userSnap.data.accountType || 'public'),
+            isApprovedStudent: privateHubAccess,
+            studentAccessStatus: privateHubAccess ? 'approved' : 'not_requested',
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+      }
+
+      await markEventProcessed({
+        entityType: 'identity_link',
+        entityId: buildBudsUid,
+        status: 'ACTIVE',
+      });
+      await markVerifiedJaystarblissCommunication({
+        lastWebhookReceivedAt: nowIso,
+        lastWebhookSuccessAt: nowIso,
+      });
+      await recordIntegrationDiagnostic({
+        category: 'identity_link',
+        action: eventType,
+        status: 'success',
+        httpStatus: 200,
+        actorUid: buildBudsUid,
+        correlationId: requestId || deliveryId || eventId,
+        message: `Atomically activated Jaystarbliss identity link for ${buildBudsUid} <-> ${jaystarblissStudentId} (${safeStatus}, privateHubAccess: ${privateHubAccess}).`,
+      });
+
+      return res.status(200).json({
+        received: true,
+        eventId,
+        deliveryId,
+        eventType,
+        requestId,
+        buildBudsUid,
+        jaystarblissStudentId,
+        status: 'ACTIVE',
+        privateHubAccess,
       });
     }
 

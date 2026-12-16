@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Gamepad2, Globe, Wrench, Compass, Lightbulb, Users, ArrowRight } from 'lucide-react';
+import { Gamepad2, Globe, Wrench, Compass, Lightbulb, Users, ArrowRight, Rocket } from 'lucide-react';
 import { useTheme } from '../utils/themeContext.tsx';
 
 interface BuilderCommunityProps {
@@ -111,8 +111,8 @@ export const BuilderCommunity: React.FC<BuilderCommunityProps> = ({ onJoinClick 
               className="relative p-8 rounded-3xl border-2 border-black brand-shadow-lg rotate-1 max-w-sm w-full text-center"
               style={{ backgroundColor: '#B11469' }}
             >
-              <div className="absolute -top-3 -right-3 text-2xl animate-bounce">
-                ✨
+              <div className="absolute -top-3 -right-3 w-10 h-10 rounded-2xl border-2 border-black bg-[#FFF025] text-black flex items-center justify-center brand-shadow-sm">
+                <Rocket className="w-5 h-5" />
               </div>
               <h3 className="font-chewy text-2xl sm:text-3xl text-white leading-snug mb-4">
                 Different schools.<br />

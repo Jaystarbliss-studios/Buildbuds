@@ -186,6 +186,16 @@ export type PublicPostStatus =
 
 export type PublicReactionType = 'like' | 'rocket' | 'sparkle' | 'clap' | 'fire';
 
+export interface PostLinkPreview {
+  url: string;
+  domain: string;
+  title?: string;
+  description?: string;
+  image?: string;
+  imageSource?: 'og' | 'twitter' | 'verified_preview' | 'none';
+  siteName?: string;
+}
+
 export interface PublicPost {
   id: string;
   title: string;
@@ -198,6 +208,9 @@ export interface PublicPost {
   websiteUrl?: string;
   gameUrl?: string;
   githubUrl?: string;
+  linkPreview?: PostLinkPreview;
+  sourceSystem?: 'build-buds' | 'jaystarbliss-studios';
+  sourceSubmissionId?: string;
   challengeId?: string;
   challengeTitle?: string;
   forkedFromPostId?: string;
@@ -416,7 +429,7 @@ export const PUBLIC_REACTION_OPTIONS: Array<{
 }> = [
   { type: 'like', emoji: '👍', label: 'Helpful' },
   { type: 'rocket', emoji: '🚀', label: 'Launch' },
-  { type: 'sparkle', emoji: '✨', label: 'Creative' },
+  { type: 'sparkle', emoji: '🎨', label: 'Creative' },
   { type: 'clap', emoji: '👏', label: 'Bravo' },
   { type: 'fire', emoji: '🔥', label: 'Awesome' },
 ];

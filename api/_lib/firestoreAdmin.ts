@@ -585,7 +585,8 @@ export async function adminGetDocData<T = Record<string, unknown>>(
 
 export interface FirestoreTransactionWrite {
   relativeDocPath: string;
-  data: Record<string, unknown>;
+  data?: Record<string, unknown>;
+  delete?: boolean;
   mergeFields?: string[];
   preconditionExists?: boolean;
 }
@@ -667,7 +668,16 @@ export async function adminCommitTransaction(
   const firestoreWrites = writes.map((w) => {
     const cleanPath = w.relativeDocPath.replace(/^\/+/, '');
     const docName = `${rootName}/${cleanPath}`;
-    const fields = toFirestoreFields(w.data);
+    if (w.delete) {
+      const deleteObj: Record<string, unknown> = {
+        delete: docName,
+      };
+      if (typeof w.preconditionExists === 'boolean') {
+        deleteObj.currentDocument = { exists: w.preconditionExists };
+      }
+      return deleteObj;
+    }
+    const fields = toFirestoreFields(w.data || {});
     const writeObj: Record<string, unknown> = {
       update: { name: docName, fields },
     };
@@ -698,6 +708,208 @@ export async function adminCommitTransaction(
   if (!res.ok) {
     throw new Error(json.error?.message || `Firestore transaction commit failed (${res.status}).`);
   }
+}
+
+export interface AtomicIdentityLinkCommitResult {
+  status: 'activated' | 'already_active' | 'conflict';
+  conflictReason?: string;
+}
+
+/**
+ * Atomically activates an approved 1-to-1 identity link across `jaystarblissIdentityLinks/{uid}`,
+ * `jaystarblissStudentIndex/{studentId}`, and optional `jaystarblissIdentityLinkRequests/{requestId}`
+ * in a single Firestore read-write transaction.
+ */
+export async function adminActivateIdentityLinkAtomically(params: {
+  buildBudsUid: string;
+  jaystarblissStudentId: string;
+  linkRecord: Record<string, unknown>;
+  indexRecord: Record<string, unknown>;
+  requestId?: string;
+  requestUpdate?: Record<string, unknown>;
+  membershipUpdate?: Record<string, unknown>;
+}): Promise<AtomicIdentityLinkCommitResult> {
+  const linkPath = `jaystarblissIdentityLinks/${params.buildBudsUid}`;
+  const indexPath = `jaystarblissStudentIndex/${params.jaystarblissStudentId}`;
+  const requestPath = params.requestId
+    ? `jaystarblissIdentityLinkRequests/${params.requestId}`
+    : null;
+
+  const pathsToRead = [linkPath, indexPath];
+  if (requestPath) pathsToRead.push(requestPath);
+
+  const tx = await adminBeginTransaction();
+  const docs = await adminBatchGetDocs(pathsToRead, tx);
+  const existingLink = docs.get(linkPath) || null;
+  const existingIndex = docs.get(indexPath) || null;
+
+  // Detect 1-to-1 conflicts atomically inside the transaction
+  if (
+    existingIndex &&
+    existingIndex.buildBudsUid &&
+    String(existingIndex.buildBudsUid) !== params.buildBudsUid
+  ) {
+    return {
+      status: 'conflict',
+      conflictReason: `Jaystarbliss Student ID "${params.jaystarblissStudentId}" is already actively linked to another Build Buds account.`,
+    };
+  }
+
+  if (
+    existingLink &&
+    existingLink.linkStatus !== 'REVOKED' &&
+    existingLink.linkStatus !== 'REJECTED' &&
+    existingLink.jaystarblissStudentId &&
+    String(existingLink.jaystarblissStudentId) !== params.jaystarblissStudentId
+  ) {
+    return {
+      status: 'conflict',
+      conflictReason: `Build Buds account "${params.buildBudsUid}" is already actively linked to a different Jaystarbliss Student ID.`,
+    };
+  }
+
+  const alreadyIdenticalActive =
+    existingLink &&
+    existingIndex &&
+    String(existingLink.jaystarblissStudentId) === params.jaystarblissStudentId &&
+    String(existingIndex.buildBudsUid) === params.buildBudsUid &&
+    existingLink.linkStatus === 'ACTIVE' &&
+    existingLink.identityStatus === params.linkRecord.identityStatus &&
+    existingLink.privateHubAccess === params.linkRecord.privateHubAccess;
+
+  const writes: FirestoreTransactionWrite[] = [
+    {
+      relativeDocPath: linkPath,
+      data: params.linkRecord,
+    },
+    {
+      relativeDocPath: indexPath,
+      data: params.indexRecord,
+    },
+  ];
+
+  if (requestPath && params.requestUpdate) {
+    writes.push({
+      relativeDocPath: requestPath,
+      data: params.requestUpdate,
+      mergeFields: Object.keys(params.requestUpdate),
+    });
+  }
+
+  if (params.membershipUpdate) {
+    writes.push({
+      relativeDocPath: `communityMemberships/${params.buildBudsUid}`,
+      data: params.membershipUpdate,
+      mergeFields: Object.keys(params.membershipUpdate),
+    });
+  }
+
+  await adminCommitTransaction(tx, writes);
+  return { status: alreadyIdenticalActive ? 'already_active' : 'activated' };
+}
+
+/**
+ * Atomically revokes/unlinks an active identity link while preserving audit history on
+ * `jaystarblissIdentityLinks/{uid}` (marking `linkStatus: 'REVOKED'`) and removing the reverse index
+ * `jaystarblissStudentIndex/{studentId}` inside a single Firestore transaction.
+ */
+export async function adminRevokeIdentityLinkAtomically(params: {
+  buildBudsUid: string;
+  jaystarblissStudentId: string;
+  reason: string;
+  nowIso: string;
+  requestId?: string;
+  revokedBy?: string;
+}): Promise<{ revoked: boolean }> {
+  const linkPath = `jaystarblissIdentityLinks/${params.buildBudsUid}`;
+  const indexPath = `jaystarblissStudentIndex/${params.jaystarblissStudentId}`;
+  const requestPath = params.requestId
+    ? `jaystarblissIdentityLinkRequests/${params.requestId}`
+    : null;
+
+  const pathsToRead = [linkPath, indexPath];
+  if (requestPath) pathsToRead.push(requestPath);
+
+  const tx = await adminBeginTransaction();
+  const docs = await adminBatchGetDocs(pathsToRead, tx);
+  const existingLink = docs.get(linkPath) || null;
+  const existingIndex = docs.get(indexPath) || null;
+
+  const writes: FirestoreTransactionWrite[] = [];
+
+  if (existingLink) {
+    writes.push({
+      relativeDocPath: linkPath,
+      data: {
+        linkStatus: 'REVOKED',
+        identityStatus: 'suspended_or_revoked',
+        privateHubAccess: false,
+        explicitPrivateHubGrant: false,
+        revokedAt: params.nowIso,
+        revocationReason: params.reason,
+        sessionInvalidatedAt: params.nowIso,
+        updatedAt: params.nowIso,
+      },
+      mergeFields: [
+        'linkStatus',
+        'identityStatus',
+        'privateHubAccess',
+        'explicitPrivateHubGrant',
+        'revokedAt',
+        'revocationReason',
+        'sessionInvalidatedAt',
+        'updatedAt',
+      ],
+    });
+  }
+
+  if (existingIndex && String(existingIndex.buildBudsUid) === params.buildBudsUid) {
+    writes.push({
+      relativeDocPath: indexPath,
+      delete: true,
+    });
+  }
+
+  if (requestPath) {
+    writes.push({
+      relativeDocPath: requestPath,
+      data: {
+        status: 'REVOKED',
+        decisionReason: params.reason,
+        revokedAt: params.nowIso,
+        decidedAt: params.nowIso,
+        updatedAt: params.nowIso,
+      },
+      mergeFields: ['status', 'decisionReason', 'revokedAt', 'decidedAt', 'updatedAt'],
+    });
+  }
+
+  writes.push({
+    relativeDocPath: `communityMemberships/${params.buildBudsUid}`,
+    data: {
+      uid: params.buildBudsUid,
+      status: 'revoked',
+      privateHubAccess: false,
+      jaystarblissIdentityStatus: 'suspended_or_revoked',
+      revokedReason: params.reason,
+      updatedAt: params.nowIso,
+    },
+    mergeFields: [
+      'uid',
+      'status',
+      'privateHubAccess',
+      'jaystarblissIdentityStatus',
+      'revokedReason',
+      'updatedAt',
+    ],
+  });
+
+  if (writes.length === 0) {
+    return { revoked: false };
+  }
+
+  await adminCommitTransaction(tx, writes);
+  return { revoked: true };
 }
 
 /**

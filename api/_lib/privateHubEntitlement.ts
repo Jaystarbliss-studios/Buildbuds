@@ -158,26 +158,77 @@ export async function evaluateStudentPublishingEntitlement(params: {
         | JaystarblissIdentityLink
         | null);
 
-  if (!linkDoc || !linkDoc.jaystarblissStudentId) {
+  const linkStatusNormalized = linkDoc?.linkStatus ? String(linkDoc.linkStatus) : 'ACTIVE';
+  const isApprovedActiveLink =
+    Boolean(linkDoc && linkDoc.jaystarblissStudentId) &&
+    linkStatusNormalized === 'ACTIVE' &&
+    linkDoc?.linkSource !== 'admin_manual_link' &&
+    linkDoc?.identityStatus !== 'suspended_or_revoked';
+
+  if (!linkDoc || !linkDoc.jaystarblissStudentId || !isApprovedActiveLink) {
     await recordIntegrationDiagnostic({
       category: 'entitlement',
       action,
       status: 'denied',
       httpStatus: 403,
       actorUid: verifiedUser.uid,
-      message: 'Student publishing denied: account has no verified Jaystarbliss identity link.',
+      message: !linkDoc?.jaystarblissStudentId
+        ? 'Student publishing denied: account has no verified Jaystarbliss identity link.'
+        : `Student publishing denied: identity link is not ACTIVE (status: ${linkStatusNormalized}).`,
     });
     return {
       allowed: false,
       httpStatus: 403,
       isAdmin: false,
-      linkedToJaystarbliss: false,
-      identityStatus: 'unlinked',
+      linkedToJaystarbliss: Boolean(linkDoc?.jaystarblissStudentId),
+      ...(linkDoc?.jaystarblissStudentId
+        ? { jaystarblissStudentId: linkDoc.jaystarblissStudentId }
+        : {}),
+      identityStatus:
+        linkDoc?.identityStatus === 'suspended_or_revoked' || linkStatusNormalized === 'REVOKED'
+          ? 'suspended_or_revoked'
+          : 'unlinked',
       privateHubAccess: false,
       source: 'unlinked',
       message: GENERIC_RESTRICTED_MESSAGE,
       checkedAt,
     };
+  }
+
+  // 2a. Verify 1-to-1 reverse index integrity when running against live Firestore
+  if (!deps) {
+    const reverseIndexDoc = await adminGetDoc(
+      `jaystarblissStudentIndex/${encodeURIComponent(linkDoc.jaystarblissStudentId)}`
+    );
+    const indexedUid =
+      typeof reverseIndexDoc.data?.buildBudsUid === 'string'
+        ? reverseIndexDoc.data.buildBudsUid.trim()
+        : '';
+    if (
+      !reverseIndexDoc.exists ||
+      indexedUid !== verifiedUser.uid ||
+      reverseIndexDoc.data?.status === 'revoked'
+    ) {
+      await recordIntegrationDiagnostic({
+        category: 'entitlement',
+        action,
+        status: 'denied',
+        httpStatus: 403,
+        actorUid: verifiedUser.uid,
+        message: 'Student publishing denied: 1-to-1 Jaystarbliss identity reverse index is missing or revoked.',
+      });
+      return {
+        allowed: false,
+        httpStatus: 403,
+        isAdmin: false,
+        linkedToJaystarbliss: false,
+        identityStatus: 'suspended_or_revoked',
+        privateHubAccess: false,
+        source: 'unlinked',
+        message: GENERIC_RESTRICTED_MESSAGE,
+        checkedAt,
+      };
+    }
   }
 
   // 2b. Enforce global session logout webhook marker if student was signed out after last SSO verification

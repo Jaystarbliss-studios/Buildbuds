@@ -15,6 +15,7 @@ import contributionsAwardHandler from './api/contributions/award.ts';
 import linkPreviewHandler from './api/link-preview.ts';
 import ssoStartHandler from './api/sso/jaystarbliss/start.ts';
 import ssoExchangeHandler from './api/sso/jaystarbliss/exchange.ts';
+import ssoPortalHandoffHandler from './api/sso/jaystarbliss/portal-handoff.ts';
 import entitlementStatusHandler from './api/entitlement/status.ts';
 import postsPublishHandler from './api/posts/publish.ts';
 import showcaseSubmitHandler from './api/showcase/submit.ts';
@@ -24,8 +25,11 @@ import adminForwardShowcaseHandler from './api/admin/forward-showcase.ts';
 import adminSyncForwardStatusHandler from './api/admin/sync-forward-status.ts';
 import adminEcosystemStatusHandler from './api/admin/ecosystem-status.ts';
 import adminLinkStudentIdentityHandler from './api/admin/link-student-identity.ts';
+import adminSearchJaystarblissStudentsHandler from './api/admin/search-jaystarbliss-students.ts';
 import communityStatisticsHandler from './api/v1/integrations/jaystarbliss/community-statistics.ts';
 import webhooksHandler from './api/v1/integrations/jaystarbliss/webhooks.ts';
+import shareDestinationsHandler from './api/v1/integrations/jaystarbliss/share-destinations.ts';
+import shareContentHandler from './api/v1/integrations/jaystarbliss/share-content.ts';
 import healthHandler from './api/v1/integrations/jaystarbliss/health.ts';
 
 type LocalApiRes = {
@@ -58,6 +62,7 @@ function localApiPlugin(): Plugin {
     '/api/link-preview': linkPreviewHandler as LocalApiHandler,
     '/api/sso/jaystarbliss/start': ssoStartHandler as LocalApiHandler,
     '/api/sso/jaystarbliss/exchange': ssoExchangeHandler as LocalApiHandler,
+    '/api/sso/jaystarbliss/portal-handoff': ssoPortalHandoffHandler as LocalApiHandler,
     '/api/entitlement/status': entitlementStatusHandler as LocalApiHandler,
     '/api/posts/publish': postsPublishHandler as LocalApiHandler,
     '/api/showcase/submit': showcaseSubmitHandler as LocalApiHandler,
@@ -67,13 +72,22 @@ function localApiPlugin(): Plugin {
     '/api/admin/sync-forward-status': adminSyncForwardStatusHandler as LocalApiHandler,
     '/api/admin/ecosystem-status': adminEcosystemStatusHandler as LocalApiHandler,
     '/api/admin/link-student-identity': adminLinkStudentIdentityHandler as LocalApiHandler,
+    '/api/admin/search-jaystarbliss-students':
+      adminSearchJaystarblissStudentsHandler as LocalApiHandler,
     '/api/v1/integrations/jaystarbliss/community-statistics':
       communityStatisticsHandler as LocalApiHandler,
     '/api/v1/integrations/jaystarbliss/webhooks': webhooksHandler as LocalApiHandler,
+    '/api/v1/integrations/jaystarbliss/share-destinations':
+      shareDestinationsHandler as LocalApiHandler,
+    '/api/v1/integrations/jaystarbliss/share-content': shareContentHandler as LocalApiHandler,
     '/api/v1/integrations/jaystarbliss/health': healthHandler as LocalApiHandler,
   };
 
-  const rawBodyRoutes = new Set<string>(['/api/v1/integrations/jaystarbliss/webhooks']);
+  const rawBodyRoutes = new Set<string>([
+    '/api/v1/integrations/jaystarbliss/webhooks',
+    '/api/v1/integrations/jaystarbliss/share-destinations',
+    '/api/v1/integrations/jaystarbliss/share-content',
+  ]);
 
   return {
     name: 'buildbuds-local-api',
@@ -83,6 +97,12 @@ function localApiPlugin(): Plugin {
         const [cleanUrl, queryString = ''] = rawUrl.split('?');
         const routeHandler = routes[cleanUrl];
         if (!routeHandler) {
+          if (cleanUrl.startsWith('/api/')) {
+            res.statusCode = 404;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: `API route not found: ${cleanUrl}` }));
+            return;
+          }
           return next();
         }
 

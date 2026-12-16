@@ -20,7 +20,7 @@ import {
   ChevronDown,
   Trophy,
   Calendar,
-  Sparkles,
+  Users,
   BookOpen,
   Check,
   Filter,
@@ -33,10 +33,15 @@ import {
   Moon,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo.tsx';
+import {
+  CommunityFeedCardSkeleton,
+  FeaturedBannerSkeleton,
+} from './SkeletonLoaders.tsx';
 import { UserAccountMenu } from './UserAccountMenu.tsx';
 import { useTheme } from '../utils/themeContext.tsx';
 import {
   db,
+  auth,
   doc,
   getDoc,
   getDocs,
@@ -52,6 +57,7 @@ import {
   User,
   isSuperAdminUser,
 } from '../firebase.ts';
+import type { PostLinkPreview } from '../types/community.ts';
 import {
   PublicPost,
   PublicCategory,
@@ -95,6 +101,7 @@ import {
 import { resolveBuilderAvatarUrl } from '../utils/avatars.ts';
 import { PublicPostComposer } from './PublicPostComposer.tsx';
 import { PublicPostDetailModal } from './PublicPostDetailModal.tsx';
+import { ProjectPreviewHero } from './ProjectPreviewHero.tsx';
 import {
   VerifiedAvatarFrame,
   AnimatedEmoteButton,
@@ -128,6 +135,7 @@ interface PublicCommunityPageProps {
   studentAccessStatus: StudentAccessStatus;
   isApprovedForHub: boolean;
   isAuthChecking?: boolean;
+  isStandaloneApp?: boolean;
   initialTab?: PublicCommunityTab;
   initialPostId?: string | null;
   notifications?: UserNotificationItem[];
@@ -149,6 +157,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
   studentAccessStatus,
   isApprovedForHub,
   isAuthChecking = false,
+  isStandaloneApp = false,
   initialTab = 'all',
   initialPostId = null,
   notifications: liftedNotifications,
@@ -161,7 +170,72 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
 }) => {
   const { isDark, toggleTheme } = useTheme();
 
-  const [firestorePosts, setFirestorePosts] = useState<PublicPost[]>([]);
+  const [firestorePosts, setFirestorePosts] = useState<PublicPost[]>(() => {
+    try {
+      const cachedRaw = window.localStorage.getItem('buildbuds_public_posts_cache_v1');
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw) as PublicPost[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore cache read error
+    }
+    return [];
+  });
+  const [isPostsLoading, setIsPostsLoading] = useState<boolean>(() => {
+    try {
+      const cachedRaw = window.localStorage.getItem('buildbuds_public_posts_cache_v1');
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw) as PublicPost[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return false;
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    return true;
+  });
+  const [resolvedLinkPreviews, setResolvedLinkPreviews] = useState<
+    Record<string, PostLinkPreview>
+  >(() => {
+    try {
+      const raw = window.localStorage.getItem('buildbuds_link_preview_cache_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<
+          string,
+          { expiresAt: number; data: PostLinkPreview }
+        >;
+        const now = Date.now();
+        const hydrated: Record<string, PostLinkPreview> = {};
+        Object.entries(parsed || {}).forEach(([url, entry]) => {
+          if (entry?.expiresAt > now && entry.data) {
+            hydrated[url] = entry.data;
+          }
+        });
+        return hydrated;
+      }
+    } catch {
+      // Ignore cache read error
+    }
+    return {};
+  });
+  const [resolvingPreviewPostIds, setResolvingPreviewPostIds] = useState<Record<string, boolean>>(
+    {}
+  );
+  const preloadedImageUrlsRef = useRef<Set<string>>(new Set());
+  const requestedPreviewUrlsRef = useRef<Set<string>>(new Set());
+  const resolvedLinkPreviewsRef = useRef<Record<string, PostLinkPreview>>(resolvedLinkPreviews);
+  resolvedLinkPreviewsRef.current = resolvedLinkPreviews;
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const [categories, setCategories] = useState<PublicCategory[]>(DEFAULT_PUBLIC_CATEGORIES);
   const [publicConfig, setPublicConfig] = useState<PublicCommunityConfig>({
     requireReviewForNewPosts: true,
@@ -232,7 +306,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
   // Admin Category & Public Settings Manager Modal
   const [isAdminCategoryModalOpen, setIsAdminCategoryModalOpen] = useState(false);
   const [newCatName, setNewCatName] = useState('');
-  const [newCatEmoji, setNewCatEmoji] = useState('✨');
+  const [newCatEmoji, setNewCatEmoji] = useState('🚀');
   const [newCatDesc, setNewCatDesc] = useState('');
 
   // Admin Showcase Curation Modal state
@@ -312,6 +386,11 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
     seedDefaultCategoriesIfNeeded();
     let cancelled = false;
 
+    // Never keep the community feed stuck on skeletons if Firestore's Listen stream is slow/resetting
+    const loadingFallbackTimer = window.setTimeout(() => {
+      if (!cancelled) setIsPostsLoading(false);
+    }, 2000);
+
     const postsQuery = query(
       collection(db, 'publicPosts'),
       where('status', '==', 'published'),
@@ -320,16 +399,25 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
     const unsubPosts = onSnapshot(
       postsQuery,
       (snap) => {
+        window.clearTimeout(loadingFallbackTimer);
         const list: PublicPost[] = [];
         snap.forEach((docSnap) => {
           const p = docSnap.data() as PublicPost;
           list.push({ ...p, id: docSnap.id });
         });
         list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-        setFirestorePosts(list.slice(0, 20));
+        const topSlice = list.slice(0, 20);
+        setFirestorePosts(topSlice);
+        setIsPostsLoading(false);
+        try {
+          window.localStorage.setItem('buildbuds_public_posts_cache_v1', JSON.stringify(topSlice));
+        } catch {
+          // Ignore cache write error
+        }
       },
       () => {
-        // Fallback to seed posts if unauthenticated query encounters transient network error
+        window.clearTimeout(loadingFallbackTimer);
+        setIsPostsLoading(false);
       }
     );
 
@@ -403,6 +491,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
 
     return () => {
       cancelled = true;
+      window.clearTimeout(loadingFallbackTimer);
       unsubPosts();
     };
   }, []);
@@ -442,7 +531,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
     });
   }, [currentUser?.uid]);
 
-  // Merge Firestore posts with initial seed posts
+  // Merge Firestore posts with initial seed posts and any cached/resolved link preview images
   const allMergedPosts = useMemo(() => {
     const map = new Map<string, PublicPost>();
     for (const p of firestorePosts) {
@@ -453,8 +542,23 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
         map.set(seed.id, seed);
       }
     }
-    return Array.from(map.values());
-  }, [firestorePosts]);
+    return Array.from(map.values()).map((post) => {
+      const candidateUrl = (post.gameUrl || post.websiteUrl || post.linkPreview?.url || '').trim();
+      const cachedPreview = candidateUrl ? resolvedLinkPreviews[candidateUrl] : undefined;
+      if (!post.linkPreview?.image && cachedPreview?.image) {
+        return {
+          ...post,
+          linkPreview: {
+            ...cachedPreview,
+            ...(post.linkPreview || {}),
+            image: cachedPreview.image,
+            imageSource: cachedPreview.imageSource,
+          },
+        };
+      }
+      return post;
+    });
+  }, [firestorePosts, resolvedLinkPreviews]);
 
   // Load current user's reactions from localStorage cache + lightweight one-time fetch for top visible posts
   // (avoids opening 30 concurrent onSnapshot listeners on every page load)
@@ -684,6 +788,177 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
     }
     return published.find((p) => p.isFeatured) || published[0] || null;
   }, [allMergedPosts, publicConfig.featuredPostId]);
+
+  // Prioritize fast image & link preview loading across ALL visible posts:
+  // 1. Immediately warm/preload browser image cache for top visible preview images
+  // 2. For signed-in viewers, resolve ALL missing OG/Twitter preview images via a bounded worker queue
+  //    (top cards first, generous 15s timeout so slow sites load on their own time without starving the browser)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const orderedPosts: PublicPost[] = [];
+    const seenIds = new Set<string>();
+    if (featuredBannerPost) {
+      orderedPosts.push(featuredBannerPost);
+      seenIds.add(featuredBannerPost.id);
+    }
+    for (const p of sortedPosts) {
+      if (!seenIds.has(p.id)) {
+        orderedPosts.push(p);
+        seenIds.add(p.id);
+      }
+    }
+    if (orderedPosts.length === 0) return;
+
+    const warmImageUrl = (src?: string, highPriority = false) => {
+      if (!src || !src.startsWith('https://') || preloadedImageUrlsRef.current.has(src)) return;
+      preloadedImageUrlsRef.current.add(src);
+      try {
+        const preloadLink = document.createElement('link');
+        preloadLink.rel = 'preload';
+        preloadLink.as = 'image';
+        if (highPriority) {
+          preloadLink.setAttribute('fetchpriority', 'high');
+        }
+        preloadLink.href = src;
+        document.head.appendChild(preloadLink);
+      } catch {
+        // Ignore head append errors
+      }
+      const img = new window.Image();
+      img.decoding = 'async';
+      img.src = src;
+    };
+
+    orderedPosts.slice(0, 12).forEach((post, idx) => {
+      const rawUploaded = post.media?.[0]?.secureUrl;
+      const candidateSrc = rawUploaded
+        ? getCloudinaryResponsiveUrl(rawUploaded, 'feed')
+        : post.linkPreview?.image || '';
+      warmImageUrl(candidateSrc, idx < 4);
+    });
+
+    const user = auth.currentUser;
+    if (!user) return;
+
+    const missingPreviewPosts = orderedPosts.filter((p) => {
+      const hasUploaded = Boolean(p.media?.[0]?.secureUrl);
+      const hasPreviewImg = Boolean(p.linkPreview?.image);
+      const liveUrl = (p.gameUrl || p.websiteUrl || '').trim();
+      return (
+        !hasUploaded &&
+        !hasPreviewImg &&
+        liveUrl.startsWith('https://') &&
+        !resolvedLinkPreviewsRef.current[liveUrl] &&
+        !requestedPreviewUrlsRef.current.has(liveUrl)
+      );
+    });
+
+    if (missingPreviewPosts.length === 0) return;
+
+    missingPreviewPosts.forEach((p) => {
+      const url = (p.gameUrl || p.websiteUrl || '').trim();
+      if (url) requestedPreviewUrlsRef.current.add(url);
+    });
+    setResolvingPreviewPostIds((prev) => {
+      const next = { ...prev };
+      missingPreviewPosts.forEach((p) => {
+        next[p.id] = true;
+      });
+      return next;
+    });
+
+    user
+      .getIdToken()
+      .then((token) => {
+        if (!isMountedRef.current) return;
+        const queue = [...missingPreviewPosts];
+        const workerCount = Math.min(4, queue.length);
+
+        const processNext = async (): Promise<void> => {
+          while (queue.length > 0 && isMountedRef.current) {
+            const p = queue.shift();
+            if (!p) break;
+            const url = (p.gameUrl || p.websiteUrl || '').trim();
+            const controller = new AbortController();
+            const timeoutId = window.setTimeout(() => controller.abort(), 15000);
+
+            try {
+              const res = await fetch('/api/link-preview', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ url }),
+                signal: controller.signal,
+              });
+              if (res.ok) {
+                const data = (await res.json()) as PostLinkPreview;
+                if (isMountedRef.current && data && data.url) {
+                  if (data.image) {
+                    warmImageUrl(data.image, true);
+                  }
+                  setResolvedLinkPreviews((prev) => {
+                    const merged = { ...prev, [url]: data };
+                    try {
+                      const existingRaw = window.localStorage.getItem(
+                        'buildbuds_link_preview_cache_v1'
+                      );
+                      const existing = existingRaw
+                        ? (JSON.parse(existingRaw) as Record<
+                            string,
+                            { expiresAt: number; data: PostLinkPreview }
+                          >)
+                        : {};
+                      existing[url] = {
+                        // Cache rich image previews for 24h; cache empty results briefly (2m) so slow hosts can retry
+                        expiresAt:
+                          Date.now() + (data.image ? 24 * 60 * 60 * 1000 : 2 * 60 * 1000),
+                        data,
+                      };
+                      window.localStorage.setItem(
+                        'buildbuds_link_preview_cache_v1',
+                        JSON.stringify(existing)
+                      );
+                    } catch {
+                      // Ignore cache errors
+                    }
+                    return merged;
+                  });
+                }
+              }
+            } catch {
+              // Non-fatal preview enrichment fallback
+            } finally {
+              window.clearTimeout(timeoutId);
+              if (isMountedRef.current) {
+                setResolvingPreviewPostIds((prev) => {
+                  if (!prev[p.id]) return prev;
+                  const next = { ...prev };
+                  delete next[p.id];
+                  return next;
+                });
+              }
+            }
+          }
+        };
+
+        for (let i = 0; i < workerCount; i++) {
+          void processNext();
+        }
+      })
+      .catch(() => {
+        if (isMountedRef.current) {
+          setResolvingPreviewPostIds((prev) => {
+            const next = { ...prev };
+            missingPreviewPosts.forEach((p) => {
+              delete next[p.id];
+            });
+            return next;
+          });
+        }
+      });
+  }, [featuredBannerPost, sortedPosts, currentUser?.uid]);
 
   const trendingTags = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -1018,7 +1293,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
       id: slug || `cat-${Date.now()}`,
       name: newCatName.trim(),
       slug: slug || `cat-${Date.now()}`,
-      emoji: newCatEmoji.trim() || '✨',
+      emoji: newCatEmoji.trim() || '🚀',
       description: newCatDesc.trim() || `Community posts in ${newCatName.trim()}`,
       order: categories.length + 1,
       isActive: true,
@@ -1111,8 +1386,16 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
           <div className="flex items-center gap-3 lg:gap-5 min-w-0">
             <button
               type="button"
-              onClick={() => onNavigate('/home')}
-              title="Visit Build Buds Website Home"
+              onClick={() => {
+                if (isStandaloneApp) {
+                  setActiveTab('all');
+                  setSelectedCategoryId('all');
+                  onNavigate('/community');
+                  return;
+                }
+                onNavigate('/home');
+              }}
+              title={isStandaloneApp ? 'Build Buds Community Home' : 'Visit Build Buds Website Home'}
               className="focus:outline-none cursor-pointer text-left shrink-0"
             >
               <BrandLogo size="sm" />
@@ -1205,7 +1488,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
                     : 'border-transparent text-slate-800 hover:bg-slate-100'
                 }`}
               >
-                <Sparkles className="w-3.5 h-3.5 text-[#B11469] shrink-0" />
+                <Users className="w-3.5 h-3.5 text-[#B11469] shrink-0" />
                 <span>Contributors</span>
               </button>
 
@@ -1345,18 +1628,20 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
             }`}
           >
             <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsMobileNavOpen(false);
-                  onNavigate('/home');
-                }}
-                className={`py-2 px-3 rounded-xl border-2 border-black text-xs font-black text-left ${
-                  isDark ? 'bg-[#1a1a2e] text-white' : 'bg-white text-black'
-                }`}
-              >
-                Website Home
-              </button>
+              {!isStandaloneApp && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    onNavigate('/home');
+                  }}
+                  className={`py-2 px-3 rounded-xl border-2 border-black text-xs font-black text-left ${
+                    isDark ? 'bg-[#1a1a2e] text-white' : 'bg-white text-black'
+                  }`}
+                >
+                  Website Home
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1912,40 +2197,38 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
                   </div>
                 </div>
 
-                {featuredBannerPost && (
+                {isPostsLoading ? (
+                  <div className="p-3.5 sm:p-4">
+                    <FeaturedBannerSkeleton isDark={isDark} />
+                  </div>
+                ) : featuredBannerPost && (
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 p-3.5 sm:p-4 items-center">
-                    {/* Featured Visual Preview */}
+                    {/* Featured Visual Preview (Prioritizes Eager Image Load) */}
                     <div className="lg:col-span-5">
-                      {featuredBannerPost.media?.[0]?.secureUrl &&
-                      !brokenImages[featuredBannerPost.media[0].secureUrl] ? (
-                        <div
-                          onClick={() => handleOpenPostDetail(featuredBannerPost.id)}
-                          className="rounded-xl border-2 border-black overflow-hidden aspect-[16/9] max-h-44 bg-slate-900 cursor-pointer group"
-                        >
-                          <img
-                            src={getCloudinaryResponsiveUrl(
-                              featuredBannerPost.media[0].secureUrl,
-                              'feed'
+                      {featuredBannerPost.media?.[0]?.secureUrl ||
+                      featuredBannerPost.linkPreview?.image ||
+                      featuredBannerPost.websiteUrl ||
+                      featuredBannerPost.gameUrl ? (
+                        <div className="rounded-xl border-2 border-black overflow-hidden">
+                          <ProjectPreviewHero
+                            post={featuredBannerPost}
+                            variant="feed"
+                            prioritizeImage={true}
+                            isResolvingPreview={Boolean(
+                              resolvingPreviewPostIds[featuredBannerPost.id]
                             )}
-                            alt={featuredBannerPost.title}
-                            onError={() =>
-                              setBrokenImages((prev) => ({
-                                ...prev,
-                                [featuredBannerPost.media[0].secureUrl]: true,
-                              }))
-                            }
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            onClick={() => handleOpenPostDetail(featuredBannerPost.id)}
                           />
                         </div>
                       ) : (
                         <div
                           onClick={() => handleOpenPostDetail(featuredBannerPost.id)}
-                          className="rounded-xl border-2 border-black aspect-[16/9] max-h-44 bg-[#B11469] text-white p-4 flex flex-col justify-between cursor-pointer"
+                          className="h-40 sm:h-44 rounded-xl border-2 border-black bg-gradient-to-br from-[#B11469] to-[#7a0c47] text-white p-4 flex flex-col justify-between cursor-pointer group"
                         >
-                          <span className="text-[11px] font-black uppercase tracking-wider text-[#FFF025]">
+                          <span className="inline-flex items-center self-start px-2.5 py-0.5 rounded-lg border border-black bg-[#FFF025] text-black text-[10px] font-black uppercase tracking-wider">
                             {featuredBannerPost.categoryName}
                           </span>
-                          <div className="font-chewy text-xl sm:text-2xl leading-tight line-clamp-2">
+                          <div className="font-chewy text-lg leading-snug text-white line-clamp-2 group-hover:text-[#FFF025] transition-colors">
                             {featuredBannerPost.title}
                           </div>
                         </div>
@@ -2129,7 +2412,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
                             }`}
                           >
                             <span className="flex items-center gap-2">
-                              <span>✨</span>
+                              <Layers className="w-3.5 h-3.5" />
                               <span>All Categories</span>
                             </span>
                             {selectedCategoryId === 'all' && <Check className="w-4 h-4" />}
@@ -2293,7 +2576,13 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
               {/* Central Community Discovery Feed (8 Columns on Desktop) */}
               <section className="lg:col-span-8 space-y-3.5" aria-label="Community Feed">
-                {sortedPosts.length === 0 ? (
+                {isPostsLoading ? (
+                  <div className="space-y-3.5">
+                    <CommunityFeedCardSkeleton isDark={isDark} />
+                    <CommunityFeedCardSkeleton isDark={isDark} />
+                    <CommunityFeedCardSkeleton isDark={isDark} />
+                  </div>
+                ) : sortedPosts.length === 0 ? (
                   <div
                     className={`p-8 rounded-2xl border-3 border-black text-center space-y-3 ${
                       isDark ? 'bg-[#121222] text-white' : 'bg-white text-black'
@@ -2338,7 +2627,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
                     </div>
                   </div>
                 ) : (
-                  sortedPosts.map((post) => {
+                  sortedPosts.map((post, postIdx) => {
                     const postMedia = (post.media || []).filter(
                       (m) => m.secureUrl && !brokenImages[m.secureUrl]
                     );
@@ -2352,31 +2641,17 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
                           isDark ? 'bg-[#121222] text-white' : 'bg-white text-black'
                         }`}
                       >
-                        {/* Cover Image / Multi-Image Strip (~45% shorter for sleeker cards) */}
-                        {postMedia.length > 0 && (
-                          <div
-                            onClick={() => handleOpenPostDetail(post.id)}
-                            className="relative border-b-2 border-black bg-slate-950 h-40 sm:h-44 overflow-hidden cursor-pointer group"
-                          >
-                            <img
-                              src={getCloudinaryResponsiveUrl(postMedia[0].secureUrl, 'feed')}
-                              alt={post.title}
-                              onError={() =>
-                                setBrokenImages((prev) => ({
-                                  ...prev,
-                                  [postMedia[0].secureUrl]: true,
-                                }))
-                              }
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                            />
-                            {postMedia.length > 1 && (
-                              <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-lg border border-black bg-black/85 text-[#FFF025] text-[11px] font-black flex items-center gap-1">
-                                <Layers className="w-3 h-3" />
-                                <span>+{postMedia.length - 1}</span>
-                              </span>
-                            )}
-                          </div>
-                        )}
+                        {/* Cover Image / Link Preview Hero (4-tier priority, eager for top cards) */}
+                        <ProjectPreviewHero
+                          post={{
+                            ...post,
+                            media: postMedia,
+                          }}
+                          variant="feed"
+                          prioritizeImage={postIdx < 4}
+                          isResolvingPreview={Boolean(resolvingPreviewPostIds[post.id])}
+                          onClick={() => handleOpenPostDetail(post.id)}
+                        />
 
                         <div className="p-3.5 sm:p-4 space-y-2.5">
                           {/* Category, Status & Bookmark Row */}
@@ -2944,7 +3219,7 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
                   }`}
                 >
                   <div className="flex items-center gap-2 text-xs font-black uppercase tracking-wider text-[#C15D00]">
-                    <Sparkles className="w-4 h-4" />
+                    <FileText className="w-4 h-4" />
                     <span>Participation & Submission Instructions</span>
                   </div>
                   <p

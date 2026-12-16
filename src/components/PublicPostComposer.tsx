@@ -12,14 +12,16 @@ import {
   Send,
   Image as ImageIcon,
 } from 'lucide-react';
-import { BuilderProfile } from '../firebase.ts';
+import { auth, BuilderProfile } from '../firebase.ts';
 import {
   CloudinaryMediaItem,
+  PostLinkPreview,
   PublicCategory,
   PublicPost,
   CommunityChallenge,
   DEFAULT_PUBLIC_CATEGORIES,
 } from '../types/community.ts';
+import { ProjectPreviewHero } from './ProjectPreviewHero.tsx';
 import {
   validateCloudinaryUploadBatch,
   uploadImageToCloudinarySigned,
@@ -71,8 +73,11 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
   const [gameUrl, setGameUrl] = useState('');
   const [githubUrl, setGithubUrl] = useState('');
   const [media, setMedia] = useState<CloudinaryMediaItem[]>([]);
+  const [linkPreview, setLinkPreview] = useState<PostLinkPreview | undefined>(undefined);
+  const [isFetchingPreview, setIsFetchingPreview] = useState(false);
   const [challenges, setChallenges] = useState<CommunityChallenge[]>([]);
   const [challengeId, setChallengeId] = useState('');
+  const lastFetchedPreviewUrlRef = useRef<string>('');
 
   const [uploadingFiles, setUploadingFiles] = useState<
     Array<{ name: string; progress: number; error?: string }>
@@ -145,6 +150,8 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
       setGameUrl(editingPost.gameUrl || '');
       setGithubUrl(editingPost.githubUrl || '');
       setMedia(editingPost.media || []);
+      setLinkPreview(editingPost.linkPreview);
+      lastFetchedPreviewUrlRef.current = editingPost.linkPreview?.url || '';
       setChallengeId(editingPost.challengeId || '');
       return;
     }
@@ -160,6 +167,8 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
       setGameUrl(savedDraft.gameUrl || '');
       setGithubUrl(savedDraft.githubUrl || '');
       setMedia(savedDraft.media || []);
+      setLinkPreview(undefined);
+      lastFetchedPreviewUrlRef.current = '';
       setChallengeId(savedDraft.challengeId || '');
       if (savedDraft.title || savedDraft.body) {
         setStatusBanner('Restored your unsaved post draft automatically.');
@@ -174,9 +183,61 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
       setGameUrl('');
       setGithubUrl('');
       setMedia([]);
+      setLinkPreview(undefined);
+      lastFetchedPreviewUrlRef.current = '';
       setChallengeId('');
     }
   }, [isOpen, editingPost, authorProfile.uid]);
+
+  // Automatically fetch a safe server-side preview once when a valid live project URL changes
+  useEffect(() => {
+    if (!isOpen) return;
+    const candidateUrl =
+      (gameUrlCheck?.valid && gameUrlCheck.normalizedUrl) ||
+      (websiteUrlCheck?.valid && websiteUrlCheck.normalizedUrl) ||
+      '';
+    if (!candidateUrl) {
+      setLinkPreview(undefined);
+      lastFetchedPreviewUrlRef.current = '';
+      return;
+    }
+    if (candidateUrl === lastFetchedPreviewUrlRef.current) {
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const user = auth.currentUser;
+      if (!user) return;
+      setIsFetchingPreview(true);
+      try {
+        const token = await user.getIdToken();
+        const res = await fetch('/api/link-preview', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ url: candidateUrl }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as PostLinkPreview;
+        if (!cancelled) {
+          lastFetchedPreviewUrlRef.current = candidateUrl;
+          setLinkPreview(data);
+        }
+      } catch {
+        // Non-fatal; branded fallback preview card will still render cleanly
+      } finally {
+        if (!cancelled) setIsFetchingPreview(false);
+      }
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, gameUrlCheck?.valid, gameUrlCheck?.normalizedUrl, websiteUrlCheck?.valid, websiteUrlCheck?.normalizedUrl]);
 
   // Auto-preserve draft locally whenever content changes so upload failures never lose user work
   useEffect(() => {
@@ -272,9 +333,12 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
     setStatusBanner(null);
 
     if (desiredStatus !== 'draft') {
-      if (media.length < 1) {
+      const hasValidLiveLink = Boolean(
+        (gameUrlCheck && gameUrlCheck.valid) || (websiteUrlCheck && websiteUrlCheck.valid)
+      );
+      if (media.length < 1 && !hasValidLiveLink) {
         setErrorMessage(
-          'All community posts require at least 1 uploaded image (automatically hosted on Cloudinary) before submitting.'
+          'Please upload at least 1 cover image OR provide a valid live https:// project link before submitting.'
         );
         return;
       }
@@ -323,6 +387,7 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
         websiteUrl,
         gameUrl,
         githubUrl,
+        linkPreview,
         challengeId: challengeId || '',
         challengeTitle: selectedChal?.title || '',
         authorProfile,
@@ -649,7 +714,9 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
                   <ImageIcon className="w-4 h-4 text-[#B11469]" />
                   <span>Project Image / Cover ({media.length}/{MAX_IMAGES_PER_POST})</span>
                   <span className="px-2 py-0.5 rounded bg-[#B11469] text-white text-[10px] font-black">
-                    Required • Cloudinary Hosted
+                    {gameUrlCheck?.valid || websiteUrlCheck?.valid
+                      ? 'Optional Override • Cloudinary Hosted'
+                      : 'Required without Live Link'}
                   </span>
                 </div>
                 <p
@@ -657,7 +724,7 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
                     isDark ? 'text-slate-300' : 'text-slate-600'
                   }`}
                 >
-                  Every post requires at least 1 image uploaded directly to Cloudinary (JPEG, PNG, WebP, AVIF • Max 5 MB)
+                  Uploaded images always take highest display priority. If you attach a live project link without uploading an image, Build Buds automatically shows a verified link preview card.
                 </p>
               </div>
 
@@ -739,6 +806,38 @@ export const PublicPostComposer: React.FC<PublicPostComposerProps> = ({
                 ))}
               </div>
             )}
+
+            {media.length === 0 &&
+              (linkPreview ||
+                isFetchingPreview ||
+                gameUrlCheck?.valid ||
+                websiteUrlCheck?.valid) && (
+                <div className="pt-2 space-y-1.5">
+                  <div className="text-[11px] font-bold text-slate-400">
+                    {isFetchingPreview
+                      ? 'Fetching safe link preview from your project URL...'
+                      : 'Automatic Link Preview (upload an image above to override):'}
+                  </div>
+                  <div className="rounded-xl border-2 border-black overflow-hidden">
+                    <ProjectPreviewHero
+                      post={{
+                        id: editingPost?.id || 'draft-preview',
+                        title: title || linkPreview?.title || 'Project Preview',
+                        summary: summary || linkPreview?.description || '',
+                        media: [],
+                        linkPreview,
+                        websiteUrl: websiteUrlCheck?.valid ? websiteUrlCheck.normalizedUrl : '',
+                        gameUrl: gameUrlCheck?.valid ? gameUrlCheck.normalizedUrl : '',
+                        categoryId,
+                        categoryName:
+                          activeCategories.find((c) => c.id === categoryId)?.name ||
+                          'Project Showcases',
+                      }}
+                      variant="composer"
+                    />
+                  </div>
+                </div>
+              )}
           </div>
 
           {!isModOrAdmin && (

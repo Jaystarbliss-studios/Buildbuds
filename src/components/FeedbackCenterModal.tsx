@@ -6,7 +6,6 @@ import {
   AlertCircle,
   Upload,
   Trash2,
-  Sparkles,
   Clock,
   Award,
 } from 'lucide-react';
@@ -301,7 +300,7 @@ export const FeedbackCenterModal: React.FC<FeedbackCenterModalProps> = ({
                     : 'bg-slate-50 border-slate-200 text-slate-600'
                 }`}
               >
-                <Sparkles className="w-4 h-4 text-[#FFF025] shrink-0 mt-0.5" />
+                <Award className="w-4 h-4 text-[#FFF025] shrink-0 mt-0.5" />
                 <div>
                   Valid suggestions earn <strong className={isDark ? 'text-white' : 'text-slate-900'}>+1 pt</strong> toward Community Contributors. Helpful ideas accepted by moderators earn a{' '}
                   <strong className={isDark ? 'text-white' : 'text-slate-900'}>+2 bonus pt</strong> reward.

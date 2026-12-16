@@ -70,6 +70,12 @@ import {
   validatePublicFetchUrlSyntax,
   extractPreviewMetadataFromHtml,
 } from '../../api/link-preview.ts';
+import {
+  PWA_INSTALL_POPUP_DISMISSED_KEY,
+  hasDismissedInstallPopup,
+  persistInstallPopupDismissed,
+  shouldShowInstallCornerPopup,
+} from './usePWAInstall.ts';
 
 test('Discord-style consecutive message grouping combines same-user messages within 5 minutes', () => {
   const baseTime = 1_700_000_000_000;
@@ -914,11 +920,69 @@ test('parseHubDeepLinkParams extracts channel, sub-group stream, messageId, repo
   assert.equal(parseHubDeepLinkParams('/community/posts/post-1'), null);
 });
 
-test('resolveStandaloneInitialRoute sends installed PWA launches straight to /community instead of /', () => {
+test('resolveStandaloneInitialRoute sends installed PWA launches straight to /community instead of / or /home', () => {
   assert.equal(resolveStandaloneInitialRoute('/', '', true), '/community');
+  assert.equal(resolveStandaloneInitialRoute('/home', '', true), '/community');
+  assert.equal(resolveStandaloneInitialRoute('/home/', '?tab=creations', true), '/community?tab=creations');
   assert.equal(resolveStandaloneInitialRoute('', '?app=1', true), '/community?app=1');
   assert.equal(resolveStandaloneInitialRoute('/hub', '?channel=games', true), '/hub?channel=games');
   assert.equal(resolveStandaloneInitialRoute('/', '', false), '/');
+  assert.equal(resolveStandaloneInitialRoute('/home', '', false), '/home');
+});
+
+test('PWA install corner popup only appears on homepage when not dismissed or running standalone', () => {
+  const memStore = new Map<string, string>();
+  const mockStorage = {
+    getItem: (key: string) => memStore.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      memStore.set(key, value);
+    },
+  };
+
+  assert.equal(hasDismissedInstallPopup(mockStorage), false);
+  assert.equal(
+    shouldShowInstallCornerPopup({
+      isLandingPage: true,
+      isStandaloneAppMode: false,
+      isInstalled: false,
+      isDismissed: hasDismissedInstallPopup(mockStorage),
+    }),
+    true
+  );
+
+  // Never show when running inside standalone/installed app mode or non-landing pages
+  assert.equal(
+    shouldShowInstallCornerPopup({
+      isLandingPage: true,
+      isStandaloneAppMode: true,
+      isInstalled: true,
+      isDismissed: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowInstallCornerPopup({
+      isLandingPage: false,
+      isStandaloneAppMode: false,
+      isInstalled: false,
+      isDismissed: false,
+    }),
+    false
+  );
+
+  // Persisting dismissal keeps popup closed across reloads
+  persistInstallPopupDismissed(mockStorage);
+  assert.equal(memStore.get(PWA_INSTALL_POPUP_DISMISSED_KEY), '1');
+  assert.equal(hasDismissedInstallPopup(mockStorage), true);
+  assert.equal(
+    shouldShowInstallCornerPopup({
+      isLandingPage: true,
+      isStandaloneAppMode: false,
+      isInstalled: false,
+      isDismissed: hasDismissedInstallPopup(mockStorage),
+    }),
+    false
+  );
 });
 
 test('Moderation report helpers resolve flagged member messages, sort newest-first, count open flags, and build jump URLs', () => {

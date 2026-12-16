@@ -6,6 +6,47 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 const APP_MODE_STORAGE_KEY = 'buildbuds_standalone_app_mode';
+export const PWA_INSTALL_POPUP_DISMISSED_KEY = 'buildbuds_pwa_install_popup_dismissed_v1';
+
+export function hasDismissedInstallPopup(
+  storage: Pick<Storage, 'getItem'> | null | undefined = typeof window !== 'undefined'
+    ? window.localStorage
+    : null
+): boolean {
+  if (!storage) return false;
+  try {
+    return storage.getItem(PWA_INSTALL_POPUP_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function persistInstallPopupDismissed(
+  storage: Pick<Storage, 'setItem'> | null | undefined = typeof window !== 'undefined'
+    ? window.localStorage
+    : null
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(PWA_INSTALL_POPUP_DISMISSED_KEY, '1');
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
+
+export function shouldShowInstallCornerPopup(params: {
+  isLandingPage: boolean;
+  isStandaloneAppMode: boolean;
+  isInstalled: boolean;
+  isDismissed: boolean;
+}): boolean {
+  return (
+    params.isLandingPage &&
+    !params.isStandaloneAppMode &&
+    !params.isInstalled &&
+    !params.isDismissed
+  );
+}
 
 export function detectStandaloneAppLaunch(): boolean {
   if (typeof window === 'undefined') return false;
@@ -64,6 +105,8 @@ export function usePWAInstall() {
     const checkStandalone = () => {
       const standalone =
         window.matchMedia('(display-mode: standalone)').matches ||
+        window.matchMedia('(display-mode: fullscreen)').matches ||
+        window.matchMedia('(display-mode: minimal-ui)').matches ||
         (window.navigator as unknown as { standalone?: boolean }).standalone === true;
       if (standalone) {
         setIsInstalled(true);

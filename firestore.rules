@@ -3,6 +3,11 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Default deny: any collection without an explicit rule is closed to clients.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
     // ===============================================================
     // Helper Functions
     // ===============================================================
@@ -42,6 +47,8 @@ service cloud.firestore {
     function hasActiveJaystarblissPrivateHubLink() {
       return isAuthenticated() &&
         exists(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('linkStatus', 'ACTIVE') == 'ACTIVE' &&
+        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('linkSource', 'jaystarbliss_sso') != 'admin_manual_link' &&
         get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') == 'active_private_hub' &&
         get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('privateHubAccess', false) == true &&
         get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('explicitPrivateHubGrant', true) != false;
@@ -49,50 +56,48 @@ service cloud.firestore {
 
     function isNotSuspendedJaystarblissLink() {
       return !exists(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)) ||
-        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') != 'suspended_or_revoked';
-    }
-
-    function hasAdminApprovedStudentAccess() {
-      return isAuthenticated() &&
         (
-          (
-            exists(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)).data.get('status', '') == 'approved'
-          ) ||
-          (
-            exists(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)).data.get('status', '') == 'approved'
-          ) ||
-          (
-            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isApprovedStudent', false) == true &&
-            !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('studentAccessStatus', 'approved') in ['rejected', 'revoked', 'suspended'])
-          ) ||
-          (
-            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('accountType', 'public') == 'student' &&
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isApprovedStudent', true) != false &&
-            !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('studentAccessStatus', 'approved') in ['rejected', 'revoked', 'suspended'])
-          )
+          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') != 'suspended_or_revoked' &&
+          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('linkStatus', 'ACTIVE') != 'REVOKED'
         );
     }
 
+    // General public community membership (browse, comment, react, follow, submit feedback/school reviews).
+    // Strictly separated from protected Private Hub access and protected student publishing.
     function isPublicCommunityMember() {
       return isAuthenticated() && isNotBanned();
     }
 
+    // Protected Private Hub membership: ONLY Admins, global moderators, or accounts with an
+    // ACTIVE, Jaystarbliss-approved Private Hub identity link (never local accountType,
+    // isApprovedStudent, communityMemberships, studentAccessRequests, or school affiliation alone).
     function isApprovedStudent() {
       return isAuthenticated() &&
         (
           isAdmin() ||
           isGlobalModeratorUser() ||
           (
-            (
-              hasActiveJaystarblissPrivateHubLink() ||
-              (hasAdminApprovedStudentAccess() && isNotSuspendedJaystarblissLink())
-            ) &&
+            hasActiveJaystarblissPrivateHubLink() &&
+            isNotSuspendedJaystarblissLink() &&
             isNotRevokedMembership() &&
             isActiveUser()
+          )
+        );
+    }
+
+    // Protected student publishing authorization helper (for server-verified student publishing semantics).
+    // Direct client writes to /publicPosts and /showcaseSubmissions remain restricted to isAdmin()
+    // so students always pass through trusted server endpoints with live Jaystarbliss entitlement checks.
+    function canPublishProtectedStudentContent() {
+      return isAuthenticated() &&
+        (
+          isAdmin() ||
+          (
+            hasActiveJaystarblissPrivateHubLink() &&
+            isNotSuspendedJaystarblissLink() &&
+            isNotRevokedMembership() &&
+            isActiveUser() &&
+            isPublishingEnabled()
           )
         );
     }
@@ -816,6 +821,32 @@ service cloud.firestore {
         request.resource.data.status == 'pending';
 
       allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Two-Sided Identity Link Requests
+    // Admin read-only audit/status visibility; STRICTLY server-written.
+    // ===============================================================
+    match /jaystarblissIdentityLinkRequests/{requestId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Incoming Shared Content Deduplication Ledger
+    // Admin read-only visibility; STRICTLY server-written via signed S2S share-content endpoint.
+    // ===============================================================
+    match /jaystarblissIncomingShares/{shareId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Jaystarbliss Ecosystem: Reverse SSO Portal Handoff Records
+    // Strictly server-only.
+    // ===============================================================
+    match /ssoPortalHandoffs/{handoffId} {
+      allow read, write: if false;
     }
   }
 }

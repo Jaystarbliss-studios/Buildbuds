@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import { verifyFirebaseIdTokenFromHeader } from './_lib/firebaseAuthVerifier.ts';
+import { checkRateLimit } from './_lib/ecosystemSecurity.ts';
 
 export interface LinkPreviewApiRequest {
   method?: string;
@@ -14,19 +15,23 @@ export interface LinkPreviewApiResponse {
   json: (payload: unknown) => void;
 }
 
+export type LinkPreviewImageSource = 'og' | 'twitter' | 'verified_preview' | 'none';
+
 export interface LinkPreviewResult {
   url: string;
   domain: string;
   title: string;
   description: string;
   image: string;
+  imageSource: LinkPreviewImageSource;
   siteName: string;
 }
 
-const PREVIEW_CACHE_MAX = 120;
-const PREVIEW_CACHE_TTL_MS = 10 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 5500;
+const PREVIEW_CACHE_MAX = 250;
+const PREVIEW_CACHE_TTL_MS = 30 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 10000;
 const MAX_HTML_BYTES = 180_000;
+const MAX_RESPONSE_CONTENT_LENGTH = 2_000_000;
 const MAX_REDIRECTS = 3;
 
 const previewCache = new Map<string, { expiresAt: number; data: LinkPreviewResult }>();
@@ -226,22 +231,25 @@ export function extractPreviewMetadataFromHtml(
   const rawSiteName =
     meta['og:site_name'] || parsedPage.hostname.replace(/^www\./i, '');
 
-  const rawImageCandidates = [
-    meta['og:image:secure_url'],
-    meta['og:image:url'],
-    meta['og:image'],
-    meta['twitter:image:src'],
-    meta['twitter:image'],
-    meta.image,
-  ].filter(Boolean);
+  const rawImageList: Array<{ url: string; source: LinkPreviewImageSource }> = [
+    { url: meta['og:image:secure_url'] || '', source: 'og' },
+    { url: meta['og:image:url'] || '', source: 'og' },
+    { url: meta['og:image'] || '', source: 'og' },
+    { url: meta['twitter:image:src'] || '', source: 'twitter' },
+    { url: meta['twitter:image'] || '', source: 'twitter' },
+    { url: meta.image || '', source: 'verified_preview' },
+  ];
+  const rawImageCandidates = rawImageList.filter((entry) => Boolean(entry.url));
 
   let resolvedImage = '';
+  let resolvedImageSource: LinkPreviewImageSource = 'none';
   for (const candidate of rawImageCandidates) {
     try {
-      const absUrl = new URL(candidate, parsedPage.toString());
+      const absUrl = new URL(candidate.url, parsedPage.toString());
       const check = validatePublicFetchUrlSyntax(absUrl.toString());
-      if (check.valid && check.parsed) {
+      if (check.valid && check.parsed && check.parsed.protocol === 'https:') {
         resolvedImage = check.parsed.toString().slice(0, 2000);
+        resolvedImageSource = candidate.source;
         break;
       }
     } catch {
@@ -253,6 +261,7 @@ export function extractPreviewMetadataFromHtml(
     const ytId = extractYouTubeVideoId(parsedPage);
     if (ytId) {
       resolvedImage = `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
+      resolvedImageSource = 'verified_preview';
     }
   }
 
@@ -262,6 +271,7 @@ export function extractPreviewMetadataFromHtml(
     title: rawTitle.slice(0, 160),
     description: rawDesc.slice(0, 500),
     image: resolvedImage,
+    imageSource: resolvedImageSource,
     siteName: rawSiteName.slice(0, 80),
   };
 }
@@ -321,7 +331,7 @@ async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewResult> 
         signal: controller.signal,
         headers: {
           'User-Agent':
-            'Mozilla/5.0 (compatible; BuildBudsLinkPreview/1.0; +https://buildbuds.netlify.app)',
+            'Mozilla/5.0 (compatible; BuildBudsLinkPreview/1.1; +https://buildbuds.jaystarblissstudios.com)',
           Accept: 'text/html,application/xhtml+xml,image/*;q=0.8,*/*;q=0.5',
           'Accept-Language': 'en-US,en;q=0.9',
         },
@@ -338,6 +348,8 @@ async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewResult> 
         if (!nextCheck.valid || !nextCheck.parsed) {
           throw new Error('Blocked unsafe redirect target.');
         }
+        // Re-verify DNS/IP safety on every redirect hop
+        await assertHostResolvesToPublicIps(nextCheck.parsed.hostname);
         currentUrl = nextCheck.parsed;
         continue;
       }
@@ -350,16 +362,25 @@ async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewResult> 
       throw new Error('Could not reach target URL.');
     }
 
+    // Reject unexpectedly oversized responses upfront before reading body
+    const contentLengthHeader = response.headers.get('content-length');
+    const declaredLength = contentLengthHeader ? Number(contentLengthHeader) : 0;
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_CONTENT_LENGTH) {
+      throw new Error('Remote page response exceeds safe preview size limit.');
+    }
+
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
     let result: LinkPreviewResult;
 
     if (contentType.startsWith('image/')) {
+      const isHttpsImage = currentUrl.protocol === 'https:';
       result = {
         url: currentUrl.toString().slice(0, 2000),
         domain: currentUrl.hostname.replace(/^www\./i, '').slice(0, 120),
         title: '',
         description: '',
-        image: currentUrl.toString().slice(0, 2000),
+        image: isHttpsImage ? currentUrl.toString().slice(0, 2000) : '',
+        imageSource: isHttpsImage ? 'verified_preview' : 'none',
         siteName: currentUrl.hostname.replace(/^www\./i, '').slice(0, 80),
       };
     } else if (
@@ -378,6 +399,7 @@ async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewResult> 
         title: '',
         description: '',
         image: ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : '',
+        imageSource: ytId ? 'verified_preview' : 'none',
         siteName: currentUrl.hostname.replace(/^www\./i, '').slice(0, 80),
       };
     }
@@ -404,24 +426,36 @@ export default async function handler(
     return res.status(405).json({ error: 'Method Not Allowed. Use GET or POST.' });
   }
 
+  let callerUid = 'anonymous';
   try {
     const authHeader = Array.isArray(req.headers.authorization)
       ? req.headers.authorization[0]
       : req.headers.authorization;
-    await verifyFirebaseIdTokenFromHeader(authHeader);
+    const verified = await verifyFirebaseIdTokenFromHeader(authHeader);
+    callerUid = verified.uid;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unauthorized request.';
     return res.status(401).json({ error: message });
+  }
+
+  const rl = checkRateLimit(`link_preview:${callerUid}`, 80, 60_000);
+  if (!rl.allowed) {
+    return res.status(429).json({ error: 'Too many link preview requests. Please wait a moment.' });
   }
 
   let candidateUrl = '';
   if (req.method === 'GET') {
     candidateUrl = String(req.query?.url || '').trim();
   } else {
-    const body = (typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {}) as {
-      url?: string;
-    };
-    candidateUrl = String(body.url || '').trim();
+    let bodyObj: { url?: string } = {};
+    try {
+      bodyObj = (typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {}) as {
+        url?: string;
+      };
+    } catch {
+      return res.status(400).json({ error: 'Invalid JSON request body.' });
+    }
+    candidateUrl = String(bodyObj.url || '').trim();
   }
 
   const syntaxCheck = validatePublicFetchUrlSyntax(candidateUrl);
@@ -446,6 +480,7 @@ export default async function handler(
       title: '',
       description: '',
       image: ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : '',
+      imageSource: ytId ? 'verified_preview' : 'none',
       siteName: parsed.hostname.replace(/^www\./i, '').slice(0, 80),
     });
   }

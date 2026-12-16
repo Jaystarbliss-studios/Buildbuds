@@ -61,10 +61,23 @@ export async function startJaystarblissSso(returnTo = '/community'): Promise<{
   };
 }
 
+export class SsoIdentityLinkRequiredError extends Error {
+  code = 'IDENTITY_LINK_REQUIRED';
+  linkingUrl: string;
+  jaystarblissStudentId?: string;
+  constructor(message: string, linkingUrl = '/student-access', jaystarblissStudentId?: string) {
+    super(message);
+    this.name = 'SsoIdentityLinkRequiredError';
+    this.linkingUrl = linkingUrl;
+    this.jaystarblissStudentId = jaystarblissStudentId;
+  }
+}
+
 /**
  * Exchanges a single-use Jaystarbliss authorization code on the Build Buds backend and signs
  * into the independent Build Buds Firebase project using the minted Custom Token.
  * Never persists auth tokens in localStorage or URL parameters.
+ * Requires an approved ACTIVE 1-to-1 identity link (throws SsoIdentityLinkRequiredError otherwise).
  */
 export async function completeJaystarblissSsoExchange(
   code: string,
@@ -85,6 +98,9 @@ export async function completeJaystarblissSsoExchange(
   const data = (await res.json().catch(() => ({}))) as {
     customToken?: string;
     returnTo?: string;
+    code?: string;
+    linkingUrl?: string;
+    jaystarblissStudentId?: string;
     identityLink?: {
       identityStatus?: string;
       privateHubAccess?: boolean;
@@ -92,6 +108,15 @@ export async function completeJaystarblissSsoExchange(
     };
     error?: string;
   };
+
+  if (data.code === 'IDENTITY_LINK_REQUIRED') {
+    throw new SsoIdentityLinkRequiredError(
+      data.error ||
+        'Your Jaystarbliss Studios student account is not yet linked to a Build Buds account. Please ask an administrator to complete identity linking first.',
+      data.linkingUrl || '/student-access',
+      data.jaystarblissStudentId
+    );
+  }
 
   if (!res.ok || !data.customToken) {
     throw new Error(
@@ -113,6 +138,43 @@ export async function completeJaystarblissSsoExchange(
         : '/community',
     identityStatus: data.identityLink?.identityStatus || 'registered_student',
     privateHubAccess: Boolean(data.identityLink?.privateHubAccess),
+  };
+}
+
+/**
+ * Initiates reverse SSO (Build Buds -> Jaystarbliss Studios) for an authenticated Build Buds user
+ * who holds an ACTIVE approved identity link. Tokens and secrets are never placed in URLs.
+ */
+export async function launchJaystarblissPortalSso(returnTo = '/dashboard'): Promise<{
+  handoffUrl: string;
+  expiresAt?: string;
+}> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/sso/jaystarbliss/portal-handoff', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ returnTo }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    handoffUrl?: string;
+    expiresAt?: string;
+    code?: string;
+    error?: string;
+  };
+  if (data.code === 'IDENTITY_LINK_REQUIRED') {
+    throw new SsoIdentityLinkRequiredError(
+      data.error ||
+        'An active Jaystarbliss Studios identity link is required before opening the Jaystarbliss Portal via SSO.'
+    );
+  }
+  if (!res.ok || !data.handoffUrl) {
+    throw new Error(
+      data.error || 'Could not initiate Jaystarbliss Studios portal sign-in right now.'
+    );
+  }
+  return {
+    handoffUrl: data.handoffUrl,
+    expiresAt: data.expiresAt,
   };
 }
 
@@ -150,6 +212,7 @@ export async function publishPostViaTrustedBackend(params: {
   websiteUrl?: string;
   gameUrl?: string;
   githubUrl?: string;
+  linkPreview?: import('../types/community.ts').PostLinkPreview;
   challengeId?: string;
   challengeTitle?: string;
   desiredStatus: 'draft' | 'published';
@@ -308,12 +371,14 @@ export async function adminRefreshForwardStatuses(forwardId?: string): Promise<{
 }
 
 /**
- * Admin Action: Fetch connection health, official school sync state, forwarded showcase list, and diagnostics.
+ * Admin Action: Fetch connection health, official school sync state, identity link requests,
+ * forwarded showcase list, and diagnostics.
  */
 export async function adminFetchEcosystemStatus(): Promise<{
   connection: IntegrationConnectionSummary;
   officialSchools: OfficialAffiliatedSchool[];
   showcaseForwards: JaystarblissShowcaseForward[];
+  identityLinkRequests: import('../types/ecosystem.ts').JaystarblissIdentityLinkRequest[];
   diagnostics: IntegrationDiagnosticEvent[];
 }> {
   const headers = await getBearerHeaders();
@@ -325,6 +390,7 @@ export async function adminFetchEcosystemStatus(): Promise<{
     connection?: IntegrationConnectionSummary;
     officialSchools?: OfficialAffiliatedSchool[];
     showcaseForwards?: JaystarblissShowcaseForward[];
+    identityLinkRequests?: import('../types/ecosystem.ts').JaystarblissIdentityLinkRequest[];
     diagnostics?: IntegrationDiagnosticEvent[];
     error?: string;
   };
@@ -335,68 +401,69 @@ export async function adminFetchEcosystemStatus(): Promise<{
     connection: data.connection,
     officialSchools: data.officialSchools || [],
     showcaseForwards: data.showcaseForwards || [],
+    identityLinkRequests: data.identityLinkRequests || [],
     diagnostics: data.diagnostics || [],
   };
 }
 
 /**
- * Admin Action: Link an existing Build Buds student account to an official Jaystarbliss Studios Student ID.
+ * Admin Action: Search official Jaystarbliss Studios student records via server-side proxy.
  */
-export async function adminLinkStudentIdentity(params: {
-  targetUid: string;
-  jaystarblissStudentId: string;
+export async function adminSearchJaystarblissStudents(params: {
+  query: string;
+  searchBy?: 'auto' | 'student_id' | 'name' | 'email' | 'school';
   schoolId?: string;
-  schoolName?: string;
-  grantPrivateHubAccess?: boolean;
-  verifyWithJaystarbliss?: boolean;
-  allowManualFallback?: boolean;
-  replaceExistingLink?: boolean;
-  adminNote?: string;
-}): Promise<{
-  identityLink: import('../types/ecosystem.ts').JaystarblissIdentityLink;
-  verificationMode: 'jaystarbliss_live' | 'admin_manual';
-  verificationNote: string;
-  message: string;
-}> {
+}): Promise<import('../types/ecosystem.ts').JaystarblissStudentSearchResponse> {
   const headers = await getBearerHeaders();
-  const res = await fetch('/api/admin/link-student-identity', {
-    method: 'POST',
+  const qs = new URLSearchParams();
+  qs.set('q', params.query.trim());
+  if (params.searchBy && params.searchBy !== 'auto') qs.set('searchBy', params.searchBy);
+  if (params.schoolId?.trim()) qs.set('schoolId', params.schoolId.trim());
+  const res = await fetch(`/api/admin/search-jaystarbliss-students?${qs.toString()}`, {
+    method: 'GET',
     headers,
-    body: JSON.stringify({
-      action: 'link',
-      ...params,
-    }),
   });
-  const data = (await res.json().catch(() => ({}))) as {
-    identityLink?: import('../types/ecosystem.ts').JaystarblissIdentityLink;
-    verificationMode?: 'jaystarbliss_live' | 'admin_manual';
-    verificationNote?: string;
-    message?: string;
-    error?: string;
-  };
-  if (!res.ok || !data.identityLink) {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
     throw new Error(
-      data.error || 'Could not link existing student account to Jaystarbliss Studios.'
+      'Student directory search endpoint returned an unexpected non-JSON response. Please refresh or contact an administrator.'
+    );
+  }
+  const data = (await res.json().catch(() => null)) as
+    | (Partial<import('../types/ecosystem.ts').JaystarblissStudentSearchResponse> & {
+        error?: string;
+      })
+    | null;
+  if (!res.ok || !data) {
+    throw new Error(
+      data?.error ||
+        data?.warningMessage ||
+        'Could not search official Jaystarbliss student records.'
     );
   }
   return {
-    identityLink: data.identityLink,
-    verificationMode: data.verificationMode || 'admin_manual',
-    verificationNote: data.verificationNote || '',
-    message: data.message || 'Student account linked to Jaystarbliss Studios.',
+    results: Array.isArray(data.results) ? data.results : [],
+    requiresAdditionalVerification: Boolean(data.requiresAdditionalVerification),
+    warningMessage: typeof data.warningMessage === 'string' ? data.warningMessage : undefined,
+    source: data.source === 'jaystarbliss_live' ? 'jaystarbliss_live' : 'not_configured',
   };
 }
 
 /**
- * Admin Action: Unlink a Build Buds account from its official Jaystarbliss Studios Student ID.
+ * Admin Action: Submit a two-sided student identity-link request to Jaystarbliss Studios.
+ * Never activates locally; Jaystarbliss Super Admin approval triggers atomic activation via webhook.
  */
-export async function adminUnlinkStudentIdentity(params: {
-  targetUid: string;
-  revokePrivateHubAccess?: boolean;
+export async function adminRequestStudentIdentityLink(params: {
+  buildBudsUid: string;
+  jaystarblissStudentId: string;
+  jaystarblissStudentName?: string;
+  jaystarblissEmailMasked?: string;
+  schoolId?: string;
+  schoolName?: string;
   adminNote?: string;
 }): Promise<{
-  unlinkedStudentId: string;
-  revokedPrivateHubAccess: boolean;
+  request: import('../types/ecosystem.ts').JaystarblissIdentityLinkRequest;
+  duplicate?: boolean;
   message: string;
 }> {
   const headers = await getBearerHeaders();
@@ -404,25 +471,98 @@ export async function adminUnlinkStudentIdentity(params: {
     method: 'POST',
     headers,
     body: JSON.stringify({
-      action: 'unlink',
+      action: 'request_link',
       ...params,
     }),
   });
   const data = (await res.json().catch(() => ({}))) as {
-    unlinkedStudentId?: string;
-    revokedPrivateHubAccess?: boolean;
+    request?: import('../types/ecosystem.ts').JaystarblissIdentityLinkRequest;
+    duplicate?: boolean;
     message?: string;
     error?: string;
   };
-  if (!res.ok) {
+  if (!res.ok || !data.request) {
     throw new Error(
-      data.error || 'Could not unlink account from Jaystarbliss Studios.'
+      data.error || 'Could not submit identity link request to Jaystarbliss Studios.'
     );
   }
   return {
-    unlinkedStudentId: data.unlinkedStudentId || '',
-    revokedPrivateHubAccess: Boolean(data.revokedPrivateHubAccess),
-    message: data.message || 'Unlinked account from Jaystarbliss Studios.',
+    request: data.request,
+    duplicate: Boolean(data.duplicate),
+    message:
+      data.message ||
+      'Identity-link request submitted and is awaiting Jaystarbliss Super Admin approval.',
+  };
+}
+
+/**
+ * Admin Action: Idempotently retry a SYNC_FAILED or pending identity-link/unlink request.
+ */
+export async function adminRetryIdentityLinkRequest(requestId: string): Promise<{
+  request: import('../types/ecosystem.ts').JaystarblissIdentityLinkRequest;
+  message: string;
+}> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/admin/link-student-identity', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      action: 'retry_sync',
+      requestId,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    request?: import('../types/ecosystem.ts').JaystarblissIdentityLinkRequest;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.request) {
+    throw new Error(data.error || 'Could not retry identity link request.');
+  }
+  return {
+    request: data.request,
+    message: data.message || 'Identity link request re-synced with Jaystarbliss Studios.',
+  };
+}
+
+/**
+ * Admin Action: Submit an authoritative unlink/revocation request to Jaystarbliss Studios.
+ * Never directly deletes an active mapping locally to bypass Jaystarbliss.
+ */
+export async function adminRequestStudentIdentityUnlink(params: {
+  buildBudsUid: string;
+  reason?: string;
+}): Promise<{
+  request: import('../types/ecosystem.ts').JaystarblissIdentityLinkRequest;
+  revoked: boolean;
+  message: string;
+}> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/admin/link-student-identity', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      action: 'request_unlink',
+      buildBudsUid: params.buildBudsUid,
+      reason: params.reason,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    request?: import('../types/ecosystem.ts').JaystarblissIdentityLinkRequest;
+    revoked?: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.request) {
+    throw new Error(
+      data.error || 'Could not submit authoritative unlink request to Jaystarbliss Studios.'
+    );
+  }
+  return {
+    request: data.request,
+    revoked: Boolean(data.revoked),
+    message:
+      data.message || 'Unlink request submitted to Jaystarbliss Studios for confirmation.',
   };
 }
 

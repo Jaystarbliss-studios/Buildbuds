@@ -1062,3 +1062,12 @@ export function buildDeterministicForwardIdempotencyKey(projectId: string): stri
     .replace(/[^a-zA-Z0-9_-]/g, '');
   return `bb-showcase-forward:v1:${cleanId}`;
 }
+
+export function sanitizePlainText(value: unknown, maxLength = 500): string {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, Math.max(0, maxLength));
+}

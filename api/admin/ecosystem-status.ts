@@ -19,6 +19,8 @@ import { resolveCloudinaryUploadPolicy } from '../cloudinary/signature.ts';
 import type {
   IntegrationConnectionSummary,
   IntegrationDiagnosticEvent,
+  JaystarblissIdentityLink,
+  JaystarblissIdentityLinkRequest,
   JaystarblissShowcaseForward,
   OfficialAffiliatedSchool,
 } from '../../src/types/ecosystem.ts';
@@ -103,25 +105,36 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   let lastEntitlementErrorAt: string | null = null;
   let lastVerifiedStudentAuthAt: string | null = null;
   let ssoConfirmedAt: string | null = null;
+  let lastSsoError: string | null = null;
+  let lastSsoErrorAt: string | null = null;
+  let lastIdentitySyncError: string | null = null;
+  let lastIdentitySyncErrorAt: string | null = null;
   let lastForwardAttemptAt: string | null = null;
   let lastStatisticsServedAt: string | null = null;
   let lastVerifiedCommunicationAt: string | null = null;
   let failedWebhookCount = 0;
   let failedEntitlementCount = 0;
   let failedSchoolSyncCount = 0;
+  let failedSsoCount = 0;
+  let failedIdentitySyncCount = 0;
 
   let officialSchools: OfficialAffiliatedSchool[] = [];
   let showcaseForwards: JaystarblissShowcaseForward[] = [];
+  let identityLinkRequests: JaystarblissIdentityLinkRequest[] = [];
+  let identityLinks: JaystarblissIdentityLink[] = [];
   let diagnostics: IntegrationDiagnosticEvent[] = getRecentInMemoryDiagnostics();
 
   if (adminReady) {
     try {
-      const [statusSnap, schoolsDocs, forwardsDocs, diagDocs] = await Promise.all([
-        adminGetDoc('integrationStatus/jaystarbliss'),
-        adminListCollection('officialSchools', { maxDocs: 200 }),
-        adminListCollection('jaystarblissShowcaseForwards', { maxDocs: 200 }),
-        adminListCollection('integrationDiagnostics', { maxDocs: 60 }),
-      ]);
+      const [statusSnap, schoolsDocs, forwardsDocs, diagDocs, linkReqDocs, linkDocs] =
+        await Promise.all([
+          adminGetDoc('integrationStatus/jaystarbliss'),
+          adminListCollection('officialSchools', { maxDocs: 200 }),
+          adminListCollection('jaystarblissShowcaseForwards', { maxDocs: 200 }),
+          adminListCollection('integrationDiagnostics', { maxDocs: 60 }),
+          adminListCollection('jaystarblissIdentityLinkRequests', { maxDocs: 200 }),
+          adminListCollection('jaystarblissIdentityLinks', { maxDocs: 500 }),
+        ]);
 
       if (statusSnap.exists && statusSnap.data) {
         const strOrNull = (val: unknown): string | null =>
@@ -144,12 +157,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         lastEntitlementErrorAt = strOrNull(statusSnap.data.lastEntitlementErrorAt);
         lastVerifiedStudentAuthAt = strOrNull(statusSnap.data.lastVerifiedStudentAuthAt);
         ssoConfirmedAt = strOrNull(statusSnap.data.ssoConfirmedAt) || lastVerifiedStudentAuthAt;
+        lastSsoError = strOrNull(statusSnap.data.lastSsoError);
+        lastSsoErrorAt = strOrNull(statusSnap.data.lastSsoErrorAt);
+        lastIdentitySyncError = strOrNull(statusSnap.data.lastIdentitySyncError);
+        lastIdentitySyncErrorAt = strOrNull(statusSnap.data.lastIdentitySyncErrorAt);
         lastForwardAttemptAt = strOrNull(statusSnap.data.lastForwardAttemptAt);
         lastStatisticsServedAt = strOrNull(statusSnap.data.lastStatisticsServedAt);
         lastVerifiedCommunicationAt = strOrNull(statusSnap.data.lastVerifiedCommunicationAt);
         failedWebhookCount = Number(statusSnap.data.failedWebhookCount) || 0;
         failedEntitlementCount = Number(statusSnap.data.failedEntitlementCount) || 0;
         failedSchoolSyncCount = Number(statusSnap.data.failedSchoolSyncCount) || 0;
+        failedSsoCount = Number(statusSnap.data.failedSsoCount) || 0;
+        failedIdentitySyncCount = Number(statusSnap.data.failedIdentitySyncCount) || 0;
       }
 
       officialSchools = schoolsDocs
@@ -163,6 +182,19 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
             new Date(b.updatedAt || b.submittedAt).getTime() -
             new Date(a.updatedAt || a.submittedAt).getTime()
         );
+
+      identityLinkRequests = linkReqDocs
+        .map((d) => ({ ...(d.data as unknown as JaystarblissIdentityLinkRequest), id: d.id }))
+        .sort(
+          (a, b) =>
+            new Date(b.updatedAt || b.requestedAt).getTime() -
+            new Date(a.updatedAt || a.requestedAt).getTime()
+        );
+
+      identityLinks = linkDocs.map((d) => ({
+        ...(d.data as unknown as JaystarblissIdentityLink),
+        uid: d.id,
+      }));
 
       const firestoreDiags = diagDocs.map(
         (d) => ({ ...(d.data as unknown as IntegrationDiagnosticEvent), id: d.id })
@@ -178,6 +210,25 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       // Return partial config readiness gracefully
     }
   }
+
+  const pendingIdentityLinkCount = identityLinkRequests.filter(
+    (r) => r.status === 'PENDING_JAYSTARBLISS_APPROVAL'
+  ).length;
+  const approvedSyncPendingCount = identityLinkRequests.filter(
+    (r) => r.status === 'APPROVED_SYNC_PENDING'
+  ).length;
+  const syncFailedIdentityLinkCount = identityLinkRequests.filter(
+    (r) => r.status === 'SYNC_FAILED'
+  ).length;
+  const activeIdentityLinkCount = identityLinks.filter(
+    (l) =>
+      (!l.linkStatus || l.linkStatus === 'ACTIVE') &&
+      l.linkSource !== 'admin_manual_link' &&
+      l.identityStatus !== 'suspended_or_revoked'
+  ).length;
+  const revokedIdentityLinkCount = identityLinks.filter(
+    (l) => l.linkStatus === 'REVOKED' || l.identityStatus === 'suspended_or_revoked'
+  ).length;
 
   const failedDiagnosticsCount = diagnostics.filter(
     (d) => d.status === 'failed' || d.status === 'denied'
@@ -198,7 +249,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     firebaseAdminConfigured: adminReady,
     cloudinaryConfigured,
     lastVerifiedCommunicationAt,
-    hasActiveFailure: Boolean(lastSchoolSyncError || lastSchoolSyncStatus === 'failed'),
+    hasActiveFailure: Boolean(
+      lastSchoolSyncError ||
+        lastSchoolSyncStatus === 'failed' ||
+        syncFailedIdentityLinkCount > 0
+    ),
   });
 
   const connection: IntegrationConnectionSummary = {
@@ -241,13 +296,24 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     lastEntitlementErrorAt,
     lastVerifiedStudentAuthAt,
     ssoConfirmedAt,
+    lastSsoError,
+    lastSsoErrorAt,
+    lastIdentitySyncError,
+    lastIdentitySyncErrorAt,
     lastForwardAttemptAt,
     lastStatisticsServedAt,
     lastVerifiedCommunicationAt,
     failedWebhookCount,
     failedEntitlementCount,
     failedSchoolSyncCount,
+    failedSsoCount,
+    failedIdentitySyncCount,
     failedDiagnosticsCount,
+    pendingIdentityLinkCount,
+    approvedSyncPendingCount,
+    syncFailedIdentityLinkCount,
+    activeIdentityLinkCount,
+    revokedIdentityLinkCount,
     healthStatus,
   };
 
@@ -255,6 +321,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     connection,
     officialSchools,
     showcaseForwards,
+    identityLinkRequests,
     diagnostics,
   });
 }

@@ -21,19 +21,25 @@ const EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST?.trim() || '';
 // 1. STATIC CONTRACT ASSERTIONS (always verified even without Java emulator)
 // ============================================================================
 
-test('firestore.rules fails closed in isApprovedStudent() using hasActiveJaystarblissPrivateHubLink()', () => {
+test('firestore.rules enforces default-deny, fails closed in isApprovedStudent() using hasActiveJaystarblissPrivateHubLink(), and removes local admin-only Private Hub bypasses', () => {
+  assert.match(RULES, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;\s*\}/);
   assert.match(RULES, /function hasActiveJaystarblissPrivateHubLink\(\)/);
+  assert.match(RULES, /function canPublishProtectedStudentContent\(\)/);
+  assert.doesNotMatch(RULES, /hasAdminApprovedStudentAccess/);
+
   const helperStart = RULES.indexOf('function hasActiveJaystarblissPrivateHubLink()');
-  const helperBlock = RULES.slice(helperStart, helperStart + 700);
+  const helperBlock = RULES.slice(helperStart, helperStart + 1100);
   assert.match(helperBlock, /exists\(\/databases\/\$\(database\)\/documents\/jaystarblissIdentityLinks/);
+  assert.match(helperBlock, /linkStatus/);
+  assert.match(helperBlock, /'ACTIVE'/);
+  assert.match(helperBlock, /admin_manual_link/);
   assert.match(helperBlock, /active_private_hub/);
   assert.match(helperBlock, /privateHubAccess/);
   assert.match(helperBlock, /explicitPrivateHubGrant/);
 
   const approvedStart = RULES.indexOf('function isApprovedStudent()');
-  const approvedBlock = RULES.slice(approvedStart, approvedStart + 1200);
+  const approvedBlock = RULES.slice(approvedStart, approvedStart + 900);
   assert.match(approvedBlock, /hasActiveJaystarblissPrivateHubLink\(\)/);
-  assert.match(approvedBlock, /hasAdminApprovedStudentAccess\(\)/);
   assert.match(approvedBlock, /isNotSuspendedJaystarblissLink\(\)/);
   assert.match(approvedBlock, /isNotRevokedMembership\(\)/);
   assert.match(approvedBlock, /isAdmin\(\)/);
@@ -94,6 +100,8 @@ test('firestore.rules enforces server-only write denial on all V1.1 ecosystem co
     'match /jaystarblissShowcaseForwards/{forwardId}',
     'match /integrationStatus/{docId}',
     'match /integrationDiagnostics/{eventId}',
+    'match /jaystarblissIdentityLinkRequests/{requestId}',
+    'match /jaystarblissIncomingShares/{shareId}',
   ];
 
   for (const matcher of serverWriteDenied) {
@@ -109,6 +117,7 @@ test('firestore.rules enforces server-only write denial on all V1.1 ecosystem co
     'match /integrationReplayNonces/{nonceId}',
     'match /integrationProcessedEvents/{eventId}',
     'match /cloudinaryAssetRegistry/{assetId}',
+    'match /ssoPortalHandoffs/{handoffId}',
   ];
 
   for (const matcher of completelyServerOnly) {
@@ -129,6 +138,9 @@ test('firebase-blueprint.json includes all V1.1 server-only ecosystem collection
   const requiredPaths = [
     '/jaystarblissIdentityLinks/{userId}',
     '/jaystarblissStudentIndex/{studentId}',
+    '/jaystarblissIdentityLinkRequests/{requestId}',
+    '/jaystarblissIncomingShares/{shareId}',
+    '/ssoPortalHandoffs/{handoffId}',
     '/officialSchools/{schoolId}',
     '/jaystarblissShowcaseForwards/{forwardId}',
     '/integrationStatus/{docId}',
@@ -253,6 +265,8 @@ test(
         await db.doc('jaystarblissIdentityLinks/uid_active_hub').set({
           buildBudsUid: 'uid_active_hub',
           jaystarblissStudentId: 'stu_active_hub',
+          linkStatus: 'ACTIVE',
+          linkSource: 'jaystarbliss_approved_link',
           identityStatus: 'active_private_hub',
           privateHubAccess: true,
           explicitPrivateHubGrant: true,
@@ -308,6 +322,8 @@ test(
         await db.doc('jaystarblissIdentityLinks/uid_chan_mod').set({
           buildBudsUid: 'uid_chan_mod',
           jaystarblissStudentId: 'stu_chan_mod',
+          linkStatus: 'ACTIVE',
+          linkSource: 'jaystarbliss_approved_link',
           identityStatus: 'active_private_hub',
           privateHubAccess: true,
           explicitPrivateHubGrant: true,
@@ -402,15 +418,14 @@ test(
         activeHubDb.doc('jaystarblissIdentityLinks/uid_active_hub').update({ identityStatus: 'admin' })
       );
 
-      // 4b. Admin-approved student without a Jaystarbliss SSO link CAN read & post Hub messages,
-      //     yet still CANNOT self-create publicPosts or write identityLinks
-      await assertSucceeds(adminApprovedDb.doc('messages/msg_1').get());
-      await assertSucceeds(
+      // 4b. Local admin-approved flags WITHOUT an active Jaystarbliss identity link MUST be denied Hub access
+      await assertFails(adminApprovedDb.doc('messages/msg_1').get());
+      await assertFails(
         adminApprovedDb.doc('messages/msg_admin_approved_new').set({
           channelId: 'general',
           authorId: 'uid_admin_approved',
           authorName: 'Admin Approved Student',
-          text: 'Admin-approved builder message',
+          text: 'Blocked without Jaystarbliss verification',
         })
       );
       await assertFails(

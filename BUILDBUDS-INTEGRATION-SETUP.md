@@ -158,23 +158,30 @@ During clean `npm ci` on Node `24.24.0`, verified packages such as `esbuild` and
 | Endpoint | Method | Auth | Purpose |
 |---|---|---|---|
 | `/api/v1/integrations/jaystarbliss/health` | `GET` | Public metadata | Integration readiness (`connected`, `configured_unverified`, `awaiting_external_configuration`) |
-| `/api/v1/integrations/jaystarbliss/webhooks` | `POST` | 6-line Webhook HMAC (`jbs-wh-k1`) | School sync, student entitlement/logout, showcase status updates |
+| `/api/v1/integrations/jaystarbliss/webhooks` | `POST` | 6-line Webhook HMAC (`jbs-wh-k1`) | School sync, two-sided identity link (`identity_link.approved`, `identity_link.rejected`, `identity_link.revoked`), student entitlement/logout, showcase status updates |
 | `/api/v1/integrations/jaystarbliss/community-statistics` | `GET` | 7-line Service HMAC (`jaystarbliss-studios`) | Aggregate, zero-PII community engagement metrics |
+| `/api/v1/integrations/jaystarbliss/share-destinations` | `GET`/`POST` | 7-line Service HMAC (`jaystarbliss-studios`) | Returns only channels, groups, and community feed destinations permitted for an active linked student |
+| `/api/v1/integrations/jaystarbliss/share-content` | `POST` | 7-line Service HMAC (`jaystarbliss-studios`) | Idempotent incoming content sharing from Jaystarbliss into permitted Build Buds channels, groups, or community feed |
 | `/api/sso/jaystarbliss/start` | `POST` | Public (rate-limited) | Creates signed `state` + persistent `ssoChallenges/{nonce}` |
-| `/api/sso/jaystarbliss/exchange` | `POST` | Signed `state` + `nonce` | Exchanges single-use 60s code & mints Custom Token |
+| `/api/sso/jaystarbliss/exchange` | `POST` | Signed `state` + `nonce` | Exchanges single-use 60s code & mints Custom Token strictly for ACTIVE 1-to-1 linked accounts (`403 IDENTITY_LINK_REQUIRED` otherwise) |
+| `/api/sso/jaystarbliss/portal-handoff` | `POST` | Firebase ID Token | Reverse SSO (`Build Buds -> Jaystarbliss`) for active linked accounts without tokens in URLs |
 | `/api/entitlement/status` | `GET` | Firebase ID Token | Live Jaystarbliss Private Hub eligibility check |
-| `/api/posts/publish` | `POST` | Firebase ID Token + Private Hub Gate | Authoritative student project publishing |
+| `/api/posts/publish` | `POST` | Firebase ID Token + Private Hub Gate | Authoritative student project publishing (supports uploaded images and verified link previews) |
 | `/api/showcase/submit` | `POST` | Firebase ID Token + Private Hub Gate | Private Hub showcase submission |
 | `/api/cloudinary/signature` | `POST` | Firebase ID Token (+ Private Hub Gate for `student_project`/`hub_cover`) | Signed Cloudinary upload parameters |
 | `/api/cloudinary/delete` | `POST` | Firebase ID Token / Admin | Deletes owned Cloudinary media assets |
 | `/api/schools/sync` | `POST` | Build Buds Admin Token | Cursor-paginated official school sync |
 | `/api/schools/request-review` | `POST` | Firebase ID Token | Submits non-authoritative school review request |
+| `/api/admin/search-jaystarbliss-students` | `POST` | Build Buds Admin Token | Proxies official Jaystarbliss student search with masked emails and ambiguity checks |
+| `/api/admin/link-student-identity` | `POST` | Build Buds Admin Token | Initiates durable two-sided link/unlink requests (`PENDING_JAYSTARBLISS_APPROVAL`) and idempotent sync retries (no manual activation bypass) |
 | `/api/admin/forward-showcase` | `POST` | Build Buds Admin Token | Idempotent, consent-verified Showcase forwarding (`autoPublish: false`) |
 | `/api/admin/sync-forward-status` | `POST` | Build Buds Admin Token | Pulls authoritative editorial statuses |
-| `/api/admin/ecosystem-status` | `GET` | Build Buds Admin Token | Admin Center integration diagnostics (secrets omitted) |
+| `/api/admin/ecosystem-status` | `GET` | Build Buds Admin Token | Admin Center integration diagnostics across all 11 health/link states (secrets omitted) |
 | `/api/student-access/submit`, `approve`, `reject`, `notify` | `POST` | Public / Admin Token | Student access onboarding & Resend emails |
 | `/api/contributions/award` | `POST` | Firebase ID Token | Server-validated contribution awards |
-| `/api/link-preview` | `GET`/`POST` | Rate-limited | Safe metadata preview proxy |
+| `/api/link-preview` | `GET`/`POST` | Firebase ID Token (rate-limited) | Hardened SSRF-safe metadata preview proxy with HTTPS image verification |
+
+*No new undocumented environment variables are required beyond the canonical V1.1 configuration listed in Section 4.*
 
 ---
 

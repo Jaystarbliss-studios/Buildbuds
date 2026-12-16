@@ -458,6 +458,7 @@ export async function savePublicPost(params: {
   websiteUrl?: string;
   gameUrl?: string;
   githubUrl?: string;
+  linkPreview?: PublicPost['linkPreview'];
   challengeId?: string;
   challengeTitle?: string;
   authorProfile: BuilderProfile;
@@ -514,9 +515,10 @@ export async function savePublicPost(params: {
       validatedWebsiteUrl = webCheck.normalizedUrl;
     }
 
-    if (!params.media || params.media.length < 1) {
+    const hasLiveProjectLink = Boolean(validatedGameUrl || validatedWebsiteUrl);
+    if ((!params.media || params.media.length < 1) && !hasLiveProjectLink) {
       throw new Error(
-        'Every post requires at least 1 uploaded image hosted on Cloudinary before submission.'
+        'Every post requires at least 1 uploaded image or a valid live project link before submission.'
       );
     }
   }
@@ -538,6 +540,7 @@ export async function savePublicPost(params: {
     websiteUrl: validatedWebsiteUrl,
     gameUrl: validatedGameUrl,
     githubUrl: params.githubUrl?.trim() || '',
+    linkPreview: params.linkPreview,
     challengeId: params.challengeId?.trim() || '',
     challengeTitle: params.challengeTitle?.trim() || '',
     desiredStatus: params.desiredStatus,
@@ -1170,7 +1173,7 @@ export async function broadcastNewMemberJoinedToHub(params: {
       authorName: 'Build Buds Bot • Official',
       authorColor: '#FFF025',
       authorRole: 'admin',
-      text: `🎉 Welcome @${cleanName} to the Build Buds Private Student Hub!\n🏫 School: ${cleanSchool} • Programme: ${cleanProgramme}\n✨ Everyone say hello! Check out #announcements and #guidelines to see how our creative channels work and start sharing what you're building!`,
+      text: `🎉 Welcome @${cleanName} to the Build Buds Private Student Hub!\n🏫 School: ${cleanSchool} • Programme: ${cleanProgramme}\n🚀 Everyone say hello! Check out #announcements and #guidelines to see how our creative channels work and start sharing what you're building!`,
       hadProfanity: false,
       threadCount: 0,
       reactions: { '🎉': 1, '🚀': 1 },

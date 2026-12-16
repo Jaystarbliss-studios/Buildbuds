@@ -335,11 +335,15 @@ function normalizeIsoTimestamp(val: unknown, fallbackIso: string): string {
 }
 
 /**
- * Determines whether a user is an approved Student Hub member based on their admin/moderator role,
- * an approved `communityMemberships/{uid}` record, an approved `studentAccessRequests/{uid}` record,
- * or an existing verified student profile (`isApprovedStudent === true`, `studentAccessStatus === 'approved'`,
- * or `accountType === 'student'`, unless explicitly revoked/suspended/rejected).
- * Brand-new accounts default to `accountType: 'public'` and `isApprovedStudent: false` until approved by an admin.
+ * Determines whether a user is an approved Private Student Hub member.
+ * Authoritative rule (Jaystarbliss Ecosystem Integration):
+ * - Authorized Build Buds Admins & Global Moderators retain management access.
+ * - All student accounts MUST hold an ACTIVE, Jaystarbliss-approved Private Hub identity link
+ *   (`linkStatus` active/unset, not `admin_manual_link`, `identityStatus === 'active_private_hub'`,
+ *   `privateHubAccess === true`, `explicitPrivateHubGrant !== false`).
+ * - Legacy local flags (`accountType === 'student'`, `isApprovedStudent === true`,
+ *   `communityMemberships`, `studentAccessRequests`, or school affiliation alone) NEVER grant
+ *   Private Hub access or protected student publishing.
  */
 export function isApprovedStudentMember(params: {
   user?: User | null;
@@ -348,7 +352,7 @@ export function isApprovedStudentMember(params: {
   studentRequest?: StudentAccessRequest | null;
   identityLink?: JaystarblissIdentityLink | null;
 }): boolean {
-  const { user, profile, membership, studentRequest, identityLink } = params;
+  const { user, profile, membership, identityLink } = params;
   if (!user && !profile) return false;
   if (isSuperAdminUser(user, profile)) return true;
 
@@ -360,64 +364,25 @@ export function isApprovedStudentMember(params: {
     return true;
   }
 
-  // Fail closed immediately on any explicit revocation or suspension across membership, identity link, or request
+  // Fail closed immediately on any explicit revocation or suspension
   if (
     membership?.status === 'suspended' ||
     membership?.status === 'revoked' ||
     identityLink?.identityStatus === 'suspended_or_revoked' ||
-    studentRequest?.status === 'suspended'
+    identityLink?.linkStatus === 'REVOKED'
   ) {
     return false;
   }
 
-  // Authoritative grant #1: Active Jaystarbliss Studios Private Hub identity link
+  // Only an ACTIVE, Jaystarbliss-approved Private Hub identity link grants Private Hub access.
   if (
     identityLink &&
+    Boolean(identityLink.jaystarblissStudentId) &&
+    (!identityLink.linkStatus || identityLink.linkStatus === 'ACTIVE') &&
+    identityLink.linkSource !== 'admin_manual_link' &&
     identityLink.identityStatus === 'active_private_hub' &&
     identityLink.privateHubAccess === true &&
     identityLink.explicitPrivateHubGrant !== false
-  ) {
-    return true;
-  }
-
-  // Authoritative grant #2: Admin-approved Private Student Hub membership (`communityMemberships/{uid}`)
-  if (membership?.status === 'approved') {
-    return true;
-  }
-
-  // Authoritative grant #3: Admin-approved student access request (`studentAccessRequests/{uid}`)
-  if (studentRequest?.status === 'approved') {
-    return true;
-  }
-
-  // If a Jaystarbliss identity link exists without Private Hub access (e.g. `registered_student` or `identity_verified`)
-  // and no explicit admin-approved membership/request was granted above, deny Private Hub access.
-  if (identityLink) {
-    return false;
-  }
-
-  if (
-    studentRequest?.status === 'pending' ||
-    studentRequest?.status === 'rejected' ||
-    studentRequest?.status === 'more_information_required'
-  ) {
-    return false;
-  }
-
-  // Explicitly revoked or rejected on profile document
-  if (
-    profile?.isApprovedStudent === false ||
-    profile?.studentAccessStatus === 'rejected' ||
-    profile?.studentAccessStatus === 'revoked'
-  ) {
-    return false;
-  }
-
-  // Existing admin-approved student profile flags (protected against client self-modification by firestore.rules)
-  if (
-    profile?.isApprovedStudent === true ||
-    profile?.studentAccessStatus === 'approved' ||
-    profile?.accountType === 'student'
   ) {
     return true;
   }

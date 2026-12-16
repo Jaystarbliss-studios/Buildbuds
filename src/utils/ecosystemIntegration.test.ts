@@ -34,13 +34,15 @@ import { adminMintFirebaseCustomToken } from '../../api/_lib/firestoreAdmin.ts';
 import {
   exchangeJaystarblissSsoCode,
   getJaystarblissConfigState,
+  maskEmailAddress,
   normalizeOfficialSchoolRecord,
 } from '../../api/_lib/jaystarblissClient.ts';
 import { evaluateStudentPublishingEntitlement } from '../../api/_lib/privateHubEntitlement.ts';
 import {
-  deriveStableBuildBudsUidForStudent,
+  isApprovedActiveIdentityLinkRecord,
   resolveBuildBudsUidForSso,
 } from '../../api/sso/jaystarbliss/exchange.ts';
+import { validatePortalHandoffUrl } from '../../api/sso/jaystarbliss/portal-handoff.ts';
 import {
   default as cloudinarySignatureHandler,
   resolveCloudinaryUploadPolicy,
@@ -70,13 +72,35 @@ import {
   default as webhooksHandler,
   parseCanonicalWebhookEnvelope,
 } from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
+import {
+  filterPermittedShareDestinations,
+  resolvePermittedShareDestinationsForStudent,
+} from '../../api/v1/integrations/jaystarbliss/share-destinations.ts';
+import {
+  processIncomingJaystarblissShare,
+  validateIncomingSharePayload,
+} from '../../api/v1/integrations/jaystarbliss/share-content.ts';
+import {
+  extractPreviewMetadataFromHtml,
+  isPrivateOrReservedIp,
+  validatePublicFetchUrlSyntax,
+} from '../../api/link-preview.ts';
 import { computeHonestIntegrationHealthStatus } from '../../api/admin/ecosystem-status.ts';
 import {
   default as adminLinkStudentIdentityHandler,
-  validateAdminStudentLinkRequest,
-  evaluateIdentityLinkConflict,
-  buildAdminLinkedIdentityRecord,
+  buildDeterministicLinkIdempotencyKey,
 } from '../../api/admin/link-student-identity.ts';
+import {
+  default as searchJaystarblissStudentsHandler,
+  evaluateStudentSearchAmbiguity,
+} from '../../api/admin/search-jaystarbliss-students.ts';
+import { resolveProjectPreviewSource } from '../components/ProjectPreviewHero.tsx';
+import {
+  BUILD_BUDS_CANONICAL_ORIGIN,
+  BUILD_BUDS_SOCIAL_CARD_URL,
+  isPrivateNoIndexRoute,
+  resolveRouteSeoMetadata,
+} from './seo.ts';
 import type { JaystarblissIdentityLink } from '../types/ecosystem.ts';
 
 const WORKSPACE_ROOT = process.cwd();
@@ -123,11 +147,14 @@ function makeStudentLink(
 ): JaystarblissIdentityLink {
   const iso = '2026-01-01T00:00:00.000Z';
   return {
-    buildBudsUid: 'jbs_stu_001',
+    buildBudsUid: 'bb_uid_stu_001',
     jaystarblissStudentId: 'stu-001',
+    linkStatus: 'ACTIVE',
+    linkSource: 'jaystarbliss_approved_link',
     verifiedAt: iso,
     identityStatus: 'active_private_hub',
     privateHubAccess: true,
+    explicitPrivateHubGrant: true,
     entitlementCheckedAt: iso,
     entitlementLastUpdatedAt: iso,
     schoolId: 'sch-001',
@@ -143,7 +170,7 @@ function makeStudentLink(
 // PHASE 13 — 24 MANDATORY SECURITY & INTEGRATION TEST SCENARIOS
 // ============================================================================
 
-test('1. Valid Jaystarbliss SSO login validates state, redirect URI, stable UID, and mints RS256 Custom Token', () => {
+test('1. Valid Jaystarbliss SSO login validates state, redirect URI, approved 1-to-1 Build Buds UID, and mints RS256 Custom Token', async () => {
   clearReplayNonceCacheForTests();
   const redirectCheck = validateStrictSsoRedirectUri(
     'https://buildbuds.jaystarblissstudios.com/auth/jaystarbliss/callback'
@@ -164,13 +191,28 @@ test('1. Valid Jaystarbliss SSO login validates state, redirect URI, stable UID,
   assert.equal(verified.payload?.nonce, 'nonce_valid_sso_001');
   assert.equal(verified.payload?.returnTo, '/hub');
 
-  // Stable Build Buds UID mapped from Jaystarbliss student ID (never mutable email)
-  const uid1 = deriveStableBuildBudsUidForStudent('jbs-student-42');
-  const uid2 = deriveStableBuildBudsUidForStudent('jbs-student-42');
-  const uidOther = deriveStableBuildBudsUidForStudent('jbs-student-99');
-  assert.equal(uid1, uid2);
-  assert.notEqual(uid1, uidOther);
-  assert.ok(uid1.startsWith('jbs_'));
+  // Resolves existing Build Buds UID ONLY via approved ACTIVE 1-to-1 identity link (no shadow UID)
+  const resolved = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'jbs-student-42',
+    deps: {
+      getStudentIndex: async () => ({
+        buildBudsUid: 'existing_bb_uid_42',
+        linkStatus: 'ACTIVE',
+      }),
+      getIdentityLink: async () => ({
+        buildBudsUid: 'existing_bb_uid_42',
+        jaystarblissStudentId: 'jbs-student-42',
+        linkStatus: 'ACTIVE',
+        linkSource: 'jaystarbliss_approved_link',
+        identityStatus: 'active_private_hub',
+        privateHubAccess: true,
+      }),
+      getUserDoc: async () => ({ uid: 'existing_bb_uid_42', status: 'active' }),
+    },
+  });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.buildBudsUid, 'existing_bb_uid_42');
+  const uid1 = resolved.buildBudsUid!;
 
   // Mint Firebase RS256 Custom Token with ephemeral RSA keypair
   const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
@@ -1678,67 +1720,128 @@ test('33. Directional Key IDs default cleanly (outbound jbs-bb-k1, inbound webho
   }
 });
 
-test('34. resolveBuildBudsUidForSso prevents duplicate accounts via studentIndex -> verified email -> derived UID and blocks identity conflicts', async () => {
-  // 1. Existing studentIndex adopts previously linked UID
-  const byIndex = await resolveBuildBudsUidForSso({
+test('34. resolveBuildBudsUidForSso requires approved ACTIVE 1-to-1 identity link and blocks unlinked, pending, revoked, manual-link, disabled, or mismatched accounts', async () => {
+  // 1. Approved ACTIVE 1-to-1 link preserves existing Build Buds UID
+  const active = await resolveBuildBudsUidForSso({
     jaystarblissStudentId: 'stu_001',
-    email: 'ada@school.edu',
-    emailVerified: true,
     deps: {
-      getStudentIndex: async () => ({ buildBudsUid: 'existing_uid_001' }),
-    },
-  });
-  assert.equal(byIndex.ok, true);
-  assert.equal(byIndex.buildBudsUid, 'existing_uid_001');
-  assert.equal(byIndex.resolutionSource, 'existing_index');
-
-  // 2. Matching verified Build Buds Auth email without conflicting link adopts existing Auth UID
-  const byEmail = await resolveBuildBudsUidForSso({
-    jaystarblissStudentId: 'stu_002',
-    email: 'ada@school.edu',
-    emailVerified: true,
-    deps: {
-      getStudentIndex: async () => null,
-      lookupAuthUserByEmail: async () => ({
-        uid: 'auth_uid_email_002',
-        email: 'ada@school.edu',
-        emailVerified: true,
+      getStudentIndex: async () => ({ buildBudsUid: 'existing_uid_001', linkStatus: 'ACTIVE' }),
+      getIdentityLink: async () => ({
+        buildBudsUid: 'existing_uid_001',
+        jaystarblissStudentId: 'stu_001',
+        linkStatus: 'ACTIVE',
+        linkSource: 'jaystarbliss_approved_link',
+        identityStatus: 'active_private_hub',
+        privateHubAccess: true,
       }),
-      getIdentityLink: async () => null,
+      getUserDoc: async () => ({ uid: 'existing_uid_001', status: 'active' }),
     },
   });
-  assert.equal(byEmail.ok, true);
-  assert.equal(byEmail.buildBudsUid, 'auth_uid_email_002');
-  assert.equal(byEmail.resolutionSource, 'existing_verified_email');
+  assert.equal(active.ok, true);
+  assert.equal(active.buildBudsUid, 'existing_uid_001');
+  assert.equal(active.resolutionSource, 'approved_active_identity_link');
 
-  // 3. Conflicting existing student link on same email fails closed (409 conflict prevention)
-  const conflict = await resolveBuildBudsUidForSso({
-    jaystarblissStudentId: 'stu_attacker',
-    email: 'ada@school.edu',
-    emailVerified: true,
-    deps: {
-      getStudentIndex: async () => null,
-      lookupAuthUserByEmail: async () => ({
-        uid: 'auth_uid_email_002',
-        email: 'ada@school.edu',
-        emailVerified: true,
-      }),
-      getIdentityLink: async () => ({ jaystarblissStudentId: 'stu_different_owner' }),
-    },
-  });
-  assert.equal(conflict.ok, false);
-  assert.match(conflict.conflictError || '', /different Jaystarbliss Studios student identity/i);
-
-  // 4. Fresh student falls back to deterministic jbs_ UID
-  const derived = await resolveBuildBudsUidForSso({
+  // 2. Unlinked student MUST fail closed with 403 IDENTITY_LINK_REQUIRED (no shadow jbs_ UID, no email adoption)
+  const unlinked = await resolveBuildBudsUidForSso({
     jaystarblissStudentId: 'stu_brand_new',
     deps: {
       getStudentIndex: async () => null,
     },
   });
-  assert.equal(derived.ok, true);
-  assert.equal(derived.buildBudsUid, deriveStableBuildBudsUidForStudent('stu_brand_new'));
-  assert.equal(derived.resolutionSource, 'derived_student_uid');
+  assert.equal(unlinked.ok, false);
+  assert.equal(unlinked.httpStatus, 403);
+  assert.equal(unlinked.code, 'IDENTITY_LINK_REQUIRED');
+  assert.equal(unlinked.buildBudsUid, undefined);
+
+  // 3. Pending Jaystarbliss approval link MUST be denied with IDENTITY_LINK_PENDING
+  const pending = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'stu_pending',
+    deps: {
+      getStudentIndex: async () => ({ buildBudsUid: 'uid_pending', linkStatus: 'PENDING_JAYSTARBLISS_APPROVAL' }),
+      getIdentityLink: async () => ({
+        buildBudsUid: 'uid_pending',
+        jaystarblissStudentId: 'stu_pending',
+        linkStatus: 'PENDING_JAYSTARBLISS_APPROVAL',
+        identityStatus: 'registered_student',
+      }),
+      getUserDoc: async () => ({ uid: 'uid_pending', status: 'active' }),
+    },
+  });
+  assert.equal(pending.ok, false);
+  assert.equal(pending.httpStatus, 403);
+  assert.equal(pending.code, 'IDENTITY_LINK_REQUIRED');
+
+  // 4. Revoked or legacy admin_manual_link MUST fail closed
+  assert.equal(
+    isApprovedActiveIdentityLinkRecord(
+      {
+        jaystarblissStudentId: 'stu_manual',
+        linkStatus: 'ACTIVE',
+        linkSource: 'admin_manual_link',
+        identityStatus: 'active_private_hub',
+      },
+      'stu_manual'
+    ),
+    false
+  );
+  const revoked = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'stu_revoked',
+    deps: {
+      getStudentIndex: async () => ({ buildBudsUid: 'uid_revoked', linkStatus: 'REVOKED' }),
+      getIdentityLink: async () => ({
+        buildBudsUid: 'uid_revoked',
+        jaystarblissStudentId: 'stu_revoked',
+        linkStatus: 'REVOKED',
+        identityStatus: 'suspended_or_revoked',
+      }),
+      getUserDoc: async () => ({ uid: 'uid_revoked', status: 'active' }),
+    },
+  });
+  assert.equal(revoked.ok, false);
+  assert.equal(revoked.code, 'IDENTITY_LINK_REVOKED');
+
+  // 5. Conflicting / replaced mapping (studentIndex points to UID bound to another studentId) fails with 409
+  const conflict = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'stu_attacker',
+    deps: {
+      getStudentIndex: async () => ({ buildBudsUid: 'uid_victim', linkStatus: 'ACTIVE' }),
+      getIdentityLink: async () => ({
+        buildBudsUid: 'uid_victim',
+        jaystarblissStudentId: 'stu_different_owner',
+        linkStatus: 'ACTIVE',
+        identityStatus: 'active_private_hub',
+      }),
+      getUserDoc: async () => ({ uid: 'uid_victim', status: 'active' }),
+    },
+  });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.httpStatus, 409);
+  assert.equal(conflict.code, 'IDENTITY_LINK_CONFLICT');
+
+  // 6. Banned/suspended Build Buds user MUST fail closed even with ACTIVE link
+  const disabled = await resolveBuildBudsUidForSso({
+    jaystarblissStudentId: 'stu_banned',
+    deps: {
+      getStudentIndex: async () => ({ buildBudsUid: 'uid_banned', linkStatus: 'ACTIVE' }),
+      getIdentityLink: async () => ({
+        buildBudsUid: 'uid_banned',
+        jaystarblissStudentId: 'stu_banned',
+        linkStatus: 'ACTIVE',
+        identityStatus: 'active_private_hub',
+      }),
+      getUserDoc: async () => ({ uid: 'uid_banned', status: 'banned' }),
+    },
+  });
+  assert.equal(disabled.ok, false);
+  assert.equal(disabled.code, 'ACCOUNT_DISABLED');
+
+  // 7. Exchange source code NEVER derives emailVerified from email presence or auto-creates jbs_ UIDs
+  const exchangeSrc = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'api/sso/jaystarbliss/exchange.ts'),
+    'utf8'
+  );
+  assert.doesNotMatch(exchangeSrc, /emailVerified:\s*Boolean\(email\)/);
+  assert.doesNotMatch(exchangeSrc, /deriveStableBuildBudsUidForStudent/);
 });
 
 test('35. Admin health degrades when active sync failure is flagged and SSO endpoints enforce fail-closed ssoChallenges', () => {
@@ -1859,15 +1962,15 @@ test('36. Webhook compatibility enforces X-JBS-Event-Id + X-JBS-Delivery-Id + ra
   });
   assert.equal(tamperedCheck.valid, false);
 
-  // Netlify API bridge preserves raw body for webhooks route
+  // Netlify API bridge preserves raw body for webhooks and incoming S2S share routes
   const netlifyApiSrc = fs.readFileSync(
     path.join(WORKSPACE_ROOT, 'netlify/functions/api.ts'),
     'utf8'
   );
-  assert.match(
-    netlifyApiSrc,
-    /RAW_BODY_ROUTES\s*=\s*new Set<string>\(\['v1\/integrations\/jaystarbliss\/webhooks'\]\)/
-  );
+  assert.match(netlifyApiSrc, /RAW_BODY_ROUTES\s*=\s*new Set<string>/);
+  assert.ok(netlifyApiSrc.includes("'v1/integrations/jaystarbliss/webhooks'"));
+  assert.ok(netlifyApiSrc.includes("'v1/integrations/jaystarbliss/share-content'"));
+  assert.ok(netlifyApiSrc.includes("'v1/integrations/jaystarbliss/share-destinations'"));
 
   // Server Firestore Admin config resolves cleanly from firebase-applet-config.json without unprefixed FIREBASE_* env vars
   const { getProjectAndDatabase } = await import('../../api/_lib/firestoreAdmin.ts');
@@ -1895,9 +1998,9 @@ test('36. Webhook compatibility enforces X-JBS-Event-Id + X-JBS-Delivery-Id + ra
   }
 });
 
-test('Admin student account linking validates inputs, blocks path traversal & 1-to-1 conflicts, and enforces admin-only auth', async () => {
-  // 1. Unauthenticated / non-admin request is rejected with 403
-  const mock = createMockRes();
+test('37. Two-sided admin student linking enforces admin auth, rejects manual fallback overrides, searches with masked emails, and supports deterministic idempotency keys', async () => {
+  // 1. Unauthenticated / non-admin requests to both link and search endpoints are rejected with 403
+  const mockLink = createMockRes();
   await adminLinkStudentIdentityHandler(
     makeReq({
       method: 'POST',
@@ -1905,103 +2008,592 @@ test('Admin student account linking validates inputs, blocks path traversal & 1-
       headers: {},
       body: { targetUid: 'uid_student_1', jaystarblissStudentId: 'stu_jbs_001' },
     }),
-    mock.res
+    mockLink.res
   );
-  assert.equal(mock.getStatus(), 403);
+  assert.equal(mockLink.getStatus(), 403);
 
-  // 2. Strict input validation blocks path traversal and malformed IDs
+  const mockSearch = createMockRes();
+  await searchJaystarblissStudentsHandler(
+    makeReq({
+      method: 'GET',
+      url: '/api/admin/search-jaystarbliss-students?q=ada',
+      headers: {},
+    }),
+    mockSearch.res
+  );
+  assert.equal(mockSearch.getStatus(), 403);
+
+  // 2. Deterministic idempotency key for link/unlink retries
+  const key1 = buildDeterministicLinkIdempotencyKey({
+    requestType: 'link',
+    buildBudsUid: 'uid_student_001',
+    jaystarblissStudentId: 'JBS-STU-001',
+    requestId: 'ilr_link_abc123',
+  });
+  const key2 = buildDeterministicLinkIdempotencyKey({
+    requestType: 'link',
+    buildBudsUid: 'uid_student_001',
+    jaystarblissStudentId: 'JBS-STU-001',
+    requestId: 'ilr_link_abc123',
+  });
+  assert.equal(key1, key2);
+  assert.match(key1, /^bb_link_ilr_link_abc123_/);
+
+  // 3. Handler source explicitly rejects allowManualFallback & grantPrivateHubAccess and never activates locally
+  const linkSrc = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'api/admin/link-student-identity.ts'),
+    'utf8'
+  );
+  assert.match(linkSrc, /allowManualFallback === true \|\| body\.grantPrivateHubAccess === true/);
+  assert.match(linkSrc, /PENDING_JAYSTARBLISS_APPROVAL/);
+  assert.match(linkSrc, /SYNC_FAILED/);
+  assert.match(linkSrc, /submitIdentityLinkRequestToJaystarbliss/);
+  assert.match(linkSrc, /submitIdentityUnlinkRequestToJaystarbliss/);
+
+  // 4. Student email masking & name-only/multi-match disambiguation
+  assert.equal(maskEmailAddress('adaeze.okafor@academy.edu'), 'ad***r@academy.edu');
+  assert.equal(maskEmailAddress('ab@x.io'), 'a***@x.io');
+  assert.equal(maskEmailAddress(''), '');
+
+  const multiAmbiguity = evaluateStudentSearchAmbiguity({
+    query: 'Adaeze',
+    searchBy: 'name',
+    results: [
+      {
+        jaystarblissStudentId: 'JBS-100',
+        fullName: 'Adaeze Okafor',
+        maskedEmail: 'a***r@s***.edu',
+        schoolName: 'Sunrise Academy',
+        verificationStatus: 'verified',
+        identityStatus: 'active_private_hub',
+        alreadyLinkedToBuildBudsUid: null,
+      },
+      {
+        jaystarblissStudentId: 'JBS-101',
+        fullName: 'Adaeze Bello',
+        maskedEmail: 'a***o@l***.edu',
+        schoolName: 'Lagoon STEM',
+        verificationStatus: 'verified',
+        identityStatus: 'active_private_hub',
+        alreadyLinkedToBuildBudsUid: null,
+      },
+    ],
+  });
+  assert.equal(multiAmbiguity.requiresAdditionalVerification, true);
+
+  const exactIdLookup = evaluateStudentSearchAmbiguity({
+    query: 'JBS-100',
+    searchBy: 'student_id',
+    results: [
+      {
+        jaystarblissStudentId: 'JBS-100',
+        fullName: 'Adaeze Okafor',
+        maskedEmail: 'a***r@s***.edu',
+        schoolName: 'Sunrise Academy',
+        verificationStatus: 'verified',
+        identityStatus: 'active_private_hub',
+        alreadyLinkedToBuildBudsUid: null,
+      },
+    ],
+  });
+  assert.equal(exactIdLookup.requiresAdditionalVerification, false);
+});
+
+test('38. Webhook endpoint handles identity_link.approved, identity_link.rejected, and identity_link.revoked/unlinked atomically', () => {
+  const webhookSrc = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'api/v1/integrations/jaystarbliss/webhooks.ts'),
+    'utf8'
+  );
+  assert.match(webhookSrc, /identity_link\.approved/);
+  assert.match(webhookSrc, /identity_link\.rejected/);
+  assert.match(webhookSrc, /identity_link\.revoked/);
+  assert.match(webhookSrc, /identity_link\.unlinked/);
+  assert.match(webhookSrc, /adminActivateIdentityLinkAtomically/);
+  assert.match(webhookSrc, /adminRevokeIdentityLinkAtomically/);
+
+  const parsedApproved = parseCanonicalWebhookEnvelope(
+    JSON.stringify({
+      apiVersion: 'v1',
+      eventId: 'evt_il_approve_001',
+      eventType: 'identity_link.approved',
+      occurredAt: '2026-12-16T10:00:00.000Z',
+      payload: {
+        requestId: 'ilr_link_001',
+        buildBudsUid: 'uid_student_001',
+        jaystarblissStudentId: 'JBS-STU-001',
+        privateHubAccess: true,
+        identityStatus: 'active_private_hub',
+      },
+    })
+  );
+  assert.equal(parsedApproved.valid, true);
+  assert.equal(parsedApproved.envelope?.eventType, 'identity_link.approved');
+
+  const parsedRejected = parseCanonicalWebhookEnvelope(
+    JSON.stringify({
+      apiVersion: 'v1',
+      eventId: 'evt_il_reject_001',
+      eventType: 'identity_link.rejected',
+      occurredAt: '2026-12-16T10:05:00.000Z',
+      payload: {
+        requestId: 'ilr_link_001',
+        buildBudsUid: 'uid_student_001',
+        jaystarblissStudentId: 'JBS-STU-001',
+        reason: 'Student ID mismatch with official roster',
+      },
+    })
+  );
+  assert.equal(parsedRejected.valid, true);
+  assert.equal(parsedRejected.envelope?.eventType, 'identity_link.rejected');
+});
+
+test('39. Reverse SSO portal handoff enforces HTTPS Jaystarbliss host matching and rejects tokens or secrets in URLs', () => {
   assert.equal(
-    validateAdminStudentLinkRequest({
-      targetUid: '../admin',
+    validatePortalHandoffUrl(
+      'https://jaystarblissstudios.com/portal/sso/complete?code=one_time_opaque_code_123',
+      'jaystarblissstudios.com'
+    ),
+    true
+  );
+  // Reject non-matching subdomain (strict exact host matching)
+  assert.equal(
+    validatePortalHandoffUrl(
+      'https://portal.jaystarblissstudios.com/auth/handoff?state=abc',
+      'jaystarblissstudios.com'
+    ),
+    false
+  );
+  // Reject non-HTTPS
+  assert.equal(
+    validatePortalHandoffUrl('http://jaystarblissstudios.com/portal', 'jaystarblissstudios.com'),
+    false
+  );
+  // Reject untrusted host (open redirect prevention)
+  assert.equal(
+    validatePortalHandoffUrl('https://evil.example.com/portal', 'jaystarblissstudios.com'),
+    false
+  );
+  // Reject Firebase tokens or secrets embedded in URL query params
+  assert.equal(
+    validatePortalHandoffUrl(
+      'https://jaystarblissstudios.com/portal?idToken=eyJhbGciOiJSUzI1NiJ9',
+      'jaystarblissstudios.com'
+    ),
+    false
+  );
+  assert.equal(
+    validatePortalHandoffUrl(
+      'https://jaystarblissstudios.com/portal?customToken=secret123',
+      'jaystarblissstudios.com'
+    ),
+    false
+  );
+  assert.equal(
+    validatePortalHandoffUrl(
+      'https://jaystarblissstudios.com/portal?secret=supersecret',
+      'jaystarblissstudios.com'
+    ),
+    false
+  );
+});
+
+test('40. Incoming share destination discovery excludes locked/kicked channels and non-member private groups, while exposing permitted channels, public/member groups, and community_feed', async () => {
+  const destinations = filterPermittedShareDestinations({
+    buildBudsUid: 'uid_stu_share_1',
+    canPublishToCommunityFeed: true,
+    channels: [
+      { id: 'projects', name: 'Project Showcase', isLocked: false, kickedUserIds: [] },
+      { id: 'locked-ch', name: 'Locked Room', isLocked: true, kickedUserIds: [] },
+      { id: 'kicked-ch', name: 'Kicked Room', isLocked: false, kickedUserIds: ['uid_stu_share_1'] },
+      { id: 'news', name: 'News', isLocked: false, kickedUserIds: [] },
+    ],
+    groups: [
+      { id: 'grp_public', channelId: 'projects', name: 'Open Robotics', isPrivate: false },
+      {
+        id: 'grp_priv_member',
+        channelId: 'projects',
+        name: 'Team Alpha',
+        isPrivate: true,
+        memberIds: ['uid_stu_share_1', 'uid_other'],
+      },
+      {
+        id: 'grp_priv_stranger',
+        channelId: 'projects',
+        name: 'Secret Team Beta',
+        isPrivate: true,
+        memberIds: ['uid_other'],
+      },
+      {
+        id: 'grp_under_kicked',
+        channelId: 'kicked-ch',
+        name: 'Orphan Group',
+        isPrivate: false,
+      },
+    ],
+  });
+
+  const ids = destinations.map((d) => `${d.destinationType}:${d.destinationId}`);
+  assert.ok(ids.includes('community_feed:project-showcases'));
+  assert.ok(ids.includes('channel:projects'));
+  assert.ok(ids.includes('group:grp_public'));
+  assert.ok(ids.includes('group:grp_priv_member'));
+
+  assert.ok(!ids.includes('channel:locked-ch'));
+  assert.ok(!ids.includes('channel:kicked-ch'));
+  assert.ok(!ids.includes('channel:news'));
+  assert.ok(!ids.includes('group:grp_priv_stranger'));
+  assert.ok(!ids.includes('group:grp_under_kicked'));
+
+  // Unlinked student fails closed with 403
+  const unlinkedRes = await resolvePermittedShareDestinationsForStudent({
+    jaystarblissStudentId: 'stu_unlinked_404',
+    deps: {
+      ssoDeps: {
+        getStudentIndex: async () => null,
+      },
+    },
+  });
+  assert.equal(unlinkedRes.ok, false);
+  assert.equal(unlinkedRes.httpStatus, 403);
+});
+
+test('41. Incoming Jaystarbliss share-content rejects private/restricted submissions, unauthorized non-owners, non-HTTPS URLs, and non-member private groups, and deduplicates idempotently', async () => {
+  // 1. Private / restricted submission rejected with 403
+  const privateCheck = validateIncomingSharePayload({
+    idempotencyKey: 'idem_priv_1',
+    jaystarblissStudentId: 'stu_001',
+    sourceSubmissionId: 'sub_priv_1',
+    destinationType: 'channel',
+    destinationId: 'projects',
+    title: 'Private Assignment',
+    summary: 'Should not be shared',
+    submissionVisibility: 'private',
+  });
+  assert.equal(privateCheck.valid, false);
+  assert.equal(privateCheck.httpStatus, 403);
+
+  // 2. Non-owner without sharePermissionConfirmed rejected with 403
+  const nonOwnerCheck = validateIncomingSharePayload({
+    idempotencyKey: 'idem_owner_1',
+    jaystarblissStudentId: 'stu_001',
+    ownerJaystarblissStudentId: 'stu_different_owner',
+    sourceSubmissionId: 'sub_other_1',
+    destinationType: 'channel',
+    destinationId: 'projects',
+    title: 'Someone Else Project',
+    summary: 'Unauthorized share attempt',
+  });
+  assert.equal(nonOwnerCheck.valid, false);
+  assert.equal(nonOwnerCheck.httpStatus, 403);
+
+  // 3. Non-HTTPS or localhost project URL rejected with 400
+  const badUrlCheck = validateIncomingSharePayload({
+    idempotencyKey: 'idem_url_1',
+    jaystarblissStudentId: 'stu_001',
+    sourceSubmissionId: 'sub_url_1',
+    destinationType: 'channel',
+    destinationId: 'projects',
+    title: 'Bad URL Project',
+    summary: 'Testing SSRF guard',
+    projectUrl: 'http://127.0.0.1:8080/internal',
+  });
+  assert.equal(badUrlCheck.valid, false);
+  assert.equal(badUrlCheck.httpStatus, 400);
+
+  // 4. Full flow: private group non-member rejected with 403; permitted share succeeds with sourceSystem & deduplicates on retry
+  const ledgerStore = new Map<string, Record<string, unknown>>();
+  const writtenRecords: Array<{ path: string; data: Record<string, unknown> }> = [];
+  const sharedDeps = {
+    ssoDeps: {
+      getStudentIndex: async () => ({ buildBudsUid: 'uid_stu_001', linkStatus: 'ACTIVE' }),
+      getIdentityLink: async () => ({
+        buildBudsUid: 'uid_stu_001',
+        jaystarblissStudentId: 'stu_001',
+        linkStatus: 'ACTIVE',
+        linkSource: 'jaystarbliss_approved_link',
+        identityStatus: 'active_private_hub',
+        privateHubAccess: true,
+        explicitPrivateHubGrant: true,
+      }),
+      getUserDoc: async () => ({
+        uid: 'uid_stu_001',
+        displayName: 'Adaeze',
+        schoolName: 'Sunrise Academy',
+        status: 'active',
+      }),
+    },
+    entitlementDeps: {
+      isAdminStoreConfigured: () => true,
+      isJaystarblissApiConfigured: () => true,
+      getIdentityLink: async () =>
+        makeStudentLink({ buildBudsUid: 'uid_stu_001', jaystarblissStudentId: 'stu_001' }),
+      getUserRecord: async () => ({ status: 'active', publishingDisabled: false }),
+      authorizeWithJaystarbliss: async () => ({
+        ok: true,
+        status: 200,
+        retriesUsed: 0,
+        data: {
+          authorized: true,
+          jaystarblissStudentId: 'stu_001',
+          identityStatus: 'active_private_hub' as const,
+          privateHubAccess: true,
+          explicitPrivateHubGrant: true,
+          schoolId: 'sch-001',
+          schoolName: 'Sunrise Academy',
+        },
+      }),
+      persistEntitlementCheck: async () => {},
+    },
+    getUserDoc: async () => ({
+      uid: 'uid_stu_001',
+      displayName: 'Adaeze',
+      avatarColor: '#FDE047',
+      schoolName: 'Sunrise Academy',
+      status: 'active',
+    }),
+    getChannelDoc: async (channelId: string) => ({
+      exists: true,
+      data: { id: channelId, name: 'Projects', isLocked: false, kickedUserIds: [] },
+    }),
+    getGroupDoc: async (groupId: string) => ({
+      exists: true,
+      data:
+        groupId === 'grp_secret'
+          ? { id: 'grp_secret', channelId: 'projects', isPrivate: true, memberIds: ['uid_other'] }
+          : { id: groupId, channelId: 'projects', isPrivate: true, memberIds: ['uid_stu_001'] },
+    }),
+    getShareLedgerDoc: async (docId: string) => ({
+      exists: ledgerStore.has(docId),
+      data: ledgerStore.get(docId) || null,
+    }),
+    createShareLedgerIfAbsent: async (docId: string, data: Record<string, unknown>) => {
+      if (ledgerStore.has(docId)) return false;
+      ledgerStore.set(docId, data);
+      return true;
+    },
+    writeShareLedger: async (docId: string, data: Record<string, unknown>) => {
+      ledgerStore.set(docId, { ...(ledgerStore.get(docId) || {}), ...data });
+    },
+    writeDestinationRecord: async (docPath: string, data: Record<string, unknown>) => {
+      writtenRecords.push({ path: docPath, data });
+    },
+  };
+
+  // Non-member private group denied
+  const forbiddenGroup = await processIncomingJaystarblissShare({
+    payload: {
+      idempotencyKey: 'idem_priv_grp_denied',
       jaystarblissStudentId: 'stu_001',
-    }).valid,
-    false
-  );
-  assert.equal(
-    validateAdminStudentLinkRequest({
-      targetUid: 'uid_valid_01',
-      jaystarblissStudentId: 'bad/slash/id',
-    }).valid,
-    false
-  );
-  assert.equal(
-    validateAdminStudentLinkRequest({
-      action: 'drop_table',
-      targetUid: 'uid_valid_01',
-    }).valid,
-    false
-  );
-
-  const okLink = validateAdminStudentLinkRequest({
-    action: 'link',
-    targetUid: 'uid_existing_student_99',
-    jaystarblissStudentId: 'JBS-STU-2026-099',
-    schoolId: 'sch_01',
-    schoolName: 'Sunrise   STEM   Academy',
-    grantPrivateHubAccess: true,
-    adminNote: '  Matched on roster  ',
+      sourceSubmissionId: 'sub_100',
+      destinationType: 'group',
+      destinationId: 'grp_secret',
+      title: 'Solar Drone',
+      summary: 'Built a lightweight solar drone prototype.',
+      projectUrl: 'https://solar-drone.example.com',
+    },
+    deps: sharedDeps,
   });
-  assert.equal(okLink.valid, true);
-  if (okLink.valid) {
-    assert.equal(okLink.input.schoolName, 'Sunrise STEM Academy');
-    assert.equal(okLink.input.adminNote, 'Matched on roster');
-    assert.equal(okLink.input.grantPrivateHubAccess, true);
+  assert.equal(forbiddenGroup.ok, false);
+  assert.equal(forbiddenGroup.httpStatus, 403);
+
+  // Permitted community_feed share succeeds and tags sourceSystem='jaystarbliss-studios'
+  const firstShare = await processIncomingJaystarblissShare({
+    payload: {
+      idempotencyKey: 'idem_feed_ok_001',
+      jaystarblissStudentId: 'stu_001',
+      sourceSubmissionId: 'sub_200',
+      destinationType: 'community_feed',
+      destinationId: 'project-showcases',
+      title: 'Solar Drone',
+      summary: 'Built a lightweight solar drone prototype for clean energy monitoring.',
+      projectUrl: 'https://solar-drone.example.com',
+      coverImageUrl: 'https://res.cloudinary.com/demo/image/upload/v1/solar.png',
+    },
+    deps: sharedDeps,
+  });
+  assert.equal(firstShare.ok, true);
+  assert.equal(firstShare.deduplicated, false);
+  assert.equal(writtenRecords.length, 1);
+  assert.equal(writtenRecords[0].data.sourceSystem, 'jaystarbliss-studios');
+  assert.equal(writtenRecords[0].data.sourceSubmissionId, 'sub_200');
+
+  // Replaying same idempotencyKey deduplicates cleanly without creating a second record
+  const replayShare = await processIncomingJaystarblissShare({
+    payload: {
+      idempotencyKey: 'idem_feed_ok_001',
+      jaystarblissStudentId: 'stu_001',
+      sourceSubmissionId: 'sub_200',
+      destinationType: 'community_feed',
+      destinationId: 'project-showcases',
+      title: 'Solar Drone',
+      summary: 'Built a lightweight solar drone prototype for clean energy monitoring.',
+      projectUrl: 'https://solar-drone.example.com',
+    },
+    deps: sharedDeps,
+  });
+  assert.equal(replayShare.ok, true);
+  assert.equal(replayShare.deduplicated, true);
+  assert.equal(replayShare.createdRecordId, firstShare.createdRecordId);
+  assert.equal(writtenRecords.length, 1);
+});
+
+test('42. Link preview SSRF protection blocks localhost/private/metadata IPs and enforces HTTPS image extraction priority', () => {
+  // SSRF IP guards
+  assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('10.0.0.12'), true);
+  assert.equal(isPrivateOrReservedIp('172.16.4.2'), true);
+  assert.equal(isPrivateOrReservedIp('192.168.1.55'), true);
+  assert.equal(isPrivateOrReservedIp('169.254.169.254'), true);
+  assert.equal(isPrivateOrReservedIp('::1'), true);
+  assert.equal(isPrivateOrReservedIp('8.8.8.8'), false);
+
+  assert.equal(validatePublicFetchUrlSyntax('http://localhost:3000/secret').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('https://169.254.169.254/latest/meta-data').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('javascript:alert(1)').valid, false);
+  assert.equal(validatePublicFetchUrlSyntax('https://scratch.mit.edu/projects/12345').valid, true);
+
+  // OG HTTPS image wins over Twitter image
+  const ogPreview = extractPreviewMetadataFromHtml(
+    `<html><head>
+      <meta property="og:title" content="Space Explorer Game" />
+      <meta property="og:description" content="Explore distant planets in 2D." />
+      <meta property="og:image" content="https://cdn.example.com/og-banner.png" />
+      <meta name="twitter:image" content="https://cdn.example.com/tw-banner.png" />
+    </head></html>`,
+    'https://space-explorer.example.com/play'
+  );
+  assert.equal(ogPreview.image, 'https://cdn.example.com/og-banner.png');
+  assert.equal(ogPreview.imageSource, 'og');
+
+  // Insecure HTTP OG image is rejected; falls back cleanly to HTTPS Twitter image
+  const twFallback = extractPreviewMetadataFromHtml(
+    `<html><head>
+      <meta property="og:image" content="http://insecure.example.com/img.png" />
+      <meta name="twitter:image" content="https://cdn.example.com/tw-safe.png" />
+    </head></html>`,
+    'https://space-explorer.example.com/play'
+  );
+  assert.equal(twFallback.image, 'https://cdn.example.com/tw-safe.png');
+  assert.equal(twFallback.imageSource, 'twitter');
+
+  // No safe HTTPS image -> imageSource='none' (clean fallback, no fake screenshot)
+  const noImg = extractPreviewMetadataFromHtml(
+    `<html><head><title>Plain App</title><meta property="og:image" content="http://127.0.0.1/img.png" /></head></html>`,
+    'https://plain-app.example.com'
+  );
+  assert.equal(noImg.image, '');
+  assert.equal(noImg.imageSource, 'none');
+});
+
+test('43. ProjectPreviewHero resolves deterministic 4-tier priority (uploaded -> OG -> Twitter -> verified -> branded fallback) with graceful broken-URL degradation', () => {
+  const basePost = {
+    title: 'Solar Racer',
+    summary: 'High-speed arcade racing game.',
+    websiteUrl: 'https://solar-racer.example.com',
+    categoryName: 'Games',
+    media: [
+      {
+        publicId: 'buildbuds/public-posts/racer',
+        secureUrl: 'https://res.cloudinary.com/demo/image/upload/v1/racer.png',
+        width: 1200,
+        height: 675,
+        format: 'png',
+        bytes: 120000,
+        ownerUid: 'uid_stu_001',
+        createdAt: '2026-12-16T00:00:00.000Z',
+      },
+    ],
+    linkPreview: {
+      url: 'https://solar-racer.example.com',
+      title: 'Solar Racer',
+      description: 'Arcade game',
+      image: 'https://cdn.example.com/og-racer.png',
+      imageSource: 'og' as const,
+      domain: 'solar-racer.example.com',
+    },
+  };
+
+  // Tier 1: Uploaded Cloudinary image has highest priority
+  const t1 = resolveProjectPreviewSource(basePost);
+  assert.equal(t1.tier, 'uploaded_image');
+  assert.equal(t1.imageUrl, basePost.media[0].secureUrl);
+
+  // Tier 2: When uploaded image fails/is absent, OG image is selected
+  const t2 = resolveProjectPreviewSource(basePost, { [basePost.media[0].secureUrl]: true });
+  assert.equal(t2.tier, 'og_image');
+  assert.equal(t2.imageUrl, 'https://cdn.example.com/og-racer.png');
+
+  // Tier 3: Twitter card image when imageSource='twitter'
+  const t3 = resolveProjectPreviewSource({
+    ...basePost,
+    media: [],
+    linkPreview: {
+      ...basePost.linkPreview,
+      image: 'https://cdn.example.com/tw-racer.png',
+      imageSource: 'twitter',
+    },
+  });
+  assert.equal(t3.tier, 'twitter_image');
+
+  // Tier 5: Branded Build Buds fallback card when all images fail or none exist
+  const t5 = resolveProjectPreviewSource(
+    { ...basePost, media: [] },
+    { 'https://cdn.example.com/og-racer.png': true }
+  );
+  assert.equal(t5.tier, 'fallback_card');
+  assert.equal(t5.imageUrl, undefined);
+  assert.equal(t5.domain, 'solar-racer.example.com');
+});
+
+test('44. SEO metadata, canonical URLs, noindex private routes, robots.txt, sitemap.xml, and 1200x630 Build Buds OG banner are properly configured', () => {
+  // Public routes are indexable and use exact Build Buds canonical origin
+  const homeSeo = resolveRouteSeoMetadata('/');
+  assert.equal(homeSeo.canonicalUrl, `${BUILD_BUDS_CANONICAL_ORIGIN}/`);
+  assert.equal(homeSeo.robots, 'index, follow');
+  assert.equal(BUILD_BUDS_SOCIAL_CARD_URL, `${BUILD_BUDS_CANONICAL_ORIGIN}/og-buildbuds.png`);
+
+  const communitySeo = resolveRouteSeoMetadata('/community');
+  assert.equal(communitySeo.canonicalUrl, `${BUILD_BUDS_CANONICAL_ORIGIN}/community`);
+  assert.equal(communitySeo.robots, 'index, follow');
+
+  // Private & auth routes MUST be noindex, nofollow
+  for (const privatePath of [
+    '/hub',
+    '/hub/channels',
+    '/admin',
+    '/admin/ecosystem',
+    '/student-access',
+    '/student-access/status',
+    '/auth/jaystarbliss/callback',
+    '/login',
+  ]) {
+    assert.equal(isPrivateNoIndexRoute(privatePath), true, `Expected ${privatePath} to be noindex`);
+    assert.equal(resolveRouteSeoMetadata(privatePath).robots, 'noindex, nofollow');
   }
 
-  // 3. 1-to-1 conflict protection prevents stealing a Student ID already bound to another Build Buds UID
-  const duplicateIndexConflict = evaluateIdentityLinkConflict({
-    targetUid: 'uid_student_A',
-    jaystarblissStudentId: 'stu_shared_01',
-    replaceExistingLink: true,
-    existingLinkForTargetUid: null,
-    existingIndexForStudentId: { buildBudsUid: 'uid_student_B' },
-  });
-  assert.equal(duplicateIndexConflict.conflict, true);
+  // index.html has canonical URL, Build Buds social card, and Organization JSON-LD linking Jaystarbliss Studios
+  const indexHtml = fs.readFileSync(path.join(WORKSPACE_ROOT, 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('https://buildbuds.jaystarblissstudios.com/'));
+  assert.ok(indexHtml.includes('https://buildbuds.jaystarblissstudios.com/og-buildbuds.png'));
+  assert.ok(indexHtml.includes('application/ld+json'));
+  assert.ok(indexHtml.includes('Jaystarbliss Studios'));
+  assert.ok(indexHtml.includes('https://jaystarblissstudios.com'));
 
-  // Replacing an account's own Student ID requires explicit replaceExistingLink flag
-  const replaceBlocked = evaluateIdentityLinkConflict({
-    targetUid: 'uid_student_A',
-    jaystarblissStudentId: 'stu_new_02',
-    replaceExistingLink: false,
-    existingLinkForTargetUid: { jaystarblissStudentId: 'stu_old_01' },
-    existingIndexForStudentId: null,
-  });
-  assert.equal(replaceBlocked.conflict, true);
+  // robots.txt & sitemap.xml exist and protect private routes
+  const robotsTxt = fs.readFileSync(path.join(WORKSPACE_ROOT, 'public/robots.txt'), 'utf8');
+  assert.match(robotsTxt, /Disallow:\s*\/hub/);
+  assert.match(robotsTxt, /Disallow:\s*\/admin/);
+  assert.match(robotsTxt, /Disallow:\s*\/auth\//);
+  assert.match(robotsTxt, /Sitemap:\s*https:\/\/buildbuds\.jaystarblissstudios\.com\/sitemap\.xml/);
 
-  const replaceAllowed = evaluateIdentityLinkConflict({
-    targetUid: 'uid_student_A',
-    jaystarblissStudentId: 'stu_new_02',
-    replaceExistingLink: true,
-    existingLinkForTargetUid: { jaystarblissStudentId: 'stu_old_01' },
-    existingIndexForStudentId: null,
-  });
-  assert.equal(replaceAllowed.conflict, false);
-  if (!replaceAllowed.conflict) {
-    assert.equal(replaceAllowed.previousStudentIdToRemove, 'stu_old_01');
-  }
+  const sitemapXml = fs.readFileSync(path.join(WORKSPACE_ROOT, 'public/sitemap.xml'), 'utf8');
+  assert.ok(sitemapXml.includes('https://buildbuds.jaystarblissstudios.com/'));
+  assert.ok(!sitemapXml.includes('/hub'));
+  assert.ok(!sitemapXml.includes('/admin'));
 
-  // 4. Canonical identity record includes admin attribution and preserves existing linkedAt timestamp
-  const record = buildAdminLinkedIdentityRecord({
-    targetUid: 'uid_existing_student_99',
-    jaystarblissStudentId: 'JBS-STU-2026-099',
-    displayName: 'CMJ',
-    schoolId: 'sch_01',
-    schoolName: 'Sunrise STEM Academy',
-    privateHubAccess: true,
-    identityStatus: 'active_private_hub',
-    adminUid: 'admin_uid_1',
-    adminEmail: 'jaystarblissstudios@gmail.com',
-    linkSource: 'admin_manual_link',
-    adminNote: 'Roster verified',
-    existingLinkedAt: '2026-01-10T10:00:00.000Z',
-    nowIso: '2026-12-12T12:00:00.000Z',
-  });
-  assert.equal(record.buildBudsUid, 'uid_existing_student_99');
-  assert.equal(record.jaystarblissStudentId, 'JBS-STU-2026-099');
-  assert.equal(record.privateHubAccess, true);
-  assert.equal(record.explicitPrivateHubGrant, true);
-  assert.equal(record.linkSource, 'admin_manual_link');
-  assert.equal(record.linkedByAdminUid, 'admin_uid_1');
-  assert.equal(record.linkedAt, '2026-01-10T10:00:00.000Z');
-  assert.equal(record.updatedAt, '2026-12-12T12:00:00.000Z');
+  // Verify public/og-buildbuds.png is a real 1200x630 PNG (IHDR bytes 16..23)
+  const ogPng = fs.readFileSync(path.join(WORKSPACE_ROOT, 'public/og-buildbuds.png'));
+  assert.equal(ogPng.readUInt32BE(0), 0x89504e47, 'Expected PNG magic signature');
+  assert.equal(ogPng.readUInt32BE(16), 1200, 'Expected OG banner width 1200');
+  assert.equal(ogPng.readUInt32BE(20), 630, 'Expected OG banner height 630');
 });

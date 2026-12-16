@@ -3,15 +3,18 @@ import { ProjectCategory, ProjectItem } from '../types/index.ts';
 import { filterProjects, getCategoryCounts } from '../utils/communityLogic.ts';
 import { Layers, Gamepad2, Globe, Wrench, FlaskConical, ArrowRight, ArrowUpRight } from 'lucide-react';
 import { useTheme } from '../utils/themeContext.tsx';
+import { ShowcaseGridSkeleton } from './SkeletonLoaders.tsx';
 
 interface ProjectShowcaseProps {
   projects: ProjectItem[];
+  isLoading?: boolean;
   onSelectProject: (project: ProjectItem) => void;
   onSubmitProjectClick: () => void;
 }
 
 export const ProjectShowcase: React.FC<ProjectShowcaseProps> = ({
   projects,
+  isLoading = false,
   onSelectProject,
   onSubmitProjectClick,
 }) => {
@@ -134,7 +137,9 @@ export const ProjectShowcase: React.FC<ProjectShowcaseProps> = ({
         </div>
 
         {/* Projects Grid matching Mockup */}
-        {filteredProjects.length === 0 ? (
+        {isLoading ? (
+          <ShowcaseGridSkeleton isDark={isDark} count={4} />
+        ) : filteredProjects.length === 0 ? (
           <div className="text-center py-16 border-2 border-dashed border-gray-400 rounded-2xl p-8">
             <h3 className="font-chewy text-2xl mb-2">No projects found</h3>
             <p className="text-sm opacity-70 mb-4">

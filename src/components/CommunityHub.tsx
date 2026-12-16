@@ -221,6 +221,7 @@ import {
   doesTextMentionUserOrAll,
   MentionableUser,
 } from './MentionAndEmotes.tsx';
+import { HubMessageStreamSkeleton } from './SkeletonLoaders.tsx';
 import {
   LONG_PRESS_DELAY_MS,
   shouldCancelLongPress,
@@ -636,7 +637,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   // Admin Create New Channel Form state
   const [newChannelName, setNewChannelName] = useState('');
   const [newChannelCategory, setNewChannelCategory] = useState<'INFORMATION' | 'CREATOR SHOWCASES' | 'SOCIAL'>('SOCIAL');
-  const [newChannelEmoji, setNewChannelEmoji] = useState('✨');
+  const [newChannelEmoji, setNewChannelEmoji] = useState('💬');
   const [newChannelDesc, setNewChannelDesc] = useState('');
 
   // Admin Create Member Profile Form state
@@ -746,6 +747,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
   const [firestoreFetchLimit, setFirestoreFetchLimit] = useState<number>(40);
   const [hasMoreServerMessages, setHasMoreServerMessages] = useState<boolean>(false);
   const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState<boolean>(false);
+  const [hasLoadedChannelStream, setHasLoadedChannelStream] = useState<boolean>(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState<boolean>(false);
   const [streamUnreadAnchorMillis, setStreamUnreadAnchorMillis] = useState<number>(0);
   const [floatingScrollDate, setFloatingScrollDate] = useState<string>('');
@@ -1754,14 +1756,18 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
           );
           cachedChannelList = cleanCached;
           setFirestoreMessages(cleanCached);
+          setHasLoadedChannelStream(true);
         } else {
           setFirestoreMessages([]);
+          setHasLoadedChannelStream(false);
         }
       } else {
         setFirestoreMessages([]);
+        setHasLoadedChannelStream(false);
       }
     } catch {
       setFirestoreMessages([]);
+      setHasLoadedChannelStream(false);
     }
 
     const mapDocToHubMessage = (id: string, data: Record<string, any>): HubMessage => {
@@ -1817,6 +1823,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         const isTruncated = snapshot.docs.length >= firestoreFetchLimit;
         setHasMoreServerMessages(isTruncated);
         setIsLoadingOlderMessages(false);
+        setHasLoadedChannelStream(true);
         isFetchingOlderBatchRef.current = false;
 
         // Track any real-time server deletions immediately so they cannot reappear from any cache
@@ -4292,7 +4299,7 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
         id: slug,
         name: newChannelName.trim().slice(0, 60),
         category: newChannelCategory,
-        emoji: (newChannelEmoji.trim() || '✨').slice(0, 16),
+        emoji: (newChannelEmoji.trim() || '💬').slice(0, 16),
         description: (newChannelDesc.trim() || `Discussion channel for ${newChannelName.trim()}`).slice(0, 300),
         isCustom: true,
         isLocked: false,
@@ -7471,7 +7478,9 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
                   onClick={() => setContextMenuState(null)}
                   className="flex-1 overflow-y-auto hub-scroll px-3 sm:px-6 py-4 select-text"
                 >
-                  {groupedMessages.length === 0 ? (
+                  {!hasLoadedChannelStream && groupedMessages.length === 0 ? (
+                    <HubMessageStreamSkeleton />
+                  ) : groupedMessages.length === 0 ? (
                     <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-4">
                       <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-2xl mb-3">
                         {activeSubGroup ? '👥' : activeChannel.emoji}

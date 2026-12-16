@@ -294,7 +294,7 @@ test('Official Schools directory normalization enforces zero local fallback, pla
   assert.equal(ensureValidExternalHref('javascript:alert(1)'), '');
 });
 
-test('isApprovedStudentMember grants Private Hub access to admin-approved and existing students even without a Jaystarbliss SSO link, while failing closed on revocations and unapproved users', () => {
+test('isApprovedStudentMember requires an approved ACTIVE Jaystarbliss Private Hub link (no local fallback or manual-link bypass) while failing closed on revocations and unapproved users', () => {
   const baseUser = { uid: 'stu-1', email: 'student@example.com' } as Parameters<
     typeof isApprovedStudentMember
   >[0]['user'];
@@ -303,7 +303,7 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
   type RequestArg = NonNullable<Parameters<typeof isApprovedStudentMember>[0]['studentRequest']>;
   type LinkArg = NonNullable<Parameters<typeof isApprovedStudentMember>[0]['identityLink']>;
 
-  // 1. Admin-approved membership with NO Jaystarbliss SSO link (identityLink === null)
+  // 1. Local admin-approved membership / profile flags WITHOUT a Jaystarbliss link MUST be denied (no local bypass)
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
@@ -312,10 +312,10 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
       studentRequest: { status: 'approved' } as RequestArg,
       identityLink: null,
     }),
-    true
+    false
   );
 
-  // 2. Admin-approved via communityMemberships even if legacy profile flags lag behind
+  // 2. Local communityMemberships alone without Jaystarbliss link -> denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
@@ -324,10 +324,10 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
       studentRequest: null,
       identityLink: null,
     }),
-    true
+    false
   );
 
-  // 3. Admin-approved via studentAccessRequests even without membership doc or SSO link
+  // 3. Local studentAccessRequests approved without Jaystarbliss link -> denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
@@ -336,22 +336,47 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
       studentRequest: { status: 'approved' } as RequestArg,
       identityLink: null,
     }),
-    true
+    false
   );
 
-  // 4. Existing legacy student profile with no request/membership/SSO link
+  // 4. Legacy admin_manual_link source MUST be denied even with privateHubAccess=true
+  assert.equal(
+    isApprovedStudentMember({
+      user: baseUser,
+      profile: { status: 'active', accountType: 'student', isApprovedStudent: true } as ProfileArg,
+      membership: { status: 'approved' } as MembershipArg,
+      studentRequest: null,
+      identityLink: {
+        jaystarblissStudentId: 'jbs_stu_manual',
+        linkStatus: 'ACTIVE',
+        linkSource: 'admin_manual_link',
+        identityStatus: 'active_private_hub',
+        privateHubAccess: true,
+        explicitPrivateHubGrant: true,
+      } as LinkArg,
+    }),
+    false
+  );
+
+  // 5. Pending Jaystarbliss approval link MUST be denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
       profile: { status: 'active', accountType: 'student', isApprovedStudent: true } as ProfileArg,
       membership: null,
       studentRequest: null,
-      identityLink: null,
+      identityLink: {
+        jaystarblissStudentId: 'jbs_stu_pending',
+        linkStatus: 'PENDING_JAYSTARBLISS_APPROVAL',
+        identityStatus: 'active_private_hub',
+        privateHubAccess: true,
+        explicitPrivateHubGrant: true,
+      } as LinkArg,
     }),
-    true
+    false
   );
 
-  // 5. Active Jaystarbliss SSO Private Hub entitlement
+  // 6. Active Jaystarbliss-approved Private Hub entitlement -> ALLOWED
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
@@ -359,6 +384,9 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
       membership: null,
       studentRequest: null,
       identityLink: {
+        jaystarblissStudentId: 'jbs_stu_active_001',
+        linkStatus: 'ACTIVE',
+        linkSource: 'jaystarbliss_approved_link',
         identityStatus: 'active_private_hub',
         privateHubAccess: true,
         explicitPrivateHubGrant: true,
@@ -367,7 +395,7 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
     true
   );
 
-  // 6. Ordinary public account with no approval and no SSO link -> denied
+  // 7. Ordinary public account with no approval and no link -> denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
@@ -379,14 +407,16 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
     false
   );
 
-  // 7. Registered SSO student WITHOUT Private Hub grant and WITHOUT admin approval -> denied
+  // 8. Registered Jaystarbliss student WITHOUT Private Hub grant -> denied even if local membership is approved
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
       profile: { status: 'active', accountType: 'student', isApprovedStudent: true } as ProfileArg,
-      membership: null,
+      membership: { status: 'approved' } as MembershipArg,
       studentRequest: null,
       identityLink: {
+        jaystarblissStudentId: 'jbs_stu_reg_only',
+        linkStatus: 'ACTIVE',
         identityStatus: 'registered_student',
         privateHubAccess: false,
         explicitPrivateHubGrant: false,
@@ -395,23 +425,7 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
     false
   );
 
-  // 8. Registered SSO student explicitly approved by admin via communityMemberships -> allowed
-  assert.equal(
-    isApprovedStudentMember({
-      user: baseUser,
-      profile: { status: 'active', accountType: 'student', isApprovedStudent: true } as ProfileArg,
-      membership: { status: 'approved' } as MembershipArg,
-      studentRequest: null,
-      identityLink: {
-        identityStatus: 'registered_student',
-        privateHubAccess: false,
-        explicitPrivateHubGrant: false,
-      } as LinkArg,
-    }),
-    true
-  );
-
-  // 9. Revoked membership MUST override approved request & active SSO link -> denied
+  // 9. Revoked membership MUST override approved active Jaystarbliss link -> denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
@@ -419,6 +433,8 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
       membership: { status: 'revoked' } as MembershipArg,
       studentRequest: { status: 'approved' } as RequestArg,
       identityLink: {
+        jaystarblissStudentId: 'jbs_stu_active_001',
+        linkStatus: 'ACTIVE',
         identityStatus: 'active_private_hub',
         privateHubAccess: true,
         explicitPrivateHubGrant: true,
@@ -427,7 +443,7 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
     false
   );
 
-  // 10. Suspended Jaystarbliss identity link MUST override admin membership -> denied
+  // 10. Suspended or REVOKED Jaystarbliss identity link MUST be denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
@@ -435,6 +451,8 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
       membership: { status: 'approved' } as MembershipArg,
       studentRequest: { status: 'approved' } as RequestArg,
       identityLink: {
+        jaystarblissStudentId: 'jbs_stu_revoked',
+        linkStatus: 'REVOKED',
         identityStatus: 'suspended_or_revoked',
         privateHubAccess: false,
         explicitPrivateHubGrant: false,
@@ -443,37 +461,43 @@ test('isApprovedStudentMember grants Private Hub access to admin-approved and ex
     false
   );
 
-  // 11. Banned or suspended user profile MUST be denied
+  // 11. Banned or suspended user profile MUST be denied even with active link
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
       profile: { status: 'suspended', accountType: 'student', isApprovedStudent: true } as ProfileArg,
       membership: { status: 'approved' } as MembershipArg,
       studentRequest: { status: 'approved' } as RequestArg,
-      identityLink: null,
+      identityLink: {
+        jaystarblissStudentId: 'jbs_stu_active_001',
+        linkStatus: 'ACTIVE',
+        identityStatus: 'active_private_hub',
+        privateHubAccess: true,
+        explicitPrivateHubGrant: true,
+      } as LinkArg,
     }),
     false
   );
 
-  // 12. Pending or rejected access request without approved membership -> denied
+  // 12. Global moderators and admins retain Private Hub moderation access
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
-      profile: { status: 'active', accountType: 'public', isApprovedStudent: false } as ProfileArg,
+      profile: { status: 'active', role: 'moderator' } as ProfileArg,
       membership: null,
-      studentRequest: { status: 'pending' } as RequestArg,
+      studentRequest: null,
       identityLink: null,
     }),
-    false
+    true
   );
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
-      profile: { status: 'active', accountType: 'student', isApprovedStudent: true } as ProfileArg,
+      profile: { status: 'active', role: 'admin' } as ProfileArg,
       membership: null,
-      studentRequest: { status: 'rejected' } as RequestArg,
+      studentRequest: null,
       identityLink: null,
     }),
-    false
+    true
   );
 });

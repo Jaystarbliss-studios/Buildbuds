@@ -105,7 +105,12 @@ export async function markVerifiedJaystarblissCommunication(
  * on `integrationStatus/jaystarbliss`. Never throws so primary handlers remain reliable.
  */
 export async function recordIntegrationFailureCounter(params: {
-  counterField: 'failedWebhookCount' | 'failedEntitlementCount' | 'failedSchoolSyncCount';
+  counterField:
+    | 'failedWebhookCount'
+    | 'failedEntitlementCount'
+    | 'failedSchoolSyncCount'
+    | 'failedSsoCount'
+    | 'failedIdentitySyncCount';
   extraFields?: Record<string, unknown>;
 }): Promise<void> {
   if (!isFirestoreAdminConfigured()) return;
@@ -125,6 +130,19 @@ export async function recordIntegrationFailureCounter(params: {
   } catch {
     // Non-fatal metric update
   }
+}
+
+export function maskEmailAddress(rawEmail?: string | null): string {
+  const clean = String(rawEmail || '').trim().toLowerCase();
+  const atIndex = clean.indexOf('@');
+  if (atIndex <= 0) return '';
+  const local = clean.slice(0, atIndex);
+  const domain = clean.slice(atIndex + 1);
+  if (!domain) return '';
+  if (local.length <= 2) {
+    return `${local[0] || '*'}***@${domain}`;
+  }
+  return `${local.slice(0, 2)}***${local.slice(-1)}@${domain}`;
 }
 
 export interface JaystarblissConfigState {
@@ -604,6 +622,140 @@ export async function fetchShowcaseStatusFromJaystarbliss(params: {
     method: 'GET',
     path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/showcase-submissions/${safeId}`,
     maxRetries: 1,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export interface JaystarblissStudentSearchApiItem {
+  jaystarblissStudentId: string;
+  studentId?: string;
+  fullName?: string;
+  displayName?: string;
+  schoolId?: string;
+  schoolName?: string;
+  email?: string;
+  maskedEmail?: string;
+  verificationStatus?: string;
+  identityStatus?: StudentEntitlementState;
+}
+
+export interface JaystarblissStudentSearchApiResponse {
+  students?: JaystarblissStudentSearchApiItem[];
+  results?: JaystarblissStudentSearchApiItem[];
+}
+
+export async function searchJaystarblissStudents(params: {
+  query: string;
+  searchBy?: 'auto' | 'student_id' | 'name' | 'email' | 'school';
+  schoolId?: string;
+  limit?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissStudentSearchApiResponse>> {
+  const qs = new URLSearchParams();
+  qs.set('q', params.query.trim());
+  if (params.searchBy && params.searchBy !== 'auto') {
+    qs.set('searchBy', params.searchBy);
+  }
+  if (params.schoolId?.trim()) {
+    qs.set('schoolId', params.schoolId.trim());
+  }
+  qs.set('limit', String(Math.min(Math.max(params.limit ?? 10, 1), 15)));
+  return jaystarblissSignedRequest<JaystarblissStudentSearchApiResponse>({
+    method: 'GET',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/students/search?${qs.toString()}`,
+    maxRetries: 1,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export interface JaystarblissIdentityLinkRequestApiPayload {
+  requestId: string;
+  idempotencyKey: string;
+  buildBudsUid: string;
+  buildBudsDisplayName?: string;
+  buildBudsEmailMasked?: string;
+  jaystarblissStudentId: string;
+  schoolId?: string;
+  schoolName?: string;
+  requestedByAdminUid: string;
+  requestedByAdminEmail: string;
+  adminNote?: string;
+}
+
+export interface JaystarblissIdentityLinkRequestApiResponse {
+  requestId: string;
+  externalRequestId?: string;
+  status: 'PENDING_JAYSTARBLISS_APPROVAL' | 'APPROVED_SYNC_PENDING' | 'REJECTED';
+  message?: string;
+}
+
+export async function submitIdentityLinkRequestToJaystarbliss(params: {
+  payload: JaystarblissIdentityLinkRequestApiPayload;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissIdentityLinkRequestApiResponse>> {
+  return jaystarblissSignedRequest<JaystarblissIdentityLinkRequestApiResponse>({
+    method: 'POST',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/identity-links/requests`,
+    body: params.payload as unknown as Record<string, unknown>,
+    idempotencyKey: params.payload.idempotencyKey,
+    maxRetries: 2,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export interface JaystarblissIdentityRevokeRequestApiPayload {
+  requestId: string;
+  idempotencyKey: string;
+  buildBudsUid: string;
+  jaystarblissStudentId: string;
+  reason: string;
+  requestedByAdminUid: string;
+  requestedByAdminEmail: string;
+}
+
+export interface JaystarblissIdentityRevokeRequestApiResponse {
+  requestId: string;
+  externalRequestId?: string;
+  status: 'PENDING_JAYSTARBLISS_APPROVAL' | 'REVOKED';
+  message?: string;
+}
+
+export async function submitIdentityUnlinkRequestToJaystarbliss(params: {
+  payload: JaystarblissIdentityRevokeRequestApiPayload;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissIdentityRevokeRequestApiResponse>> {
+  return jaystarblissSignedRequest<JaystarblissIdentityRevokeRequestApiResponse>({
+    method: 'POST',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/identity-links/revoke-requests`,
+    body: params.payload as unknown as Record<string, unknown>,
+    idempotencyKey: params.payload.idempotencyKey,
+    maxRetries: 2,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export interface JaystarblissPortalHandoffApiResponse {
+  handoffUrl: string;
+  expiresAt?: string;
+}
+
+export async function initiateJaystarblissPortalHandoff(params: {
+  buildBudsUid: string;
+  jaystarblissStudentId: string;
+  returnTo?: string;
+  idempotencyKey: string;
+  fetchImpl?: typeof fetch;
+}): Promise<JaystarblissApiResult<JaystarblissPortalHandoffApiResponse>> {
+  return jaystarblissSignedRequest<JaystarblissPortalHandoffApiResponse>({
+    method: 'POST',
+    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/sso/portal-handoff`,
+    body: {
+      buildBudsUid: params.buildBudsUid,
+      jaystarblissStudentId: params.jaystarblissStudentId,
+      ...(params.returnTo ? { returnTo: params.returnTo } : {}),
+    },
+    idempotencyKey: params.idempotencyKey,
+    maxRetries: 0,
     fetchImpl: params.fetchImpl,
   });
 }

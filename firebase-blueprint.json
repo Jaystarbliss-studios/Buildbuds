@@ -524,6 +524,45 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "requesterUid", "requesterName", "requestedSchoolName", "status", "createdAt", "updatedAt"]
+    },
+    "JaystarblissIdentityLinkRequest": {
+      "title": "JaystarblissIdentityLinkRequest",
+      "description": "Durable two-sided student identity linking and unlinking request awaiting Jaystarbliss Studios approval",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "requestType": { "type": "string", "enum": ["link", "unlink"] },
+        "buildBudsUid": { "type": "string" },
+        "jaystarblissStudentId": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["DRAFT", "PENDING_JAYSTARBLISS_APPROVAL", "APPROVED_SYNC_PENDING", "ACTIVE", "REJECTED", "SYNC_FAILED", "REVOKED"]
+        },
+        "initiatedByAdminUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "idempotencyKey", "requestType", "buildBudsUid", "jaystarblissStudentId", "status", "initiatedByAdminUid", "createdAt", "updatedAt"]
+    },
+    "JaystarblissIncomingShare": {
+      "title": "JaystarblissIncomingShare",
+      "description": "Idempotent server-only record of verified content shared from Jaystarbliss Studios into Build Buds",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "jaystarblissStudentId": { "type": "string" },
+        "buildBudsUid": { "type": "string" },
+        "sourceSubmissionId": { "type": "string" },
+        "destinationType": { "type": "string", "enum": ["channel", "group", "community_feed"] },
+        "destinationId": { "type": "string" },
+        "createdRecordId": { "type": "string" },
+        "createdRecordCollection": { "type": "string", "enum": ["messages", "publicPosts"] },
+        "destinationUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "idempotencyKey", "jaystarblissStudentId", "buildBudsUid", "sourceSubmissionId", "destinationType", "destinationId", "createdRecordId", "createdAt"]
     }
   },
   "firestore": {
@@ -654,6 +693,17 @@
     "/schoolReviewRequests/{requestId}": {
       "schema": { "$ref": "#/entities/SchoolReviewRequest" },
       "description": "Unlisted school review requests submitted by members (never directly modifies officialSchools)"
+    },
+    "/jaystarblissIdentityLinkRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/JaystarblissIdentityLinkRequest" },
+      "description": "Server-managed two-sided student identity link and unlink requests awaiting Jaystarbliss approval"
+    },
+    "/jaystarblissIncomingShares/{shareId}": {
+      "schema": { "$ref": "#/entities/JaystarblissIncomingShare" },
+      "description": "Server-only deduplication ledger for authenticated content shared from Jaystarbliss Studios"
+    },
+    "/ssoPortalHandoffs/{handoffId}": {
+      "description": "Server-only audit records for reverse Build Buds to Jaystarbliss SSO portal handoffs"
     }
   }
 }

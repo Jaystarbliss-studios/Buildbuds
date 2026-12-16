@@ -77,7 +77,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                   Download Build Buds App
                 </h3>
                 <p className="text-xs text-white/70">
-                  Fast standalone web app • Direct sign-in to your account
+                  Fast standalone web app • Starts straight in the Community
                 </p>
               </div>
             </div>
@@ -86,13 +86,13 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
               <div className="flex items-start gap-2.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                 <span>
-                  <strong>First-Time Launch:</strong> Opens directly to the dedicated Sign In / Sign Up screen (skips the marketing website).
+                  <strong>Direct Community Launch:</strong> Opens straight into the Build Buds Community feed (skips the marketing webpage).
                 </span>
               </div>
               <div className="flex items-start gap-2.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                 <span>
-                  <strong>Subsequent Launches:</strong> Automatically signs you straight into your Build Buds Community Hub account.
+                  <strong>Full App Access:</strong> Explore creations, challenges, Student Hub, and your profile anytime from your home screen.
                 </span>
               </div>
             </div>

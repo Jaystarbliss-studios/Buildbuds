@@ -22,6 +22,7 @@ import {
   UserCheck,
   GitFork,
   Trophy,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
   db,
@@ -67,6 +68,7 @@ import {
   useMentionableUsers,
 } from './MentionAndEmotes.tsx';
 import { useTheme } from '../utils/themeContext.tsx';
+import { ProjectPreviewHero } from './ProjectPreviewHero.tsx';
 
 interface PublicPostDetailModalProps {
   post: PublicPost | null;
@@ -119,6 +121,8 @@ export const PublicPostDetailModal: React.FC<PublicPostDetailModalProps> = ({
   const [editingCommentText, setEditingCommentText] = useState('');
   const [activeImageIndex, setActiveImageIndex] = useState(0);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+  const [isDetailImageLoaded, setIsDetailImageLoaded] = useState(false);
+  const detailImgRef = useRef<HTMLImageElement | null>(null);
   const [isSubmittingComment, setIsSubmittingComment] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
@@ -256,6 +260,28 @@ export const PublicPostDetailModal: React.FC<PublicPostDetailModalProps> = ({
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [post]);
+
+  const validMedia = post
+    ? (post.media || []).filter((m) => m.secureUrl && !brokenImages[m.secureUrl])
+    : [];
+  const activeMediaItem = validMedia[activeImageIndex] || validMedia[0];
+  const activeMediaUrl = activeMediaItem?.secureUrl || '';
+
+  useEffect(() => {
+    if (!activeMediaUrl) {
+      setIsDetailImageLoaded(false);
+      return;
+    }
+    if (
+      detailImgRef.current &&
+      detailImgRef.current.complete &&
+      detailImgRef.current.naturalWidth > 0
+    ) {
+      setIsDetailImageLoaded(true);
+    } else {
+      setIsDetailImageLoaded(false);
+    }
+  }, [activeMediaUrl]);
 
   if (!post) return null;
 
@@ -461,9 +487,6 @@ export const PublicPostDetailModal: React.FC<PublicPostDetailModalProps> = ({
       setFeedbackBanner('Could not update user publishing status.');
     }
   };
-
-  const validMedia = (post.media || []).filter((m) => m.secureUrl && !brokenImages[m.secureUrl]);
-  const activeMediaItem = validMedia[activeImageIndex] || validMedia[0];
 
   return (
     <div
@@ -824,20 +847,33 @@ export const PublicPostDetailModal: React.FC<PublicPostDetailModalProps> = ({
             </div>
           </div>
 
-          {/* Media Gallery */}
-          {activeMediaItem && (
+          {/* Media Gallery or Verified Link Preview Fallback */}
+          {activeMediaItem ? (
             <div className="space-y-3">
-              <div className="rounded-2xl border-3 border-black overflow-hidden bg-slate-950 max-h-[500px] flex items-center justify-center">
+              <div className="relative rounded-2xl border-3 border-black overflow-hidden bg-[#10101f] min-h-[240px] max-h-[500px] flex items-center justify-center">
+                {!isDetailImageLoaded && (
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-0 bg-[#17172a] animate-pulse flex items-center justify-center"
+                  >
+                    <ImageIcon className="w-8 h-8 text-white/20" />
+                  </div>
+                )}
                 <img
+                  ref={detailImgRef}
                   src={getCloudinaryResponsiveUrl(activeMediaItem.secureUrl, 'detail')}
                   alt={post.title}
+                  loading="eager"
+                  decoding="async"
+                  fetchPriority="high"
+                  onLoad={() => setIsDetailImageLoaded(true)}
                   onError={() =>
                     setBrokenImages((prev) => ({
                       ...prev,
                       [activeMediaItem.secureUrl]: true,
                     }))
                   }
-                  className="max-h-[500px] w-auto object-contain"
+                  className="max-h-[500px] w-auto object-contain relative z-10"
                 />
               </div>
 
@@ -848,7 +884,7 @@ export const PublicPostDetailModal: React.FC<PublicPostDetailModalProps> = ({
                       key={m.publicId || idx}
                       type="button"
                       onClick={() => setActiveImageIndex(idx)}
-                      className={`w-20 h-14 rounded-xl border-2 overflow-hidden shrink-0 cursor-pointer transition-all ${
+                      className={`w-20 h-14 rounded-xl border-2 overflow-hidden shrink-0 cursor-pointer transition-all bg-[#10101f] ${
                         idx === activeImageIndex
                           ? 'border-black ring-2 ring-[#FFF025] scale-105'
                           : 'border-black/30 opacity-70 hover:opacity-100'
@@ -857,6 +893,8 @@ export const PublicPostDetailModal: React.FC<PublicPostDetailModalProps> = ({
                       <img
                         src={getCloudinaryResponsiveUrl(m.secureUrl, 'thumb')}
                         alt={`Thumbnail ${idx + 1}`}
+                        loading="eager"
+                        decoding="async"
                         className="w-full h-full object-cover"
                       />
                     </button>
@@ -864,7 +902,11 @@ export const PublicPostDetailModal: React.FC<PublicPostDetailModalProps> = ({
                 </div>
               )}
             </div>
-          )}
+          ) : (post.linkPreview || post.websiteUrl || post.gameUrl) ? (
+            <div className="rounded-2xl border-3 border-black overflow-hidden">
+              <ProjectPreviewHero post={post} variant="detail" prioritizeImage={true} />
+            </div>
+          ) : null}
 
           {/* External Project / Creation Links */}
           {(post.websiteUrl || post.gameUrl || post.githubUrl) && (

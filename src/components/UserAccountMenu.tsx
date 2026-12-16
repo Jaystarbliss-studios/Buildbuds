@@ -3,7 +3,8 @@ import {
   ChevronDown,
   LogOut,
   ShieldCheck,
-  Sparkles,
+  Compass,
+  Users,
   Bookmark,
   FolderGit2,
   Clock,
@@ -18,12 +19,14 @@ import {
   Sun,
   Moon,
   Inbox,
+  ExternalLink,
 } from 'lucide-react';
 import { BuilderProfile, User, isSuperAdminUser } from '../firebase.ts';
 import { StudentAccessStatus, UserNotificationItem } from '../types/community.ts';
 import { resolveBuilderAvatarUrl } from '../utils/avatars.ts';
 import { useTheme } from '../utils/themeContext.tsx';
 import { VerifiedAvatarFrame } from './MentionAndEmotes.tsx';
+import { launchJaystarblissPortalSso } from '../utils/ecosystemClient.ts';
 
 interface UserAccountMenuProps {
   currentUser: User | null;
@@ -67,7 +70,26 @@ export const UserAccountMenu: React.FC<UserAccountMenuProps> = ({
 
   const [isOpen, setIsOpen] = useState(false);
   const [showNotificationsList, setShowNotificationsList] = useState(false);
+  const [isLaunchingPortal, setIsLaunchingPortal] = useState(false);
+  const [portalError, setPortalError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const handleOpenJaystarblissPortal = async () => {
+    setPortalError(null);
+    setIsLaunchingPortal(true);
+    try {
+      const { handoffUrl } = await launchJaystarblissPortalSso('/dashboard');
+      window.location.assign(handoffUrl);
+    } catch (err) {
+      setPortalError(
+        err instanceof Error
+          ? err.message
+          : 'Could not launch Jaystarbliss Studios portal right now.'
+      );
+    } finally {
+      setIsLaunchingPortal(false);
+    }
+  };
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -350,7 +372,7 @@ export const UserAccountMenu: React.FC<UserAccountMenuProps> = ({
               className={rowClass}
             >
               <span className="flex items-center gap-2.5">
-                <Sparkles className="w-4 h-4 opacity-70" />
+                <Compass className="w-4 h-4 opacity-70" />
                 <span>Public Community</span>
               </span>
             </button>
@@ -378,7 +400,7 @@ export const UserAccountMenu: React.FC<UserAccountMenuProps> = ({
               className={rowClass}
             >
               <span className="flex items-center gap-2.5">
-                <Sparkles className="w-4 h-4 opacity-70" />
+                <Users className="w-4 h-4 opacity-70" />
                 <span>Community Contributors</span>
               </span>
             </button>
@@ -537,6 +559,32 @@ export const UserAccountMenu: React.FC<UserAccountMenuProps> = ({
                 </span>
                 <span className="text-[10px] opacity-60">→</span>
               </button>
+            )}
+
+            {isApprovedForHub && (
+              <>
+                <button
+                  type="button"
+                  disabled={isLaunchingPortal}
+                  onClick={() => void handleOpenJaystarblissPortal()}
+                  className={rowClass}
+                >
+                  <span className="flex items-center gap-2.5">
+                    {isLaunchingPortal ? (
+                      <Loader2 className="w-4 h-4 opacity-70 animate-spin" />
+                    ) : (
+                      <ExternalLink className="w-4 h-4 opacity-70" />
+                    )}
+                    <span>Jaystarbliss Portal (SSO)</span>
+                  </span>
+                  <span className="text-[10px] opacity-60">Launch →</span>
+                </button>
+                {portalError && (
+                  <div className="mx-3 my-1 px-2.5 py-1.5 rounded bg-rose-500/15 border border-rose-500/30 text-[10px] text-rose-300 leading-snug">
+                    {portalError}
+                  </div>
+                )}
+              </>
             )}
 
             <button type="button" onClick={toggleTheme} className={rowClass}>

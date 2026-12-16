@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bell, Check, X, Sparkles } from 'lucide-react';
+import { Bell, Check, X, Zap } from 'lucide-react';
 import {
   requestBrowserNotificationPermission,
   sendWelcomeDesktopNotification,
@@ -91,7 +91,7 @@ export const NotificationPromptModal: React.FC<NotificationPromptModalProps> = (
           </div>
 
           <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-3.5 flex items-center gap-3 text-xs text-slate-300">
-            <Sparkles className="w-4 h-4 text-[#FFF025] shrink-0" />
+            <Zap className="w-4 h-4 text-[#FFF025] shrink-0" />
             <span>
               Instant alerts for group chats, <strong className="text-white">@all</strong> tags, creation showcases, and new challenges.
             </span>

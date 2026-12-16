@@ -101,6 +101,7 @@ import {
   type IntegrationConnectionSummary,
   type IntegrationDiagnosticEvent,
   type JaystarblissIdentityLink,
+  type JaystarblissIdentityLinkRequest,
   type JaystarblissShowcaseForward,
   type OfficialAffiliatedSchool,
 } from '../types/ecosystem.ts';
@@ -187,6 +188,9 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
   const [identityLinksMap, setIdentityLinksMap] = useState<
     Record<string, JaystarblissIdentityLink>
   >({});
+  const [identityLinkRequests, setIdentityLinkRequests] = useState<
+    JaystarblissIdentityLinkRequest[]
+  >([]);
   const [linkingMember, setLinkingMember] = useState<BuilderProfile | null>(null);
 
   // Reports filter
@@ -348,6 +352,23 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       () => {}
     );
 
+    const unsubIdentityLinkRequests = onSnapshot(
+      query(collection(db, 'jaystarblissIdentityLinkRequests'), limit(150)),
+      (snap) => {
+        const list: JaystarblissIdentityLinkRequest[] = [];
+        snap.forEach((d) => {
+          list.push({ ...(d.data() as JaystarblissIdentityLinkRequest), id: d.id });
+        });
+        list.sort(
+          (a, b) =>
+            new Date(b.updatedAt || b.requestedAt).getTime() -
+            new Date(a.updatedAt || a.requestedAt).getTime()
+        );
+        setIdentityLinkRequests(list);
+      },
+      () => {}
+    );
+
     return () => {
       unsubReqs();
       unsubNotes();
@@ -360,6 +381,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       unsubForwards();
       unsubReports();
       unsubIdentityLinks();
+      unsubIdentityLinkRequests();
     };
   }, [isAdmin]);
 
@@ -929,6 +951,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       setEcosystemConnection(data.connection);
       if (data.officialSchools.length > 0) setOfficialSchools(data.officialSchools);
       if (data.showcaseForwards.length > 0) setShowcaseForwards(data.showcaseForwards);
+      if (data.identityLinkRequests.length > 0) setIdentityLinkRequests(data.identityLinkRequests);
       setEcosystemDiagnostics(data.diagnostics);
     } catch {
       // Non-blocking in preview environments without server admin credentials
@@ -2687,6 +2710,7 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
               connection={ecosystemConnection}
               officialSchools={officialSchools}
               showcaseForwards={showcaseForwards}
+              identityLinkRequests={identityLinkRequests}
               diagnostics={ecosystemDiagnostics}
               allUsers={allUsers}
               identityLinksMap={identityLinksMap}
@@ -2705,6 +2729,9 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
                 setActiveTab('migration');
               }}
               onOpenLinkStudentModal={(member) => setLinkingMember(member)}
+              onFeedback={(message, isError) =>
+                setFeedbackBanner({ type: isError ? 'error' : 'success', message })
+              }
             />
           )}
         </main>
@@ -2728,19 +2755,42 @@ export const AdminStudentAccessDashboard: React.FC<AdminStudentAccessDashboardPr
       <AdminLinkStudentModal
         member={linkingMember}
         existingLink={linkingMember ? identityLinksMap[linkingMember.uid] || null : null}
+        latestRequest={
+          linkingMember
+            ? identityLinkRequests.find((r) => r.buildBudsUid === linkingMember.uid) || null
+            : null
+        }
         currentSchoolName={linkingMember ? resolveUserSchoolName(linkingMember) : ''}
         officialSchools={officialSchools}
         onClose={() => setLinkingMember(null)}
-        onLinked={(link, msg) => {
-          setIdentityLinksMap((prev) => ({ ...prev, [link.buildBudsUid]: link }));
+        onRequestSubmitted={(request, msg) => {
+          setIdentityLinkRequests((prev) => [
+            request,
+            ...prev.filter((r) => r.id !== request.id),
+          ]);
           setFeedbackBanner({ type: 'success', message: msg });
         }}
-        onUnlinked={(uid, msg) => {
-          setIdentityLinksMap((prev) => {
-            const next = { ...prev };
-            delete next[uid];
-            return next;
-          });
+        onUnlinkRequested={(uid, request, revoked, msg) => {
+          setIdentityLinkRequests((prev) => [
+            request,
+            ...prev.filter((r) => r.id !== request.id),
+          ]);
+          if (revoked) {
+            setIdentityLinksMap((prev) => {
+              const existing = prev[uid];
+              if (!existing) return prev;
+              return {
+                ...prev,
+                [uid]: {
+                  ...existing,
+                  linkStatus: 'REVOKED',
+                  identityStatus: 'suspended_or_revoked',
+                  privateHubAccess: false,
+                  explicitPrivateHubGrant: false,
+                },
+              };
+            });
+          }
           setFeedbackBanner({ type: 'success', message: msg });
         }}
       />

@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Allow: /community
+Disallow: /hub
+Disallow: /admin
+Disallow: /student-access
+Disallow: /auth/
+Disallow: /login
+Disallow: /api/
+
+Sitemap: https://buildbuds.jaystarblissstudios.com/sitemap.xml

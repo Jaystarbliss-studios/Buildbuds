@@ -8,6 +8,7 @@ import contributionsAwardHandler from '../../api/contributions/award.ts';
 import linkPreviewHandler from '../../api/link-preview.ts';
 import ssoStartHandler from '../../api/sso/jaystarbliss/start.ts';
 import ssoExchangeHandler from '../../api/sso/jaystarbliss/exchange.ts';
+import ssoPortalHandoffHandler from '../../api/sso/jaystarbliss/portal-handoff.ts';
 import entitlementStatusHandler from '../../api/entitlement/status.ts';
 import postsPublishHandler from '../../api/posts/publish.ts';
 import showcaseSubmitHandler from '../../api/showcase/submit.ts';
@@ -17,9 +18,12 @@ import adminForwardShowcaseHandler from '../../api/admin/forward-showcase.ts';
 import adminSyncForwardStatusHandler from '../../api/admin/sync-forward-status.ts';
 import adminEcosystemStatusHandler from '../../api/admin/ecosystem-status.ts';
 import adminLinkStudentIdentityHandler from '../../api/admin/link-student-identity.ts';
+import adminSearchJaystarblissStudentsHandler from '../../api/admin/search-jaystarbliss-students.ts';
 import communityStatisticsHandler from '../../api/v1/integrations/jaystarbliss/community-statistics.ts';
 import webhooksHandler from '../../api/v1/integrations/jaystarbliss/webhooks.ts';
 import healthHandler from '../../api/v1/integrations/jaystarbliss/health.ts';
+import shareDestinationsHandler from '../../api/v1/integrations/jaystarbliss/share-destinations.ts';
+import shareContentHandler from '../../api/v1/integrations/jaystarbliss/share-content.ts';
 
 type ApiResponseLike = {
   status: (code: number) => ApiResponseLike;
@@ -50,6 +54,7 @@ const ROUTES: Record<string, ApiHandler> = {
   'link-preview': linkPreviewHandler as ApiHandler,
   'sso/jaystarbliss/start': ssoStartHandler as ApiHandler,
   'sso/jaystarbliss/exchange': ssoExchangeHandler as ApiHandler,
+  'sso/jaystarbliss/portal-handoff': ssoPortalHandoffHandler as ApiHandler,
   'entitlement/status': entitlementStatusHandler as ApiHandler,
   'posts/publish': postsPublishHandler as ApiHandler,
   'showcase/submit': showcaseSubmitHandler as ApiHandler,
@@ -59,12 +64,19 @@ const ROUTES: Record<string, ApiHandler> = {
   'admin/sync-forward-status': adminSyncForwardStatusHandler as ApiHandler,
   'admin/ecosystem-status': adminEcosystemStatusHandler as ApiHandler,
   'admin/link-student-identity': adminLinkStudentIdentityHandler as ApiHandler,
+  'admin/search-jaystarbliss-students': adminSearchJaystarblissStudentsHandler as ApiHandler,
   'v1/integrations/jaystarbliss/community-statistics': communityStatisticsHandler as ApiHandler,
   'v1/integrations/jaystarbliss/webhooks': webhooksHandler as ApiHandler,
   'v1/integrations/jaystarbliss/health': healthHandler as ApiHandler,
+  'v1/integrations/jaystarbliss/share-destinations': shareDestinationsHandler as ApiHandler,
+  'v1/integrations/jaystarbliss/share-content': shareContentHandler as ApiHandler,
 };
 
-const RAW_BODY_ROUTES = new Set<string>(['v1/integrations/jaystarbliss/webhooks']);
+const RAW_BODY_ROUTES = new Set<string>([
+  'v1/integrations/jaystarbliss/webhooks',
+  'v1/integrations/jaystarbliss/share-content',
+  'v1/integrations/jaystarbliss/share-destinations',
+]);
 
 function resolveApiRouteKey(eventPath: string): string {
   const normalized = (eventPath || '')

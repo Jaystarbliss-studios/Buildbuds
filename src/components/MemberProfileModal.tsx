@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   X,
   GraduationCap,
-  Sparkles,
   Calendar,
   BookOpen,
   ShieldCheck,
@@ -438,7 +437,11 @@ export const MemberProfileModal: React.FC<MemberProfileModalProps> = ({
               </div>
               <div className="text-xs font-bold truncate">
                 {mergedProfile.schoolName ||
-                  (isLoadingDetails ? 'Loading...' : 'Build Buds Community')}
+                  (isLoadingDetails ? (
+                    <span className="inline-block h-3.5 w-28 rounded bg-white/15 animate-pulse align-middle" />
+                  ) : (
+                    'Build Buds Community'
+                  ))}
               </div>
             </div>
 
@@ -459,7 +462,11 @@ export const MemberProfileModal: React.FC<MemberProfileModalProps> = ({
               </div>
               <div className="text-xs font-bold truncate">
                 {mergedProfile.gradeLevel ||
-                  (isLoadingDetails ? 'Loading...' : 'Young Creator')}
+                  (isLoadingDetails ? (
+                    <span className="inline-block h-3.5 w-20 rounded bg-white/15 animate-pulse align-middle" />
+                  ) : (
+                    'Young Creator'
+                  ))}
               </div>
             </div>
 
@@ -475,7 +482,7 @@ export const MemberProfileModal: React.FC<MemberProfileModalProps> = ({
                   isDark ? 'text-white/50' : 'text-slate-500'
                 }`}
               >
-                <Sparkles className="w-3.5 h-3.5 text-[#B11469]" />
+                <Lightbulb className="w-3.5 h-3.5 text-[#B11469]" />
                 <span>Primary Interest</span>
               </div>
               <div className="text-xs font-bold truncate">
@@ -880,8 +887,9 @@ export const MemberProfileModal: React.FC<MemberProfileModalProps> = ({
                     Attach specific message (optional)
                   </div>
                   {isLoadingMemberMsgs ? (
-                    <div className={`text-[11px] ${isDark ? 'text-white/45' : 'text-slate-500'}`}>
-                      Loading recent messages...
+                    <div className="space-y-1.5 py-1" aria-hidden="true">
+                      <div className="h-7 w-full rounded-lg bg-white/10 animate-pulse" />
+                      <div className="h-7 w-5/6 rounded-lg bg-white/10 animate-pulse" />
                     </div>
                   ) : (
                     <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">

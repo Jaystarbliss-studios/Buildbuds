@@ -5,7 +5,12 @@ import { applyStrictCorsHeaders, checkRateLimit } from '../_lib/ecosystemSecurit
 import { evaluateStudentPublishingEntitlement } from '../_lib/privateHubEntitlement.ts';
 import { adminGetDoc, adminSetDoc, isFirestoreAdminConfigured } from '../_lib/firestoreAdmin.ts';
 import { filterProfanity, validatePublicShowcaseUrl } from '../../src/utils/moderation.ts';
-import type { CloudinaryMediaItem, PublicPost, PublicPostStatus } from '../../src/types/community.ts';
+import type {
+  CloudinaryMediaItem,
+  PostLinkPreview,
+  PublicPost,
+  PublicPostStatus,
+} from '../../src/types/community.ts';
 
 function parseBody(body: unknown): Record<string, unknown> {
   if (!body) return {};
@@ -46,6 +51,45 @@ function sanitizeMediaItems(raw: unknown, ownerUid: string, isAdmin: boolean): C
     });
   }
   return items;
+}
+
+function sanitizeLinkPreview(raw: unknown): PostLinkPreview | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+  const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+  if (!url.startsWith('https://')) return undefined;
+
+  let domain = typeof rec.domain === 'string' ? rec.domain.trim().slice(0, 120) : '';
+  if (!domain) {
+    try {
+      domain = new URL(url).hostname.replace(/^www\./i, '').slice(0, 120);
+    } catch {
+      return undefined;
+    }
+  }
+
+  const rawImage = typeof rec.image === 'string' ? rec.image.trim() : '';
+  const safeImage = rawImage.startsWith('https://') ? rawImage.slice(0, 2000) : '';
+  const rawSource = typeof rec.imageSource === 'string' ? rec.imageSource : 'none';
+  const imageSource: PostLinkPreview['imageSource'] =
+    !safeImage
+      ? 'none'
+      : rawSource === 'og' || rawSource === 'twitter' || rawSource === 'verified_preview'
+        ? rawSource
+        : 'verified_preview';
+
+  return {
+    url: url.slice(0, 2000),
+    domain,
+    title: typeof rec.title === 'string' ? filterProfanity(rec.title.trim()).filteredText.slice(0, 160) : '',
+    description:
+      typeof rec.description === 'string'
+        ? filterProfanity(rec.description.trim()).filteredText.slice(0, 500)
+        : '',
+    image: safeImage,
+    imageSource,
+    siteName: typeof rec.siteName === 'string' ? rec.siteName.trim().slice(0, 80) : domain,
+  };
 }
 
 /**
@@ -129,11 +173,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   const media = sanitizeMediaItems(body.media, verifiedUser.uid, verifiedUser.isAdmin);
-  if (desiredStatus !== 'draft' && media.length < 1) {
-    return res.status(400).json({
-      error: 'Every published post requires at least 1 Cloudinary-hosted image.',
-    });
-  }
+  const linkPreview = sanitizeLinkPreview(body.linkPreview);
 
   let validatedGameUrl = rawGameUrl;
   let validatedWebsiteUrl = rawWebsiteUrl;
@@ -159,6 +199,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         return res.status(400).json({ error: webCheck.error });
       }
       validatedWebsiteUrl = webCheck.normalizedUrl;
+    }
+
+    const hasLiveProjectLink = Boolean(validatedGameUrl || validatedWebsiteUrl);
+    if (media.length < 1 && !hasLiveProjectLink) {
+      return res.status(400).json({
+        error:
+          'Every published post requires at least 1 uploaded image or a valid live project link.',
+      });
     }
   }
 
@@ -207,6 +255,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       websiteUrl: validatedWebsiteUrl,
       gameUrl: validatedGameUrl,
       githubUrl: rawGithubUrl,
+      ...(linkPreview ? { linkPreview } : existing.linkPreview ? { linkPreview: existing.linkPreview } : {}),
       challengeId: challengeId || existing.challengeId || '',
       challengeTitle: challengeTitle || existing.challengeTitle || '',
       status: finalStatus,
@@ -233,6 +282,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     websiteUrl: validatedWebsiteUrl,
     gameUrl: validatedGameUrl,
     githubUrl: rawGithubUrl,
+    ...(linkPreview ? { linkPreview } : {}),
+    sourceSystem: 'build-buds',
     challengeId,
     challengeTitle,
     authorId: verifiedUser.uid,

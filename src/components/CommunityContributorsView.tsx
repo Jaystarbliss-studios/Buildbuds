@@ -19,6 +19,7 @@ import {
   rankContributorsForLeaderboard,
 } from '../utils/contributions.ts';
 import { resolveBuilderAvatarUrl } from '../utils/avatars.ts';
+import { ContributorsLeaderboardSkeleton } from './SkeletonLoaders.tsx';
 
 interface CommunityContributorsLeaderboardProps {
   isDark?: boolean;
@@ -257,7 +258,7 @@ export const CommunityContributorsLeaderboard: React.FC<
         </div>
 
         {isLoading ? (
-          <div className="p-8 text-center text-xs opacity-65">Loading Community Contributors...</div>
+          <ContributorsLeaderboardSkeleton isDark={isDark} rows={5} />
         ) : displayedList.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <ShieldCheck className="w-8 h-8 mx-auto opacity-40" />

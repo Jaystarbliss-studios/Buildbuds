@@ -108,6 +108,8 @@ import {
 } from './utils/communityService.ts';
 
 import { OfflineIndicator } from './components/PWAInstallButton.tsx';
+import { PWAInstallCornerPopup } from './components/PWAInstallCornerPopup.tsx';
+import { RouteShellSkeleton, SkeletonBlock } from './components/SkeletonLoaders.tsx';
 import {
   detectStandaloneAppLaunch,
   setStandaloneAppSession,
@@ -127,6 +129,7 @@ import {
   resolveStandaloneInitialRoute,
   HubDeepLinkTarget,
 } from './utils/messageGrouping.ts';
+import { applyRouteSeo } from './utils/seo.ts';
 
 // Types
 import { ProjectItem, DiscussionPost, ChallengeItem } from './types/index.ts';
@@ -149,25 +152,26 @@ const DEFAULT_CHANNEL_NAMES: Record<string, string> = {
 };
 
 function RouteLoadingFallback() {
-  return (
-    <div className="fixed inset-0 bg-[#06060c] text-white flex flex-col items-center justify-center p-6 select-none">
-      <div className="font-chewy text-2xl text-[#FFF025] tracking-wide animate-pulse">Build Buds</div>
-      <div className="text-xs font-mono text-white/60 mt-1">Loading view...</div>
-    </div>
-  );
+  const { isDark } = useTheme();
+  return <RouteShellSkeleton isDark={isDark} />;
 }
 
 function BuildBudsApp() {
   const { isDark } = useTheme();
   const [projects, setProjects] = useState<ProjectItem[]>([]);
+  const [isProjectsLoading, setIsProjectsLoading] = useState<boolean>(true);
   const [discussions, setDiscussions] = useState<DiscussionPost[]>([]);
 
   const isLandingRoute = (window.location.pathname || '/') === '/';
   // Load published showcase projects once on the landing page only (bounded getDocs, zero permanent background reads on /hub or /admin)
   useEffect(() => {
     const cleanPath = (typeof window !== 'undefined' ? window.location.pathname : '/').split('?')[0];
-    if (cleanPath !== '/' && !isLandingRoute) return;
+    if (cleanPath !== '/' && !isLandingRoute) {
+      setIsProjectsLoading(false);
+      return;
+    }
     let cancelled = false;
+    setIsProjectsLoading(true);
     const q = query(
       collection(db, 'publicPosts'),
       where('status', '==', 'published'),
@@ -213,6 +217,9 @@ function BuildBudsApp() {
       })
       .catch(() => {
         if (!cancelled) setProjects([]);
+      })
+      .finally(() => {
+        if (!cancelled) setIsProjectsLoading(false);
       });
     return () => {
       cancelled = true;
@@ -300,6 +307,12 @@ function BuildBudsApp() {
   const navigateTo = useCallback(
     (path: string) => {
       if (path.startsWith('/#')) {
+        if (isStandaloneAppMode) {
+          window.history.pushState({}, '', '/community');
+          setCurrentPath('/community');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+          return;
+        }
         const hash = path.slice(1);
         window.history.pushState({}, '', '/');
         setCurrentPath('/');
@@ -309,23 +322,49 @@ function BuildBudsApp() {
         }, 60);
         return;
       }
-      window.history.pushState({}, '', path);
-      setCurrentPath(path);
-      syncHubDeepLinkFromPath(path);
+
+      const [rawPathname, rawSearchPart] = path.split('?');
+      const effectivePath = isStandaloneAppMode
+        ? resolveStandaloneInitialRoute(
+            rawPathname || '/',
+            rawSearchPart ? `?${rawSearchPart}` : '',
+            true
+          )
+        : path;
+
+      window.history.pushState({}, '', effectivePath);
+      setCurrentPath(effectivePath);
+      syncHubDeepLinkFromPath(effectivePath);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
-    [syncHubDeepLinkFromPath]
+    [isStandaloneAppMode, syncHubDeepLinkFromPath]
   );
 
   useEffect(() => {
     const handlePopState = () => {
-      const nextPath = (window.location.pathname || '/') + (window.location.search || '');
+      const rawPath = window.location.pathname || '/';
+      const rawSearch = window.location.search || '';
+      const nextPath = isStandaloneAppMode
+        ? resolveStandaloneInitialRoute(rawPath, rawSearch, true)
+        : `${rawPath}${rawSearch}`;
+      if (nextPath !== `${rawPath}${rawSearch}`) {
+        try {
+          window.history.replaceState({}, '', nextPath);
+        } catch {
+          // Ignore history errors
+        }
+      }
       setCurrentPath(nextPath);
       syncHubDeepLinkFromPath(nextPath);
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [syncHubDeepLinkFromPath]);
+  }, [isStandaloneAppMode, syncHubDeepLinkFromPath]);
+
+  // Keep document title, canonical URL, and robots (noindex on private routes) synchronized with client route
+  useEffect(() => {
+    applyRouteSeo(currentPath);
+  }, [currentPath]);
 
   // Listen for PWA installation or display-mode changes & ensure installed app starts at /community
   useEffect(() => {
@@ -354,7 +393,7 @@ function BuildBudsApp() {
   useEffect(() => {
     if (!isStandaloneAppMode) return;
     const clean = currentPath.split('?')[0];
-    if (clean === '/' || clean === '') {
+    if (clean === '/' || clean === '' || clean === '/home' || clean === '/home/') {
       const searchPart = currentPath.includes('?') ? `?${currentPath.split('?')[1]}` : '';
       const target = `/community${searchPart}`;
       try {
@@ -1028,8 +1067,9 @@ function BuildBudsApp() {
             className="w-16 h-16 rounded-3xl object-contain drop-shadow-2xl mb-4 animate-pulse"
           />
           <div className="font-chewy text-2xl text-[#FFF025] tracking-wide">Build Buds</div>
-          <div className="text-xs font-mono text-white/60 mt-1">
-            Verifying your account & student membership...
+          <div className="mt-4 w-56 space-y-2" aria-hidden="true">
+            <SkeletonBlock isDark={true} className="h-3 w-full rounded-lg" />
+            <SkeletonBlock isDark={true} className="h-3 w-3/4 mx-auto rounded-lg" />
           </div>
           <OfflineIndicator />
         </div>
@@ -1127,7 +1167,11 @@ function BuildBudsApp() {
   if (
     cleanPathname.startsWith('/community') ||
     cleanPathname === '/login' ||
-    (isStandaloneAppMode && (cleanPathname === '/' || cleanPathname === ''))
+    (isStandaloneAppMode &&
+      (cleanPathname === '/' ||
+        cleanPathname === '' ||
+        cleanPathname === '/home' ||
+        cleanPathname === '/home/'))
   ) {
     let initialTab: PublicCommunityTab = 'all';
     let initialPostId: string | null = null;
@@ -1161,6 +1205,7 @@ function BuildBudsApp() {
           studentAccessStatus={studentAccessStatus}
           isApprovedForHub={isApprovedForHub}
           isAuthChecking={isAuthChecking}
+          isStandaloneApp={isStandaloneAppMode}
           initialTab={initialTab}
           initialPostId={initialPostId}
           notifications={notifications}
@@ -1222,6 +1267,7 @@ function BuildBudsApp() {
         {/* 3. Project Showcase */}
         <ProjectShowcase
           projects={projects}
+          isLoading={isProjectsLoading}
           onSelectProject={(project) => setActiveProjectModal(project)}
           onSubmitProjectClick={() => navigateTo('/community/creations')}
         />
@@ -1272,6 +1318,12 @@ function BuildBudsApp() {
       <SiteFooter
         onJoinClick={handleJoinBuildBudsClick}
         onOpenGuidelines={() => setIsGuidelinesOpen(true)}
+      />
+
+      {/* First-Visit Corner Install App Reminder Popup (Homepage only) */}
+      <PWAInstallCornerPopup
+        isStandaloneAppMode={isStandaloneAppMode}
+        onLaunchAppMode={handleLaunchStandaloneApp}
       />
 
       {/* Interactive Modals (Lazy-loaded on demand) */}

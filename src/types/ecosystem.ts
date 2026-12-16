@@ -35,10 +35,21 @@ export interface PublicityConsentEvidence {
   source: 'jaystarbliss_sso' | 'jaystarbliss_live_check' | 'jaystarbliss_webhook' | 'jaystarbliss_identity_link';
 }
 
+export type IdentityLinkLifecycleStatus =
+  | 'DRAFT'
+  | 'PENDING_JAYSTARBLISS_APPROVAL'
+  | 'APPROVED_SYNC_PENDING'
+  | 'ACTIVE'
+  | 'REJECTED'
+  | 'SYNC_FAILED'
+  | 'REVOKED';
+
 export interface JaystarblissIdentityLink {
   buildBudsUid: string;
   jaystarblissStudentId: string;
   verifiedAt: string;
+  linkStatus?: IdentityLinkLifecycleStatus;
+  linkRequestId?: string;
   identityStatus: StudentEntitlementState;
   privateHubAccess: boolean;
   explicitPrivateHubGrant?: boolean;
@@ -51,12 +62,93 @@ export interface JaystarblissIdentityLink {
   publicityPermission?: PublicityPermissionStatus;
   publicityConsentEvidence?: PublicityConsentEvidence;
   sessionInvalidatedAt?: string;
-  linkSource?: 'jaystarbliss_sso' | 'admin_manual_link' | 'admin_verified_jaystarbliss';
+  lastSsoAuthAt?: string;
+  approvedByJaystarblissAt?: string;
+  revokedAt?: string;
+  revocationReason?: string;
+  linkSource?:
+    | 'jaystarbliss_sso'
+    | 'jaystarbliss_approved_link'
+    | 'admin_verified_jaystarbliss'
+    | 'admin_manual_link';
   linkedByAdminUid?: string;
   linkedByAdminEmail?: string;
   adminNote?: string;
   linkedAt: string;
   updatedAt: string;
+}
+
+export interface JaystarblissIdentityLinkRequest {
+  id: string;
+  idempotencyKey: string;
+  requestType: 'link' | 'unlink';
+  status: IdentityLinkLifecycleStatus;
+  buildBudsUid: string;
+  buildBudsDisplayName?: string;
+  buildBudsEmailMasked?: string;
+  jaystarblissStudentId: string;
+  jaystarblissStudentName?: string;
+  jaystarblissSchoolId?: string;
+  jaystarblissSchoolName?: string;
+  jaystarblissEmailMasked?: string;
+  externalRequestId?: string;
+  requestedByAdminUid: string;
+  requestedByAdminEmail: string;
+  adminNote?: string;
+  decisionReason?: string;
+  syncError?: string;
+  retryCount: number;
+  requestedAt: string;
+  decidedAt?: string;
+  activatedAt?: string;
+  revokedAt?: string;
+  updatedAt: string;
+}
+
+export interface JaystarblissStudentSearchResult {
+  jaystarblissStudentId: string;
+  fullName: string;
+  schoolId?: string;
+  schoolName?: string;
+  maskedEmail?: string;
+  verificationStatus: string;
+  identityStatus?: StudentEntitlementState;
+  alreadyLinkedToBuildBudsUid?: string | null;
+}
+
+export interface JaystarblissStudentSearchResponse {
+  results: JaystarblissStudentSearchResult[];
+  requiresAdditionalVerification: boolean;
+  warningMessage?: string;
+  source: 'jaystarbliss_live' | 'not_configured';
+}
+
+export type IncomingShareDestinationType = 'channel' | 'group' | 'community_feed';
+
+export interface ShareDestinationOption {
+  destinationType: IncomingShareDestinationType;
+  destinationId: string;
+  label: string;
+  description?: string;
+  channelId?: string;
+  isPrivate: boolean;
+}
+
+export interface IncomingShareRecord {
+  id: string;
+  idempotencyKey: string;
+  sourceSystem: 'jaystarbliss-studios';
+  sourceSubmissionId: string;
+  sourceProjectUrl?: string;
+  jaystarblissStudentId: string;
+  buildBudsUid: string;
+  destinationType: IncomingShareDestinationType;
+  destinationId: string;
+  destinationUrl: string;
+  createdRecordId: string;
+  createdCollection: 'messages' | 'publicPosts';
+  title: string;
+  createdAt: string;
 }
 
 export type OfficialSchoolAffiliationStatus = 'active' | 'suspended' | 'deaffiliated';
@@ -137,6 +229,10 @@ export type EcosystemWebhookEventType =
   | 'student.revoked'
   | 'student.entitlement_restored'
   | 'student.session.logout'
+  | 'identity_link.approved'
+  | 'identity_link.rejected'
+  | 'identity_link.revoked'
+  | 'identity_link.unlinked'
   | 'showcase.status_updated';
 
 export interface CanonicalWebhookEnvelope<TPayload = Record<string, unknown>> {
@@ -146,7 +242,7 @@ export interface CanonicalWebhookEnvelope<TPayload = Record<string, unknown>> {
   sourceSystem?: 'jaystarbliss-studios';
   targetApp?: 'build-buds';
   eventType: EcosystemWebhookEventType;
-  entityType?: 'school' | 'student' | 'showcase';
+  entityType?: 'school' | 'student' | 'showcase' | 'identity_link';
   entityId?: string;
   occurredAt: string;
   payload: TPayload;
@@ -155,6 +251,8 @@ export interface CanonicalWebhookEnvelope<TPayload = Record<string, unknown>> {
 export type IntegrationDiagnosticCategory =
   | 'sso'
   | 'entitlement'
+  | 'identity_link'
+  | 'incoming_share'
   | 'school_sync'
   | 'showcase_forward'
   | 'webhook'
@@ -219,6 +317,10 @@ export interface IntegrationConnectionSummary {
   lastEntitlementCheckAt: string | null;
   lastEntitlementError?: string | null;
   lastEntitlementErrorAt?: string | null;
+  lastSsoError?: string | null;
+  lastSsoErrorAt?: string | null;
+  lastIdentitySyncError?: string | null;
+  lastIdentitySyncErrorAt?: string | null;
   lastVerifiedStudentAuthAt?: string | null;
   ssoConfirmedAt?: string | null;
   lastForwardAttemptAt: string | null;
@@ -227,6 +329,13 @@ export interface IntegrationConnectionSummary {
   failedWebhookCount?: number;
   failedEntitlementCount?: number;
   failedSchoolSyncCount?: number;
+  failedSsoCount?: number;
+  failedIdentitySyncCount?: number;
+  pendingIdentityLinkCount?: number;
+  approvedSyncPendingCount?: number;
+  syncFailedIdentityLinkCount?: number;
+  activeIdentityLinkCount?: number;
+  revokedIdentityLinkCount?: number;
   failedDiagnosticsCount: number;
   healthStatus: 'connected' | 'configured_unverified' | 'degraded' | 'waiting_for_configuration';
 }
@@ -289,4 +398,14 @@ export const SHOWCASE_FORWARD_STATUS_LABELS: Record<ShowcaseForwardStatus, strin
   approved: 'Approved',
   published: 'Published on Jaystarbliss',
   rejected: 'Not Selected',
+};
+
+export const IDENTITY_LINK_STATUS_LABELS: Record<IdentityLinkLifecycleStatus, string> = {
+  DRAFT: 'Draft',
+  PENDING_JAYSTARBLISS_APPROVAL: 'Awaiting Jaystarbliss Approval',
+  APPROVED_SYNC_PENDING: 'Approved (Sync Pending)',
+  ACTIVE: 'Active Linked',
+  REJECTED: 'Rejected by Jaystarbliss',
+  SYNC_FAILED: 'Sync Failed (Retryable)',
+  REVOKED: 'Revoked / Unlinked',
 };

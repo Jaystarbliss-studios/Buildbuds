@@ -384,7 +384,7 @@ export const BUILDER_PERSONAS: BuilderPersona[] = [
     tagline: 'Blending music, generative art, storytelling, and digital canvas',
     exampleProject: 'Audio synthesizers, drawing apps, and visualizers',
     accentColor: '#FFF025',
-    iconType: 'sparkles',
+    iconType: 'compass',
   },
   {
     role: 'Curious Beginners',

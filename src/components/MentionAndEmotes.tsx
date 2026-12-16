@@ -75,7 +75,7 @@ export type EmoteKey =
   | '🎉'
   | '💯'
   | '👏'
-  | '✨'
+  | '🎨'
   | 'like'
   | 'love'
   | 'fire'
@@ -97,7 +97,7 @@ export const normalizeEmoteKey = (raw: string): string => {
     case 'clap':
       return '👏';
     case 'sparkle':
-      return '✨';
+      return '🎨';
     case 'star':
       return '💯';
     default:
@@ -121,7 +121,7 @@ export const EMOTE_3D_META: Record<
   '😭': { label: 'Cry' },
   '🎉': { label: 'Celebrate' },
   '👏': { label: 'Applaud' },
-  '✨': { label: 'Sparkle' },
+  '🎨': { label: 'Creative' },
   '💯': { label: '100%' },
 };
 

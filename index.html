@@ -3,46 +3,86 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Build Buds — Young Creator Community</title>
-    <meta name="description" content="Build Buds is where young creators share their projects, exchange ideas, solve problems and build amazing things together across schools." />
-    
-    <!-- Favicon & App Icons using the official Build Buds logo -->
+    <title>Build Buds — Young Creator Community by Jaystarbliss Studios</title>
+    <meta name="description" content="Build Buds is the official young creator community by Jaystarbliss Studios where students share games, websites, coding projects, and creative experiments across schools." />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://buildbuds.jaystarblissstudios.com/" />
+
+    <!-- Favicon & App Icons using the official Build Buds logo (preserved independently from Jaystarbliss Studios) -->
     <link rel="icon" type="image/png" href="/assets/aistudio/images/aurora-logo.png" />
     <link rel="shortcut icon" type="image/png" href="/assets/aistudio/images/aurora-logo.png" />
-    <link rel="apple-touch-icon" href="/assets/aistudio/images/aurora-logo.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="theme-color" content="#06060c" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Build Buds" />
 
-    <!-- Open Graph Link Preview using official Build Buds logo -->
+    <!-- Open Graph Link Preview (absolute canonical URLs & dedicated 1200x630 Build Buds social card) -->
     <meta property="og:site_name" content="Build Buds" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="Build Buds — Young Creator Community" />
-    <meta property="og:description" content="Build Buds is where young creators share their projects, exchange ideas, solve problems and build amazing things together across schools." />
-    <meta property="og:image" content="/assets/aistudio/images/aurora-logo.png" />
-    <meta property="og:image:secure_url" content="/assets/aistudio/images/aurora-logo.png" />
+    <meta property="og:url" content="https://buildbuds.jaystarblissstudios.com/" />
+    <meta property="og:title" content="Build Buds — Young Creator Community by Jaystarbliss Studios" />
+    <meta property="og:description" content="Build Buds is the official young creator community by Jaystarbliss Studios where students share games, websites, coding projects, and creative experiments across schools." />
+    <meta property="og:image" content="https://buildbuds.jaystarblissstudios.com/og-buildbuds.png" />
+    <meta property="og:image:secure_url" content="https://buildbuds.jaystarblissstudios.com/og-buildbuds.png" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Build Buds Logo - Community for Young Builders" />
+    <meta property="og:image:alt" content="Build Buds — Young Creator Community by Jaystarbliss Studios" />
 
     <!-- Twitter / X Card Link Preview -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Build Buds — Young Creator Community" />
-    <meta name="twitter:description" content="Build Buds is where young creators share their projects, exchange ideas, solve problems and build amazing things together across schools." />
-    <meta name="twitter:image" content="/assets/aistudio/images/aurora-logo.png" />
-    <meta name="twitter:image:alt" content="Build Buds Logo - Community for Young Builders" />
+    <meta name="twitter:title" content="Build Buds — Young Creator Community by Jaystarbliss Studios" />
+    <meta name="twitter:description" content="Build Buds is the official young creator community by Jaystarbliss Studios where students share games, websites, coding projects, and creative experiments across schools." />
+    <meta name="twitter:image" content="https://buildbuds.jaystarblissstudios.com/og-buildbuds.png" />
+    <meta name="twitter:image:alt" content="Build Buds — Young Creator Community by Jaystarbliss Studios" />
 
-    <!-- Structured Data for Search & Previews -->
+    <!-- Structured Data linking Build Buds with parent organization Jaystarbliss Studios -->
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "WebSite",
-        "name": "Build Buds",
-        "description": "A connected community for young builders across schools to share games, websites, tools and creative experiments.",
-        "image": "/assets/aistudio/images/aurora-logo.png"
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://jaystarblissstudios.com/#organization",
+            "name": "Jaystarbliss Studios",
+            "url": "https://jaystarblissstudios.com"
+          },
+          {
+            "@type": "Organization",
+            "@id": "https://buildbuds.jaystarblissstudios.com/#brand",
+            "name": "Build Buds",
+            "url": "https://buildbuds.jaystarblissstudios.com/",
+            "logo": "https://buildbuds.jaystarblissstudios.com/assets/aistudio/images/aurora-logo.png",
+            "parentOrganization": {
+              "@id": "https://jaystarblissstudios.com/#organization"
+            }
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://buildbuds.jaystarblissstudios.com/#website",
+            "name": "Build Buds",
+            "url": "https://buildbuds.jaystarblissstudios.com/",
+            "description": "A connected community by Jaystarbliss Studios for young builders across schools to share games, websites, tools, and creative experiments.",
+            "image": "https://buildbuds.jaystarblissstudios.com/og-buildbuds.png",
+            "publisher": {
+              "@id": "https://jaystarblissstudios.com/#organization"
+            }
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://buildbuds.jaystarblissstudios.com/#app",
+            "name": "Build Buds",
+            "url": "https://buildbuds.jaystarblissstudios.com/",
+            "applicationCategory": "EducationalApplication",
+            "operatingSystem": "Web",
+            "creator": {
+              "@id": "https://jaystarblissstudios.com/#organization"
+            },
+            "image": "https://buildbuds.jaystarblissstudios.com/og-buildbuds.png"
+          }
+        ]
       }
     </script>
 
