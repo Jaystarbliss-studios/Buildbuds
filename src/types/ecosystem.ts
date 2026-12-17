@@ -409,6 +409,7 @@ export const SHOWCASE_FORWARD_STATUS_LABELS: Record<ShowcaseForwardStatus, strin
 export const IDENTITY_LINK_STATUS_LABELS: Record<IdentityLinkLifecycleStatus, string> = {
   DRAFT: 'Draft',
   PENDING_JAYSTARBLISS_APPROVAL: 'Awaiting Jaystarbliss Approval',
+  ADDITIONAL_VERIFICATION_REQUESTED: 'Additional Verification Requested',
   APPROVED_SYNC_PENDING: 'Approved (Sync Pending)',
   ACTIVE: 'Active Linked',
   REJECTED: 'Rejected by Jaystarbliss',
