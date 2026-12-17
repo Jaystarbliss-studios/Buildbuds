@@ -781,6 +781,7 @@ export interface JaystarblissIdentityRevokeRequestApiPayload {
   reason: string;
   requestedByAdminUid: string;
   requestedByAdminEmail: string;
+  requestedByAdminName?: string;
 }
 
 export interface JaystarblissIdentityRevokeRequestApiResponse {
@@ -794,14 +795,41 @@ export async function submitIdentityUnlinkRequestToJaystarbliss(params: {
   payload: JaystarblissIdentityRevokeRequestApiPayload;
   fetchImpl?: typeof fetch;
 }): Promise<JaystarblissApiResult<JaystarblissIdentityRevokeRequestApiResponse>> {
-  return jaystarblissSignedRequest<JaystarblissIdentityRevokeRequestApiResponse>({
+  const response = await jaystarblissSignedRequest<{
+    request?: { requestId?: string; status?: JaystarblissIdentityRevokeRequestApiResponse['status'] };
+    requestId?: string;
+    status?: JaystarblissIdentityRevokeRequestApiResponse['status'];
+    message?: string;
+  }>({
     method: 'POST',
-    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/identity-links/revoke-requests`,
-    body: params.payload as unknown as Record<string, unknown>,
+    path: '/api/' + ECOSYSTEM_API_VERSION + '/integrations/build-buds/identity-link-revoke-requests',
+    body: {
+      requestId: params.payload.requestId,
+      idempotencyKey: params.payload.idempotencyKey,
+      buildBudsUid: params.payload.buildBudsUid,
+      jaystarblissStudentId: params.payload.jaystarblissStudentId,
+      reason: params.payload.reason,
+      requestedByBuildBudsAdmin: {
+        adminId: params.payload.requestedByAdminUid,
+        adminName: params.payload.requestedByAdminName || 'Build Buds Administrator',
+        adminEmail: params.payload.requestedByAdminEmail,
+      },
+    },
     idempotencyKey: params.payload.idempotencyKey,
     maxRetries: 2,
     fetchImpl: params.fetchImpl,
   });
+  if (!response.ok || !response.data) {
+    return response as JaystarblissApiResult<JaystarblissIdentityRevokeRequestApiResponse>;
+  }
+  return {
+    ...response,
+    data: {
+      requestId: response.data.request?.requestId || response.data.requestId || params.payload.requestId,
+      status: response.data.request?.status || response.data.status || 'PENDING_JAYSTARBLISS_APPROVAL',
+      ...(response.data.message ? { message: response.data.message } : {}),
+    },
+  };
 }
 
 export interface JaystarblissPortalHandoffApiResponse {
