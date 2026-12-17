@@ -667,6 +667,56 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         });
       }
 
+      // 4b. Additional verification requested by Jaystarbliss Super Admin.
+      if (eventType === 'identity_link.verification_requested') {
+        const reason = sanitizePlainText(
+          payload.reason || 'Additional verification is required before this identity link can be approved.',
+          300
+        );
+        if (!requestId) {
+          return res.status(400).json({
+            error: 'identity_link.verification_requested requires a requestId.',
+          });
+        }
+        await adminSetDoc(
+          `jaystarblissIdentityLinkRequests/${requestId}`,
+          {
+            status: 'ADDITIONAL_VERIFICATION_REQUESTED',
+            decisionReason: reason,
+            decidedAt: nowIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+        await markEventProcessed({
+          entityType: 'identity_link',
+          entityId: requestId,
+          status: 'ADDITIONAL_VERIFICATION_REQUESTED',
+        });
+        await markVerifiedJaystarblissCommunication({
+          lastWebhookReceivedAt: nowIso,
+          lastWebhookSuccessAt: nowIso,
+        });
+        await recordIntegrationDiagnostic({
+          category: 'identity_link',
+          action: eventType,
+          status: 'success',
+          httpStatus: 200,
+          actorUid: buildBudsUid || undefined,
+          correlationId: requestId || deliveryId || eventId,
+          message: `Jaystarbliss Studios requested additional verification for identity link request ${requestId}: ${reason}`,
+        });
+        return res.status(200).json({
+          received: true,
+          eventId,
+          deliveryId,
+          eventType,
+          requestId,
+          status: 'ADDITIONAL_VERIFICATION_REQUESTED',
+          acknowledged: true,
+        });
+      }
+
       // 4b. Identity Link Revoked / Unlinked by Jaystarbliss Studios
       if (isIdentityLinkRevocation) {
         let resolvedUid = buildBudsUid;
