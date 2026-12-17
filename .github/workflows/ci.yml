@@ -26,11 +26,11 @@ jobs:
           node-version: '24.24.0'
           cache: 'npm'
 
-      - name: Set up Java 21 (for Firebase Firestore Emulator)
+      - name: Set up Java 25 (for Firebase Firestore Emulator)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: '25'
 
       - name: Install dependencies (strict lockfile with optional platform packages)
         run: npm ci --include=optional
