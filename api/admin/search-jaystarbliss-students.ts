@@ -142,6 +142,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     searchBy,
     schoolId: schoolId || undefined,
     limit: 10,
+    requestedByAdminId: verifiedUser.uid,
+    requestedByAdminName: verifiedUser.displayName || verifiedUser.email || 'Build Buds Administrator',
   });
 
   if (!apiRes.ok) {
@@ -202,6 +204,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         48
       ),
       ...(item.identityStatus ? { identityStatus: item.identityStatus } : {}),
+      alreadyLinked: Boolean(item.alreadyLinked),
       alreadyLinkedToBuildBudsUid,
     });
   }

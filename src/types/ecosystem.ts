@@ -113,6 +113,7 @@ export interface JaystarblissStudentSearchResult {
   maskedEmail?: string;
   verificationStatus: string;
   identityStatus?: StudentEntitlementState;
+  alreadyLinked?: boolean;
   alreadyLinkedToBuildBudsUid?: string | null;
 }
 
@@ -233,6 +234,9 @@ export type EcosystemWebhookEventType =
   | 'identity_link.rejected'
   | 'identity_link.revoked'
   | 'identity_link.unlinked'
+  // Legacy event names accepted during the cross-deployment transition.
+  | 'student.identity_link_approved'
+  | 'student.identity_link_revoked'
   | 'showcase.status_updated';
 
 export interface CanonicalWebhookEnvelope<TPayload = Record<string, unknown>> {

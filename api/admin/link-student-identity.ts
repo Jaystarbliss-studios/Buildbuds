@@ -168,6 +168,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           reason: existingReq.adminNote || 'Build Buds admin requested unlink',
           requestedByAdminUid: existingReq.requestedByAdminUid,
           requestedByAdminEmail: existingReq.requestedByAdminEmail,
+          requestedByAdminName: verifiedUser.displayName || 'Build Buds Administrator',
         },
       });
 
@@ -253,6 +254,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         schoolName: existingReq.jaystarblissSchoolName,
         requestedByAdminUid: existingReq.requestedByAdminUid,
         requestedByAdminEmail: existingReq.requestedByAdminEmail,
+         requestedByAdminName: verifiedUser.displayName || 'Build Buds Administrator',
         adminNote: existingReq.adminNote,
       },
     });
@@ -396,6 +398,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         reason,
         requestedByAdminUid: verifiedUser.uid,
         requestedByAdminEmail: verifiedUser.email,
+        requestedByAdminName: verifiedUser.displayName || 'Build Buds Administrator',
       },
     });
 
@@ -681,6 +684,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       schoolName: jaystarblissSchoolName || undefined,
       requestedByAdminUid: verifiedUser.uid,
       requestedByAdminEmail: verifiedUser.email,
+       requestedByAdminName: verifiedUser.displayName || 'Build Buds Administrator',
       adminNote: adminNote || undefined,
     },
   });

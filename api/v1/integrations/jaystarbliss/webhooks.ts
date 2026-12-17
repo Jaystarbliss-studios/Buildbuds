@@ -604,11 +604,16 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     }
 
     // 4. Two-Sided Student Identity Link Lifecycle Webhooks (Authoritative from Jaystarbliss Super Admin)
-    if (
-      eventType === 'identity_link.approved' ||
-      eventType === 'identity_link.rejected' ||
+    const isIdentityLinkApproval =
+      eventType === 'identity_link.approved' || eventType === 'student.identity_link_approved';
+    const isIdentityLinkRevocation =
       eventType === 'identity_link.revoked' ||
-      eventType === 'identity_link.unlinked'
+      eventType === 'identity_link.unlinked' ||
+      eventType === 'student.identity_link_revoked';
+    if (
+      isIdentityLinkApproval ||
+      eventType === 'identity_link.rejected' ||
+      isIdentityLinkRevocation
     ) {
       const requestId = sanitizePlainText(payload.requestId || entityId, 128);
       const buildBudsUid = sanitizePlainText(payload.buildBudsUid, 128);
@@ -657,11 +662,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           eventType,
           requestId,
           status: 'REJECTED',
+          acknowledged: true,
         });
       }
 
       // 4b. Identity Link Revoked / Unlinked by Jaystarbliss Studios
-      if (eventType === 'identity_link.revoked' || eventType === 'identity_link.unlinked') {
+      if (isIdentityLinkRevocation) {
         let resolvedUid = buildBudsUid;
         let resolvedStudentId = jaystarblissStudentId;
 
@@ -734,6 +740,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           buildBudsUid: resolvedUid,
           jaystarblissStudentId: resolvedStudentId,
           status: 'REVOKED',
+          acknowledged: true,
         });
       }
 
@@ -774,8 +781,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         );
       }
 
-      const rawStatus = String(
-        payload.identityStatus || (payload.privateHubAccess === true ? 'active_private_hub' : 'identity_verified')
+      const suppliedIdentityStatus = String(payload.identityStatus || '');
+      const derivedIdentityStatus =
+        payload.privateHubAccess === true && payload.entitlementStatus === 'ACTIVE_ELIGIBLE'
+          ? 'active_private_hub'
+          : 'identity_verified';
+      // Link lifecycle state is separate from the Private Hub entitlement state.
+      const rawStatus = (
+        suppliedIdentityStatus === 'APPROVED_SYNC_PENDING' ||
+        suppliedIdentityStatus === 'ACTIVE' ||
+        suppliedIdentityStatus === 'VERIFIED'
+          ? derivedIdentityStatus
+          : suppliedIdentityStatus || derivedIdentityStatus
       ) as StudentEntitlementState;
       const safeStatus: StudentEntitlementState = VALID_ENTITLEMENT_STATES.has(rawStatus)
         ? rawStatus
@@ -985,6 +1002,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         jaystarblissStudentId,
         status: 'ACTIVE',
         privateHubAccess,
+        acknowledged: true,
       });
     }
 

@@ -469,10 +469,9 @@ export const AdminLinkStudentModal: React.FC<AdminLinkStudentModalProps> = ({
                     {searchResults.map((cand) => {
                       const isSelected =
                         selectedCandidate?.jaystarblissStudentId === cand.jaystarblissStudentId;
-                      const linkedElsewhere = Boolean(
-                        cand.alreadyLinkedToBuildBudsUid &&
-                          cand.alreadyLinkedToBuildBudsUid !== member.uid
-                      );
+                      const linkedElsewhere = cand.alreadyLinkedToBuildBudsUid
+                        ? cand.alreadyLinkedToBuildBudsUid !== member.uid
+                        : Boolean(cand.alreadyLinked);
                       return (
                         <button
                           key={cand.jaystarblissStudentId}
