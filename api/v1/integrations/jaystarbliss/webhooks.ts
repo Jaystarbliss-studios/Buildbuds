@@ -613,6 +613,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     if (
       isIdentityLinkApproval ||
       eventType === 'identity_link.rejected' ||
+      eventType === 'identity_link.verification_requested' ||
       isIdentityLinkRevocation
     ) {
       const requestId = sanitizePlainText(payload.requestId || entityId, 128);

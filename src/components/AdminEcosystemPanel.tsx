@@ -69,6 +69,7 @@ function formatShortTime(iso?: string | null): string {
 const LINK_REQUEST_BADGE_STYLES: Record<IdentityLinkLifecycleStatus, string> = {
   DRAFT: 'bg-white/10 text-white/70 border-white/15',
   PENDING_JAYSTARBLISS_APPROVAL: 'bg-sky-500/20 text-sky-300 border-sky-400/30',
+  ADDITIONAL_VERIFICATION_REQUESTED: 'bg-amber-500/20 text-amber-300 border-amber-400/30',
   APPROVED_SYNC_PENDING: 'bg-amber-500/20 text-amber-300 border-amber-400/30',
   ACTIVE: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30',
   REJECTED: 'bg-rose-500/20 text-rose-300 border-rose-400/30',

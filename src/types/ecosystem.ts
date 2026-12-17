@@ -39,6 +39,7 @@ export type IdentityLinkLifecycleStatus =
   | 'DRAFT'
   | 'PENDING_JAYSTARBLISS_APPROVAL'
   | 'APPROVED_SYNC_PENDING'
+  | 'ADDITIONAL_VERIFICATION_REQUESTED'
   | 'ACTIVE'
   | 'REJECTED'
   | 'SYNC_FAILED'
@@ -232,6 +233,7 @@ export type EcosystemWebhookEventType =
   | 'student.session.logout'
   | 'identity_link.approved'
   | 'identity_link.rejected'
+  | 'identity_link.verification_requested'
   | 'identity_link.revoked'
   | 'identity_link.unlinked'
   // Legacy event names accepted during the cross-deployment transition.

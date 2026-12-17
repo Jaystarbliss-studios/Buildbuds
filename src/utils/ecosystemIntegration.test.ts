@@ -2256,6 +2256,9 @@ test('38. Webhook endpoint handles identity_link.approved, identity_link.rejecte
   assert.match(webhookSrc, /identity_link\.rejected/);
   assert.match(webhookSrc, /identity_link\.revoked/);
   assert.match(webhookSrc, /identity_link\.unlinked/);
+  assert.match(webhookSrc, /identity_link\.verification_requested/);
+  assert.match(webhookSrc, /ADDITIONAL_VERIFICATION_REQUESTED/);
+  assert.match(webhookSrc, /acknowledged: true/);
   assert.match(webhookSrc, /adminActivateIdentityLinkAtomically/);
   assert.match(webhookSrc, /adminRevokeIdentityLinkAtomically/);
 
@@ -2293,6 +2296,22 @@ test('38. Webhook endpoint handles identity_link.approved, identity_link.rejecte
   );
   assert.equal(parsedRejected.valid, true);
   assert.equal(parsedRejected.envelope?.eventType, 'identity_link.rejected');
+
+  const parsedVerification = parseCanonicalWebhookEnvelope(
+    JSON.stringify({
+      apiVersion: 'v1',
+      eventId: 'evt_il_verify_001',
+      eventType: 'identity_link.verification_requested',
+      payload: {
+        requestId: 'ilr_link_001',
+        buildBudsUid: 'uid_student_001',
+        jaystarblissStudentId: 'JBS-STU-001',
+        reason: 'Please provide an updated school identity document.',
+      },
+    })
+  );
+  assert.equal(parsedVerification.valid, true);
+  assert.equal(parsedVerification.envelope?.eventType, 'identity_link.verification_requested');
 });
 
 test('39. Reverse SSO portal handoff enforces HTTPS Jaystarbliss host matching and rejects tokens or secrets in URLs', () => {
