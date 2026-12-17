@@ -39,6 +39,7 @@ export type IdentityLinkLifecycleStatus =
   | 'DRAFT'
   | 'PENDING_JAYSTARBLISS_APPROVAL'
   | 'APPROVED_SYNC_PENDING'
+  | 'ADDITIONAL_VERIFICATION_REQUESTED'
   | 'ACTIVE'
   | 'REJECTED'
   | 'SYNC_FAILED'
@@ -113,6 +114,7 @@ export interface JaystarblissStudentSearchResult {
   maskedEmail?: string;
   verificationStatus: string;
   identityStatus?: StudentEntitlementState;
+  alreadyLinked?: boolean;
   alreadyLinkedToBuildBudsUid?: string | null;
 }
 
@@ -231,8 +233,12 @@ export type EcosystemWebhookEventType =
   | 'student.session.logout'
   | 'identity_link.approved'
   | 'identity_link.rejected'
+  | 'identity_link.verification_requested'
   | 'identity_link.revoked'
   | 'identity_link.unlinked'
+  // Legacy event names accepted during the cross-deployment transition.
+  | 'student.identity_link_approved'
+  | 'student.identity_link_revoked'
   | 'showcase.status_updated';
 
 export interface CanonicalWebhookEnvelope<TPayload = Record<string, unknown>> {
@@ -403,6 +409,7 @@ export const SHOWCASE_FORWARD_STATUS_LABELS: Record<ShowcaseForwardStatus, strin
 export const IDENTITY_LINK_STATUS_LABELS: Record<IdentityLinkLifecycleStatus, string> = {
   DRAFT: 'Draft',
   PENDING_JAYSTARBLISS_APPROVAL: 'Awaiting Jaystarbliss Approval',
+  ADDITIONAL_VERIFICATION_REQUESTED: 'Additional Verification Requested',
   APPROVED_SYNC_PENDING: 'Approved (Sync Pending)',
   ACTIVE: 'Active Linked',
   REJECTED: 'Rejected by Jaystarbliss',

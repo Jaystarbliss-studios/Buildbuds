@@ -33,9 +33,12 @@ import {
 import { adminMintFirebaseCustomToken } from '../../api/_lib/firestoreAdmin.ts';
 import {
   exchangeJaystarblissSsoCode,
+  fetchOfficialSchoolsFromJaystarbliss,
   getJaystarblissConfigState,
   maskEmailAddress,
   normalizeOfficialSchoolRecord,
+  searchJaystarblissStudents,
+  submitIdentityLinkRequestToJaystarbliss,
 } from '../../api/_lib/jaystarblissClient.ts';
 import { evaluateStudentPublishingEntitlement } from '../../api/_lib/privateHubEntitlement.ts';
 import {
@@ -1394,6 +1397,151 @@ test('27. Cursor-paginated official school sync traverses all pages and deduplic
   assert.equal(sch2?.affiliationStatus, 'suspended');
 });
 
+
+test('27.1 V1.1 school directory fields and nested pagination normalize correctly', async () => {
+  const active = normalizeOfficialSchoolRecord({
+    schoolId: 'sch_v11_001',
+    schoolName: 'Lagos STEM Academy',
+    affiliationStatus: 'APPROVED_ACTIVE',
+    location: { address: '12 Example Road', city: 'Lagos', state: 'Lagos' },
+  });
+  const suspended = normalizeOfficialSchoolRecord({
+    schoolId: 'sch_v11_002',
+    schoolName: 'Suspended Academy',
+    affiliationStatus: 'SUSPENDED',
+  });
+  const deaffiliated = normalizeOfficialSchoolRecord({
+    schoolId: 'sch_v11_003',
+    schoolName: 'Former Academy',
+    affiliationStatus: 'DE_AFFILIATED',
+  });
+  assert.equal(active?.id, 'sch_v11_001');
+  assert.equal(active?.name, 'Lagos STEM Academy');
+  assert.equal(active?.location, '12 Example Road, Lagos, Lagos');
+  assert.equal(active?.affiliationStatus, 'active');
+  assert.equal(suspended?.affiliationStatus, 'suspended');
+  assert.equal(deaffiliated?.affiliationStatus, 'deaffiliated');
+  assert.equal(normalizeOfficialSchoolRecord({
+    schoolId: 'sch_unknown',
+    schoolName: 'Unknown Status School',
+    affiliationStatus: 'PENDING_REVIEW',
+  }), null);
+
+  const cursors: Array<string | undefined> = [];
+  const result = await fetchAllPaginatedOfficialSchools({
+    limit: 1,
+    fetchPage: async ({ cursor }) => {
+      cursors.push(cursor);
+      const first = !cursor;
+      return {
+        ok: true,
+        status: 200,
+        retriesUsed: 0,
+        data: {
+          schools: [{
+            schoolId: first ? 'sch_v11_001' : 'sch_v11_002',
+            schoolName: first ? 'Lagos STEM Academy' : 'Suspended Academy',
+            affiliationStatus: first ? 'APPROVED_ACTIVE' : 'SUSPENDED',
+          }],
+          pagination: {
+            limit: 1,
+            hasMore: first,
+            nextCursor: first ? 'sch_v11_001' : null,
+            returnedCount: 1,
+          },
+          syncMeta: {
+            updatedSince: null,
+            includeInactive: true,
+            generatedAt: first ? '2026-12-17T00:00:00.000Z' : '2026-12-17T00:01:00.000Z',
+          },
+        },
+      };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(cursors, [undefined, 'sch_v11_001']);
+  assert.equal(result.schools.length, 2);
+  assert.equal(result.schools.find((school) => school.id === 'sch_v11_002')?.affiliationStatus, 'suspended');
+  assert.equal(result.syncedAt, '2026-12-17T00:01:00.000Z');
+});
+
+test('27.2 student search and identity-link submission use the current signed V1.1 contracts', async () => {
+  const envKeys = ['JBS_INTEGRATION_API_BASE_URL', 'JBS_OUTBOUND_HMAC_SECRET', 'JBS_OUTBOUND_KEY_ID'] as const;
+  const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  process.env.JBS_INTEGRATION_API_BASE_URL = 'https://jaystarblissstudios.com';
+  process.env.JBS_OUTBOUND_HMAC_SECRET = 'test-outbound-secret-123456789';
+  process.env.JBS_OUTBOUND_KEY_ID = 'jbs-bb-k1';
+
+  try {
+    const requests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET');
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      requests.push({ url, method, body });
+      const payload = url.includes('/students/search')
+        ? { apiVersion: 'v1', results: [] }
+        : { apiVersion: 'v1', request: { requestId: 'link_req_001', status: 'PENDING_JAYSTARBLISS_APPROVAL' } };
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    const search = await searchJaystarblissStudents({
+      query: 'Ayo Bello',
+      searchBy: 'name',
+      requestedByAdminId: 'bb-admin-01',
+      requestedByAdminName: 'Build Buds Admin',
+      fetchImpl,
+    });
+    assert.equal(search.ok, true);
+    assert.equal(requests[0].method, 'POST');
+    assert.ok(requests[0].url.endsWith('/api/v1/integrations/build-buds/students/search'));
+    assert.equal(requests[0].body.query, 'Ayo Bello');
+    assert.equal(requests[0].body.searchType, 'name');
+
+    const link = await submitIdentityLinkRequestToJaystarbliss({
+      payload: {
+        requestId: 'link_req_001',
+        idempotencyKey: 'link_req_001',
+        buildBudsUid: 'bb-user-01',
+        buildBudsDisplayName: 'Ayo Bello',
+        jaystarblissStudentId: 'JBS-STU-001',
+        requestedByAdminUid: 'bb-admin-01',
+        requestedByAdminEmail: 'admin@buildbuds.example',
+        requestedByAdminName: 'Build Buds Admin',
+      },
+      fetchImpl,
+    });
+    assert.equal(link.ok, true);
+    assert.equal(link.data?.requestId, 'link_req_001');
+    assert.equal(link.data?.status, 'PENDING_JAYSTARBLISS_APPROVAL');
+    assert.equal(requests[1].method, 'POST');
+    assert.ok(requests[1].url.endsWith('/api/v1/integrations/build-buds/identity-link-requests'));
+    assert.deepEqual(requests[1].body.requestedByBuildBudsAdmin, {
+      adminId: 'bb-admin-01',
+      adminName: 'Build Buds Admin',
+      adminEmail: 'admin@buildbuds.example',
+    });
+
+    const schools = await fetchOfficialSchoolsFromJaystarbliss({
+      since: '2026-12-01T00:00:00.000Z',
+      cursor: 'school_cursor_1',
+      limit: 50,
+      fetchImpl,
+    });
+    assert.equal(schools.ok, true);
+    assert.equal(requests[2].method, 'GET');
+    assert.ok(requests[2].url.includes('updatedSince=2026-12-01T00%3A00%3A00.000Z'));
+    assert.ok(requests[2].url.includes('cursor=school_cursor_1'));
+    assert.ok(requests[2].url.includes('includeInactive=true'));
+  } finally {
+    for (const key of envKeys) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('28. School affiliation alone NEVER grants Private Hub access & global session logout blocks publishing', async () => {
   // School affiliation only must be denied even if upstream sets ambiguous booleans
   const schoolOnlyRes = await evaluateStudentPublishingEntitlement({
@@ -2108,6 +2256,9 @@ test('38. Webhook endpoint handles identity_link.approved, identity_link.rejecte
   assert.match(webhookSrc, /identity_link\.rejected/);
   assert.match(webhookSrc, /identity_link\.revoked/);
   assert.match(webhookSrc, /identity_link\.unlinked/);
+  assert.match(webhookSrc, /identity_link\.verification_requested/);
+  assert.match(webhookSrc, /ADDITIONAL_VERIFICATION_REQUESTED/);
+  assert.match(webhookSrc, /acknowledged: true/);
   assert.match(webhookSrc, /adminActivateIdentityLinkAtomically/);
   assert.match(webhookSrc, /adminRevokeIdentityLinkAtomically/);
 
@@ -2145,6 +2296,22 @@ test('38. Webhook endpoint handles identity_link.approved, identity_link.rejecte
   );
   assert.equal(parsedRejected.valid, true);
   assert.equal(parsedRejected.envelope?.eventType, 'identity_link.rejected');
+
+  const parsedVerification = parseCanonicalWebhookEnvelope(
+    JSON.stringify({
+      apiVersion: 'v1',
+      eventId: 'evt_il_verify_001',
+      eventType: 'identity_link.verification_requested',
+      payload: {
+        requestId: 'ilr_link_001',
+        buildBudsUid: 'uid_student_001',
+        jaystarblissStudentId: 'JBS-STU-001',
+        reason: 'Please provide an updated school identity document.',
+      },
+    })
+  );
+  assert.equal(parsedVerification.valid, true);
+  assert.equal(parsedVerification.envelope?.eventType, 'identity_link.verification_requested');
 });
 
 test('39. Reverse SSO portal handoff enforces HTTPS Jaystarbliss host matching and rejects tokens or secrets in URLs', () => {

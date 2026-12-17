@@ -482,13 +482,19 @@ export async function authorizeStudentPostWithJaystarbliss(params: {
 
 export interface JaystarblissSchoolsSyncResponse {
   schools: Array<{
-    id: string;
-    name: string;
-    logoUrl?: string;
-    location?: string;
-    affiliationStatus: 'active' | 'suspended' | 'deaffiliated';
+    id?: string;
+    name?: string;
+    schoolId?: string;
+    schoolName?: string;
+    logoUrl?: string | null;
+    location?: string | { address?: string | null; city?: string | null; state?: string | null };
+    affiliationStatus?: string;
     updatedAt?: string;
+    sourceSystem?: string;
   }>;
+  pagination?: { limit: number; hasMore: boolean; nextCursor: string | null; returnedCount: number };
+  syncMeta?: { updatedSince: string | null; includeInactive: boolean; generatedAt: string };
+  // Legacy response fields remain optional during staged rollout.
   syncedAt?: string;
   hasMore?: boolean;
   nextCursor?: string | null;
@@ -498,55 +504,74 @@ export async function fetchOfficialSchoolsFromJaystarbliss(params?: {
   since?: string;
   cursor?: string;
   limit?: number;
+  includeInactive?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<JaystarblissApiResult<JaystarblissSchoolsSyncResponse>> {
   const qs = new URLSearchParams();
-  if (params?.since) qs.set('since', params.since);
+  if (params?.since) qs.set('updatedSince', params.since);
   if (params?.cursor) qs.set('cursor', params.cursor);
   if (typeof params?.limit === 'number' && params.limit > 0) {
-    qs.set('limit', String(Math.min(Math.floor(params.limit), 200)));
+    qs.set('limit', String(Math.min(Math.floor(params.limit), 100)));
   }
-  const query = qs.toString() ? `?${qs.toString()}` : '';
+  qs.set('includeInactive', String(params?.includeInactive !== false));
+  const query = qs.toString() ? '?' + qs.toString() : '';
   return jaystarblissSignedRequest<JaystarblissSchoolsSyncResponse>({
     method: 'GET',
-    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/schools${query}`,
+    path: '/api/' + ECOSYSTEM_API_VERSION + '/integrations/build-buds/schools' + query,
     maxRetries: 2,
     fetchImpl: params?.fetchImpl,
   });
 }
 
 export function normalizeOfficialSchoolRecord(raw: {
-  id: string;
-  name: string;
-  logoUrl?: string;
-  location?: string;
+  id?: string;
+  name?: string;
+  schoolId?: string;
+  schoolName?: string;
+  logoUrl?: string | null;
+  location?: string | { address?: string | null; city?: string | null; state?: string | null };
   affiliationStatus?: string;
   updatedAt?: string;
 }): OfficialAffiliatedSchool | null {
-  const id = String(raw.id || '').trim();
-  const name = String(raw.name || '').trim().replace(/\s+/g, ' ');
+  const id = String(raw.schoolId || raw.id || '').trim();
+  const name = String(raw.schoolName || raw.name || '').trim().replace(/\\s+/g, ' ');
   if (!id || !name) return null;
 
-  const statusRaw = String(raw.affiliationStatus || 'active').toLowerCase();
-  const affiliationStatus: OfficialAffiliatedSchool['affiliationStatus'] =
-    statusRaw === 'suspended'
+  const statusRaw = String(raw.affiliationStatus || 'active').trim().toLowerCase();
+  const affiliationStatus: OfficialAffiliatedSchool['affiliationStatus'] | null =
+    ['suspended', 'suspended_or_revoked'].includes(statusRaw)
       ? 'suspended'
-      : statusRaw === 'deaffiliated' || statusRaw === 'de-affiliated' || statusRaw === 'revoked'
+      : ['deaffiliated', 'de-affiliated', 'de_affiliated', 'terminated', 'revoked', 'inactive'].includes(statusRaw)
         ? 'deaffiliated'
-        : 'active';
+        : ['active', 'approved_active', 'approved', 'reactivated'].includes(statusRaw)
+          ? 'active'
+          : null;
+  // Never silently promote an unknown upstream status to active.
+  if (!affiliationStatus) return null;
 
+  const rawLocation = raw.location;
+  const location = typeof rawLocation === 'string'
+    ? rawLocation.trim()
+    : rawLocation && typeof rawLocation === 'object'
+      ? [rawLocation.address, rawLocation.city, rawLocation.state]
+          .map((part) => String(part || '').trim())
+          .filter(Boolean)
+          .join(', ')
+      : '';
   const nowIso = new Date().toISOString();
   return {
     id,
     name,
     logoUrl: raw.logoUrl ? String(raw.logoUrl).trim() : '',
-    location: raw.location ? String(raw.location).trim() : '',
+    location,
     affiliationStatus,
     source: 'jaystarbliss_official',
     syncedAt: nowIso,
     updatedAt: raw.updatedAt || nowIso,
   };
 }
+
+
 
 export interface JaystarblissShowcaseForwardRequestPayload {
   sourceApplication: 'build-buds';
@@ -637,6 +662,8 @@ export interface JaystarblissStudentSearchApiItem {
   maskedEmail?: string;
   verificationStatus?: string;
   identityStatus?: StudentEntitlementState;
+  alreadyLinked?: boolean;
+  existingLinkStatus?: string;
 }
 
 export interface JaystarblissStudentSearchApiResponse {
@@ -649,24 +676,30 @@ export async function searchJaystarblissStudents(params: {
   searchBy?: 'auto' | 'student_id' | 'name' | 'email' | 'school';
   schoolId?: string;
   limit?: number;
+  requestedByAdminId?: string;
+  requestedByAdminName?: string;
   fetchImpl?: typeof fetch;
 }): Promise<JaystarblissApiResult<JaystarblissStudentSearchApiResponse>> {
-  const qs = new URLSearchParams();
-  qs.set('q', params.query.trim());
-  if (params.searchBy && params.searchBy !== 'auto') {
-    qs.set('searchBy', params.searchBy);
-  }
-  if (params.schoolId?.trim()) {
-    qs.set('schoolId', params.schoolId.trim());
-  }
-  qs.set('limit', String(Math.min(Math.max(params.limit ?? 10, 1), 15)));
+  const searchType = params.searchBy === 'student_id' || params.searchBy === 'email' || params.searchBy === 'name'
+    ? params.searchBy
+    : 'auto';
   return jaystarblissSignedRequest<JaystarblissStudentSearchApiResponse>({
-    method: 'GET',
-    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/students/search?${qs.toString()}`,
+    method: 'POST',
+    path: '/api/' + ECOSYSTEM_API_VERSION + '/integrations/build-buds/students/search',
+    body: {
+      query: params.query.trim(),
+      searchType,
+      ...(params.schoolId?.trim() ? { schoolId: params.schoolId.trim() } : {}),
+      limit: Math.min(Math.max(params.limit ?? 10, 1), 10),
+      ...(params.requestedByAdminId ? { requestedByAdminId: params.requestedByAdminId } : {}),
+      ...(params.requestedByAdminName ? { requestedByAdminName: params.requestedByAdminName } : {}),
+    },
     maxRetries: 1,
     fetchImpl: params.fetchImpl,
   });
 }
+
+
 
 export interface JaystarblissIdentityLinkRequestApiPayload {
   requestId: string;
@@ -679,6 +712,7 @@ export interface JaystarblissIdentityLinkRequestApiPayload {
   schoolName?: string;
   requestedByAdminUid: string;
   requestedByAdminEmail: string;
+  requestedByAdminName?: string;
   adminNote?: string;
 }
 
@@ -693,15 +727,51 @@ export async function submitIdentityLinkRequestToJaystarbliss(params: {
   payload: JaystarblissIdentityLinkRequestApiPayload;
   fetchImpl?: typeof fetch;
 }): Promise<JaystarblissApiResult<JaystarblissIdentityLinkRequestApiResponse>> {
-  return jaystarblissSignedRequest<JaystarblissIdentityLinkRequestApiResponse>({
+  const response = await jaystarblissSignedRequest<{
+    request?: { requestId?: string; status?: JaystarblissIdentityLinkRequestApiResponse['status'] };
+    requestId?: string;
+    status?: JaystarblissIdentityLinkRequestApiResponse['status'];
+    message?: string;
+  }>({
     method: 'POST',
-    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/identity-links/requests`,
-    body: params.payload as unknown as Record<string, unknown>,
+    path: '/api/' + ECOSYSTEM_API_VERSION + '/integrations/build-buds/identity-link-requests',
+    body: {
+      requestId: params.payload.requestId,
+      idempotencyKey: params.payload.idempotencyKey,
+      buildBudsUid: params.payload.buildBudsUid,
+      buildBudsDisplayName: params.payload.buildBudsDisplayName,
+      jaystarblissStudentId: params.payload.jaystarblissStudentId,
+      schoolId: params.payload.schoolId,
+      schoolName: params.payload.schoolName,
+      requestedByBuildBudsAdmin: {
+        adminId: params.payload.requestedByAdminUid,
+        adminName: params.payload.requestedByAdminName || 'Build Buds Administrator',
+        adminEmail: params.payload.requestedByAdminEmail,
+      },
+      verificationEvidence: {
+        matchMethod: 'admin_verified_search',
+        summary: params.payload.adminNote || 'Existing Build Buds account matched against the official Jaystarbliss student directory.',
+        submittedIndicators: ['official_student_directory_match'],
+      },
+    },
     idempotencyKey: params.payload.idempotencyKey,
     maxRetries: 2,
     fetchImpl: params.fetchImpl,
   });
+  if (!response.ok || !response.data) {
+    return response as JaystarblissApiResult<JaystarblissIdentityLinkRequestApiResponse>;
+  }
+  return {
+    ...response,
+    data: {
+      requestId: response.data.request?.requestId || response.data.requestId || params.payload.requestId,
+      status: response.data.request?.status || response.data.status || 'PENDING_JAYSTARBLISS_APPROVAL',
+      ...(response.data.message ? { message: response.data.message } : {}),
+    },
+  };
 }
+
+
 
 export interface JaystarblissIdentityRevokeRequestApiPayload {
   requestId: string;
@@ -711,6 +781,7 @@ export interface JaystarblissIdentityRevokeRequestApiPayload {
   reason: string;
   requestedByAdminUid: string;
   requestedByAdminEmail: string;
+  requestedByAdminName?: string;
 }
 
 export interface JaystarblissIdentityRevokeRequestApiResponse {
@@ -724,14 +795,41 @@ export async function submitIdentityUnlinkRequestToJaystarbliss(params: {
   payload: JaystarblissIdentityRevokeRequestApiPayload;
   fetchImpl?: typeof fetch;
 }): Promise<JaystarblissApiResult<JaystarblissIdentityRevokeRequestApiResponse>> {
-  return jaystarblissSignedRequest<JaystarblissIdentityRevokeRequestApiResponse>({
+  const response = await jaystarblissSignedRequest<{
+    request?: { requestId?: string; status?: JaystarblissIdentityRevokeRequestApiResponse['status'] };
+    requestId?: string;
+    status?: JaystarblissIdentityRevokeRequestApiResponse['status'];
+    message?: string;
+  }>({
     method: 'POST',
-    path: `/api/${ECOSYSTEM_API_VERSION}/integrations/build-buds/identity-links/revoke-requests`,
-    body: params.payload as unknown as Record<string, unknown>,
+    path: '/api/' + ECOSYSTEM_API_VERSION + '/integrations/build-buds/identity-link-revoke-requests',
+    body: {
+      requestId: params.payload.requestId,
+      idempotencyKey: params.payload.idempotencyKey,
+      buildBudsUid: params.payload.buildBudsUid,
+      jaystarblissStudentId: params.payload.jaystarblissStudentId,
+      reason: params.payload.reason,
+      requestedByBuildBudsAdmin: {
+        adminId: params.payload.requestedByAdminUid,
+        adminName: params.payload.requestedByAdminName || 'Build Buds Administrator',
+        adminEmail: params.payload.requestedByAdminEmail,
+      },
+    },
     idempotencyKey: params.payload.idempotencyKey,
     maxRetries: 2,
     fetchImpl: params.fetchImpl,
   });
+  if (!response.ok || !response.data) {
+    return response as JaystarblissApiResult<JaystarblissIdentityRevokeRequestApiResponse>;
+  }
+  return {
+    ...response,
+    data: {
+      requestId: response.data.request?.requestId || response.data.requestId || params.payload.requestId,
+      status: response.data.request?.status || response.data.status || 'PENDING_JAYSTARBLISS_APPROVAL',
+      ...(response.data.message ? { message: response.data.message } : {}),
+    },
+  };
 }
 
 export interface JaystarblissPortalHandoffApiResponse {

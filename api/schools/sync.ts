@@ -85,9 +85,8 @@ export async function fetchAllPaginatedOfficialSchools(params: {
     }
 
     pagesFetched += 1;
-    if (pageRes.data.syncedAt) {
-      latestSyncedAt = pageRes.data.syncedAt;
-    }
+     const generatedAt = pageRes.data.syncMeta?.generatedAt || pageRes.data.syncedAt;
+    if (generatedAt) latestSyncedAt = generatedAt;
 
     const rawSchools = Array.isArray(pageRes.data.schools) ? pageRes.data.schools : [];
     for (const item of rawSchools) {
@@ -96,12 +95,15 @@ export async function fetchAllPaginatedOfficialSchools(params: {
       schoolsById.set(normalized.id, normalized);
     }
 
+    // V1.1 nests cursor pagination under `pagination`; accept legacy top-level fields too.
+    const nextCursorRaw = pageRes.data.pagination?.nextCursor ?? pageRes.data.nextCursor;
     const nextCursor =
-      typeof pageRes.data.nextCursor === 'string' && pageRes.data.nextCursor.trim()
-        ? pageRes.data.nextCursor.trim()
+      typeof nextCursorRaw === 'string' && nextCursorRaw.trim()
+        ? nextCursorRaw.trim()
         : undefined;
+    const hasMore = pageRes.data.pagination?.hasMore ?? pageRes.data.hasMore ?? false;
 
-    if (!pageRes.data.hasMore || !nextCursor || seenCursors.has(nextCursor)) {
+    if (!hasMore || !nextCursor || seenCursors.has(nextCursor)) {
       break;
     }
     seenCursors.add(nextCursor);
