@@ -21,11 +21,12 @@ const EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST?.trim() || '';
 // 1. STATIC CONTRACT ASSERTIONS (always verified even without Java emulator)
 // ============================================================================
 
-test('firestore.rules enforces default-deny, fails closed in isApprovedStudent() using hasActiveJaystarblissPrivateHubLink(), and removes local admin-only Private Hub bypasses', () => {
+test('firestore.rules enforces default-deny and authorizes Admin-approved or Jaystarbliss-approved Private Hub access while failing closed on revocations and non-Hub links', () => {
   assert.match(RULES, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;\s*\}/);
   assert.match(RULES, /function hasActiveJaystarblissPrivateHubLink\(\)/);
+  assert.match(RULES, /function hasAdminApprovedStudentAccess\(\)/);
+  assert.match(RULES, /function isNotExplicitlyDeniedByJaystarblissLink\(\)/);
   assert.match(RULES, /function canPublishProtectedStudentContent\(\)/);
-  assert.doesNotMatch(RULES, /hasAdminApprovedStudentAccess/);
 
   const helperStart = RULES.indexOf('function hasActiveJaystarblissPrivateHubLink()');
   const helperBlock = RULES.slice(helperStart, helperStart + 1100);
@@ -40,7 +41,9 @@ test('firestore.rules enforces default-deny, fails closed in isApprovedStudent()
   const approvedStart = RULES.indexOf('function isApprovedStudent()');
   const approvedBlock = RULES.slice(approvedStart, approvedStart + 900);
   assert.match(approvedBlock, /hasActiveJaystarblissPrivateHubLink\(\)/);
+  assert.match(approvedBlock, /hasAdminApprovedStudentAccess\(\)/);
   assert.match(approvedBlock, /isNotSuspendedJaystarblissLink\(\)/);
+  assert.match(approvedBlock, /isNotExplicitlyDeniedByJaystarblissLink\(\)/);
   assert.match(approvedBlock, /isNotRevokedMembership\(\)/);
   assert.match(approvedBlock, /isAdmin\(\)/);
   assert.match(approvedBlock, /isGlobalModeratorUser\(\)/);
@@ -418,14 +421,15 @@ test(
         activeHubDb.doc('jaystarblissIdentityLinks/uid_active_hub').update({ identityStatus: 'admin' })
       );
 
-      // 4b. Local admin-approved flags WITHOUT an active Jaystarbliss identity link MUST be denied Hub access
-      await assertFails(adminApprovedDb.doc('messages/msg_1').get());
-      await assertFails(
+      // 4b. Build Buds Admin-approved student (without Jaystarbliss link) CAN read & post in Private Hub,
+      //     yet CANNOT self-create publicPosts or edit jaystarblissIdentityLinks
+      await assertSucceeds(adminApprovedDb.doc('messages/msg_1').get());
+      await assertSucceeds(
         adminApprovedDb.doc('messages/msg_admin_approved_new').set({
           channelId: 'general',
           authorId: 'uid_admin_approved',
           authorName: 'Admin Approved Student',
-          text: 'Blocked without Jaystarbliss verification',
+          text: 'Approved by Build Buds Admin',
         })
       );
       await assertFails(

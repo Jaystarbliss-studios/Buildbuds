@@ -294,7 +294,7 @@ test('Official Schools directory normalization enforces zero local fallback, pla
   assert.equal(ensureValidExternalHref('javascript:alert(1)'), '');
 });
 
-test('isApprovedStudentMember requires an approved ACTIVE Jaystarbliss Private Hub link (no local fallback or manual-link bypass) while failing closed on revocations and unapproved users', () => {
+test('isApprovedStudentMember grants Hub access to Admin-approved and ACTIVE Jaystarbliss Private Hub students while failing closed on revocations, manual-only links, and unapproved accounts', () => {
   const baseUser = { uid: 'stu-1', email: 'student@example.com' } as Parameters<
     typeof isApprovedStudentMember
   >[0]['user'];
@@ -303,19 +303,27 @@ test('isApprovedStudentMember requires an approved ACTIVE Jaystarbliss Private H
   type RequestArg = NonNullable<Parameters<typeof isApprovedStudentMember>[0]['studentRequest']>;
   type LinkArg = NonNullable<Parameters<typeof isApprovedStudentMember>[0]['identityLink']>;
 
-  // 1. Local admin-approved membership / profile flags WITHOUT a Jaystarbliss link MUST be denied (no local bypass)
+  // 1. Admin-approved student (membership + request + profile flags) without Jaystarbliss link -> ALLOWED
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
-      profile: { status: 'active', accountType: 'student', isApprovedStudent: true } as ProfileArg,
+      profile: {
+        status: 'active',
+        accountType: 'student',
+        isApprovedStudent: true,
+        studentAccessStatus: 'approved',
+      } as ProfileArg,
       membership: { status: 'approved' } as MembershipArg,
-      studentRequest: { status: 'approved' } as RequestArg,
+      studentRequest: {
+        status: 'approved',
+        verifiedAgainstOfficialRecords: true,
+      } as RequestArg,
       identityLink: null,
     }),
-    false
+    true
   );
 
-  // 2. Local communityMemberships alone without Jaystarbliss link -> denied
+  // 2. Admin-approved communityMemberships alone without Jaystarbliss link -> ALLOWED
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
@@ -324,27 +332,44 @@ test('isApprovedStudentMember requires an approved ACTIVE Jaystarbliss Private H
       studentRequest: null,
       identityLink: null,
     }),
-    false
+    true
   );
 
-  // 3. Local studentAccessRequests approved without Jaystarbliss link -> denied
+  // 3. Admin-verified studentAccessRequests approved without Jaystarbliss link -> ALLOWED,
+  //    while unverified request without membership -> denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
       profile: { status: 'active', accountType: 'public', isApprovedStudent: false } as ProfileArg,
       membership: null,
-      studentRequest: { status: 'approved' } as RequestArg,
+      studentRequest: {
+        status: 'approved',
+        verifiedAgainstOfficialRecords: true,
+      } as RequestArg,
+      identityLink: null,
+    }),
+    true
+  );
+  assert.equal(
+    isApprovedStudentMember({
+      user: baseUser,
+      profile: { status: 'active', accountType: 'public', isApprovedStudent: false } as ProfileArg,
+      membership: null,
+      studentRequest: {
+        status: 'approved',
+        verifiedAgainstOfficialRecords: false,
+      } as RequestArg,
       identityLink: null,
     }),
     false
   );
 
-  // 4. Legacy admin_manual_link source MUST be denied even with privateHubAccess=true
+  // 4. Legacy admin_manual_link source ALONE (without Admin membership/approval) MUST be denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
-      profile: { status: 'active', accountType: 'student', isApprovedStudent: true } as ProfileArg,
-      membership: { status: 'approved' } as MembershipArg,
+      profile: { status: 'active', accountType: 'public', isApprovedStudent: false } as ProfileArg,
+      membership: null,
       studentRequest: null,
       identityLink: {
         jaystarblissStudentId: 'jbs_stu_manual',
@@ -358,11 +383,11 @@ test('isApprovedStudentMember requires an approved ACTIVE Jaystarbliss Private H
     false
   );
 
-  // 5. Pending Jaystarbliss approval link MUST be denied
+  // 5. Pending Jaystarbliss approval link ALONE MUST be denied
   assert.equal(
     isApprovedStudentMember({
       user: baseUser,
-      profile: { status: 'active', accountType: 'student', isApprovedStudent: true } as ProfileArg,
+      profile: { status: 'active', accountType: 'public', isApprovedStudent: false } as ProfileArg,
       membership: null,
       studentRequest: null,
       identityLink: {

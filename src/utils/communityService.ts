@@ -77,6 +77,20 @@ import type {
   OfficialAffiliatedSchool,
 } from '../types/ecosystem.ts';
 
+export function invalidateMentionDirectoryCache(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem('buildbuds_mention_directory_cache_at');
+  } catch {
+    // Ignore storage errors
+  }
+  try {
+    window.dispatchEvent(new CustomEvent('buildbuds:directory-updated'));
+  } catch {
+    // Ignore event dispatch errors
+  }
+}
+
 export type ContributionAwardApiPayload =
   | {
       action: 'meaningful_reply';
@@ -1144,6 +1158,8 @@ export async function adminApproveStudentAccess(params: {
     programme: params.targetRequest.programme,
   });
 
+  invalidateMentionDirectoryCache();
+
   return { emailStatus, emailError };
 }
 
@@ -1478,6 +1494,8 @@ export async function adminRetryStudentNotification(
     createdAt: nowIso,
   } satisfies AdminAuditLog);
 
+  invalidateMentionDirectoryCache();
+
   return { emailStatus, emailError };
 }
 
@@ -1584,6 +1602,8 @@ export async function adminMigrateLegacyBuilderToStudent(
     schoolName: builder.schoolName || 'Jaystarbliss Studios Partner School',
     programme: builder.primaryInterest || 'Build Buds Creator Club',
   });
+
+  invalidateMentionDirectoryCache();
 }
 
 /**
@@ -1669,6 +1689,8 @@ export async function adminRevokeStudentHubAccess(
     emailDeliveryStatus: 'skipped',
     createdAt: nowIso,
   } satisfies AdminAuditLog);
+
+  invalidateMentionDirectoryCache();
 }
 
 export async function updatePublicCommunityConfig(

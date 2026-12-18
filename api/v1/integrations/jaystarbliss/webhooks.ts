@@ -833,8 +833,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       }
 
       const suppliedIdentityStatus = String(payload.identityStatus || '');
+      const rawEntitlementStatus = String(payload.entitlementStatus || '').toUpperCase();
+      const isExplicitlyDeniedEntitlement =
+        rawEntitlementStatus === 'SUSPENDED' ||
+        rawEntitlementStatus === 'REVOKED' ||
+        rawEntitlementStatus === 'IDENTITY_ONLY' ||
+        payload.explicitPrivateHubGrant === false ||
+        payload.schoolAffiliationOnly === true;
       const derivedIdentityStatus =
-        payload.privateHubAccess === true && payload.entitlementStatus === 'ACTIVE_ELIGIBLE'
+        payload.privateHubAccess === true && !isExplicitlyDeniedEntitlement
           ? 'active_private_hub'
           : 'identity_verified';
       // Link lifecycle state is separate from the Private Hub entitlement state.
@@ -1018,6 +1025,21 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
             accountType: privateHubAccess ? 'student' : String(userSnap.data.accountType || 'public'),
             isApprovedStudent: privateHubAccess,
             studentAccessStatus: privateHubAccess ? 'approved' : 'not_requested',
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+      }
+
+      if (privateHubAccess) {
+        await adminSetDoc(
+          `studentAccessRequests/${buildBudsUid}`,
+          {
+            uid: buildBudsUid,
+            status: 'approved',
+            verifiedAgainstOfficialRecords: true,
+            publicStatusNote:
+              'Approved! Your Jaystarbliss Studios student membership is verified. You can now enter the Build Buds Student Hub.',
             updatedAt: nowIso,
           },
           { merge: true }

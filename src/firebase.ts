@@ -336,14 +336,17 @@ function normalizeIsoTimestamp(val: unknown, fallbackIso: string): string {
 
 /**
  * Determines whether a user is an approved Private Student Hub member.
- * Authoritative rule (Jaystarbliss Ecosystem Integration):
+ * Authoritative rules:
  * - Authorized Build Buds Admins & Global Moderators retain management access.
- * - All student accounts MUST hold an ACTIVE, Jaystarbliss-approved Private Hub identity link
- *   (`linkStatus` active/unset, not `admin_manual_link`, `identityStatus === 'active_private_hub'`,
- *   `privateHubAccess === true`, `explicitPrivateHubGrant !== false`).
- * - Legacy local flags (`accountType === 'student'`, `isApprovedStudent === true`,
- *   `communityMemberships`, `studentAccessRequests`, or school affiliation alone) NEVER grant
- *   Private Hub access or protected student publishing.
+ * - Fails closed immediately on any suspension, ban, or revocation (`users.status`,
+ *   `communityMemberships.status`, or `jaystarblissIdentityLinks` revoked/rejected).
+ * - If an ACTIVE non-manual Jaystarbliss identity link exists, Jaystarbliss Private Hub
+ *   entitlement (`identityStatus === 'active_private_hub'`, `privateHubAccess === true`,
+ *   `explicitPrivateHubGrant !== false`) is strictly authoritative.
+ * - Otherwise, Build Buds Admin-approved memberships (`communityMemberships.status === 'approved'`,
+ *   verified `studentAccessRequests.status === 'approved'`, or admin-approved user profile flags)
+ *   grant Private Student Hub access.
+ * - Legacy `admin_manual_link` docs and pending Jaystarbliss links alone never bypass approval.
  */
 export function isApprovedStudentMember(params: {
   user?: User | null;
@@ -352,7 +355,7 @@ export function isApprovedStudentMember(params: {
   studentRequest?: StudentAccessRequest | null;
   identityLink?: JaystarblissIdentityLink | null;
 }): boolean {
-  const { user, profile, membership, identityLink } = params;
+  const { user, profile, membership, studentRequest, identityLink } = params;
   if (!user && !profile) return false;
   if (isSuperAdminUser(user, profile)) return true;
 
@@ -369,21 +372,39 @@ export function isApprovedStudentMember(params: {
     membership?.status === 'suspended' ||
     membership?.status === 'revoked' ||
     identityLink?.identityStatus === 'suspended_or_revoked' ||
-    identityLink?.linkStatus === 'REVOKED'
+    identityLink?.linkStatus === 'REVOKED' ||
+    identityLink?.linkStatus === 'REJECTED'
   ) {
     return false;
   }
 
-  // Only an ACTIVE, Jaystarbliss-approved Private Hub identity link grants Private Hub access.
+  // When an ACTIVE non-manual Jaystarbliss identity link exists, Jaystarbliss entitlement governs Hub access.
   if (
     identityLink &&
     Boolean(identityLink.jaystarblissStudentId) &&
     (!identityLink.linkStatus || identityLink.linkStatus === 'ACTIVE') &&
-    identityLink.linkSource !== 'admin_manual_link' &&
-    identityLink.identityStatus === 'active_private_hub' &&
-    identityLink.privateHubAccess === true &&
-    identityLink.explicitPrivateHubGrant !== false
+    identityLink.linkSource !== 'admin_manual_link'
   ) {
+    return Boolean(
+      identityLink.identityStatus === 'active_private_hub' &&
+        identityLink.privateHubAccess === true &&
+        identityLink.explicitPrivateHubGrant !== false
+    );
+  }
+
+  // Build Buds Admin-approved Private Student Hub access (secured in firestore.rules to Admins / Admin SDK).
+  if (membership?.status === 'approved') {
+    return true;
+  }
+
+  if (
+    studentRequest?.status === 'approved' &&
+    studentRequest?.verifiedAgainstOfficialRecords === true
+  ) {
+    return true;
+  }
+
+  if (profile?.isApprovedStudent === true && profile?.studentAccessStatus === 'approved') {
     return true;
   }
 

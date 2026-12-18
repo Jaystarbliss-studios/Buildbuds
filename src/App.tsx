@@ -859,9 +859,15 @@ function BuildBudsApp() {
 
   const studentAccessStatus: StudentAccessStatus = isApprovedForHub
     ? 'approved'
-    : membership?.status === 'suspended' || studentRequest?.status === 'suspended'
+    : membership?.status === 'suspended' ||
+        membership?.status === 'revoked' ||
+        studentRequest?.status === 'suspended' ||
+        identityLink?.identityStatus === 'suspended_or_revoked' ||
+        identityLink?.linkStatus === 'REVOKED'
       ? 'suspended'
-      : studentRequest?.status || 'not_requested';
+      : studentRequest?.status === 'approved'
+        ? 'pending'
+        : studentRequest?.status || 'not_requested';
 
   const handleRequirePublicAuth = (
     description: string,
@@ -911,7 +917,7 @@ function BuildBudsApp() {
   // Handler when user specifically clicks "Student Hub" / "Request Student Hub Access"
   const handleEnterStudentHubOrVerify = (channelId = 'general-chat') => {
     setHubChannelId(channelId);
-    if (currentUser && builderProfile && isApprovedForHub) {
+    if (currentUser && isApprovedForHub) {
       try {
         localStorage.setItem(HUB_OPEN_STORAGE_KEY, '1');
       } catch {
@@ -1077,14 +1083,15 @@ function BuildBudsApp() {
     }
 
     // Only approved students or admins can enter the private CommunityHub
-    if (currentUser && builderProfile && isApprovedForHub) {
+    if (currentUser && isApprovedForHub) {
+      const effectiveHubProfile = builderProfile || buildFallbackBuilderProfile(currentUser);
       const hubParams = new URLSearchParams(queryString);
       const effectiveInitialChannel = hubParams.get('channel') || hubChannelId;
       return (
         <Suspense fallback={<RouteLoadingFallback />}>
           <CommunityHub
             currentUser={currentUser}
-            builderProfile={builderProfile}
+            builderProfile={effectiveHubProfile}
             initialChannelId={effectiveInitialChannel}
             hubDeepLinkTarget={hubDeepLinkTarget}
             isStandaloneApp={isStandaloneAppMode}
@@ -1120,7 +1127,7 @@ function BuildBudsApp() {
             builderProfile={builderProfile}
             accessStatus={studentAccessStatus}
             existingRequest={studentRequest}
-            isApprovedForHub={false}
+            isApprovedForHub={isApprovedForHub}
             viewMode={studentAccessStatus === 'not_requested' ? 'form' : 'status'}
             onNavigate={navigateTo}
             onRequireAuth={(desc) => handleRequirePublicAuth(desc)}

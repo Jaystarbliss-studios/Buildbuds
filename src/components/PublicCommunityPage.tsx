@@ -330,8 +330,11 @@ export const PublicCommunityPage: React.FC<PublicCommunityPageProps> = ({
         s.add(u.uid);
       }
     });
+    if (currentUser && (isApprovedForHub || isModeratorOrAdmin)) {
+      s.add(currentUser.uid);
+    }
     return s;
-  }, [directoryUsers]);
+  }, [directoryUsers, currentUser, isApprovedForHub, isModeratorOrAdmin]);
   const canPublish = canUserPublishPublicContent({
     isAuthenticated: Boolean(currentUser),
     isApprovedForHub,

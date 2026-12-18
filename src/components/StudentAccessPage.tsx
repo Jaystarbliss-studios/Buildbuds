@@ -322,10 +322,15 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
                   <XCircle className="w-4 h-4" />
                   <span>Access Suspended</span>
                 </span>
-              ) : existingRequest?.status === 'pending' ? (
+              ) : existingRequest?.status === 'pending' ||
+                (existingRequest?.status === 'approved' && !isApprovedForHub) ? (
                 <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl border-2 border-black bg-[#FFF025] text-black text-xs font-black uppercase">
                   <Clock className="w-4 h-4" />
-                  <span>Pending Admin Review</span>
+                  <span>
+                    {existingRequest?.status === 'approved'
+                      ? 'Hub Entitlement Sync Pending'
+                      : 'Pending Admin Review'}
+                  </span>
                 </span>
               ) : existingRequest?.status === 'more_information_required' ? (
                 <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl border-2 border-black bg-amber-300 text-black text-xs font-black uppercase">
@@ -356,12 +361,16 @@ export const StudentAccessPage: React.FC<StudentAccessPageProps> = ({
                   ? existingRequest?.publicStatusNote ||
                     'Your Jaystarbliss Studios student membership is approved! You can enter the Build Buds Private Student Hub now.'
                   : accessStatus === 'suspended' || existingRequest?.status === 'suspended'
-                    ? existingRequest?.publicStatusNote ||
-                      'Your Private Student Hub access is currently suspended or revoked. Please contact an administrator for assistance.'
-                    : existingRequest?.publicStatusNote ||
-                      (existingRequest?.status === 'pending'
-                        ? 'Your application is in the verification queue. An administrator will check your details against official Jaystarbliss Studios student records and notify you by email and in-app notification.'
-                        : 'Please review your application details below.')}
+                    ? existingRequest?.publicStatusNote &&
+                      !/approved|can now enter/i.test(existingRequest.publicStatusNote)
+                      ? existingRequest.publicStatusNote
+                      : 'Your Private Student Hub access is currently suspended or revoked. Please contact an administrator for assistance.'
+                    : existingRequest?.status === 'approved'
+                      ? 'Your student identity is recorded, and Private Student Hub entitlement is awaiting activation on Jaystarbliss Studios. Please contact an administrator if this persists.'
+                      : existingRequest?.publicStatusNote ||
+                        (existingRequest?.status === 'pending'
+                          ? 'Your application is in the verification queue. An administrator will check your details against official Jaystarbliss Studios student records and notify you by email and in-app notification.'
+                          : 'Please review your application details below.')}
               </p>
             </div>
 

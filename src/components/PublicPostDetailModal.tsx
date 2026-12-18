@@ -202,8 +202,16 @@ export const PublicPostDetailModal: React.FC<PublicPostDetailModalProps> = ({
         s.add(u.uid);
       }
     });
+    if (
+      currentUser &&
+      (isModeratorOrAdmin ||
+        (builderProfile?.isApprovedStudent === true &&
+          builderProfile?.studentAccessStatus === 'approved'))
+    ) {
+      s.add(currentUser.uid);
+    }
     return s;
-  }, [directoryUsers]);
+  }, [directoryUsers, currentUser, isModeratorOrAdmin, builderProfile]);
 
   useEffect(() => {
     setActiveImageIndex(0);

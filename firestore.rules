@@ -58,7 +58,32 @@ service cloud.firestore {
       return !exists(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)) ||
         (
           get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') != 'suspended_or_revoked' &&
-          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('linkStatus', 'ACTIVE') != 'REVOKED'
+          !(get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('linkStatus', 'ACTIVE') in ['REVOKED', 'REJECTED'])
+        );
+    }
+
+    function isNotExplicitlyDeniedByJaystarblissLink() {
+      return !exists(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('linkSource', 'jaystarbliss_sso') == 'admin_manual_link' ||
+        get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('linkStatus', 'ACTIVE') != 'ACTIVE' ||
+        (
+          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('identityStatus', 'registered_student') == 'active_private_hub' &&
+          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('privateHubAccess', false) == true &&
+          get(/databases/$(database)/documents/jaystarblissIdentityLinks/$(request.auth.uid)).data.get('explicitPrivateHubGrant', true) != false
+        );
+    }
+
+    function hasAdminApprovedStudentAccess() {
+      return isAuthenticated() &&
+        (
+          (exists(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/communityMemberships/$(request.auth.uid)).data.get('status', 'none') == 'approved') ||
+          (exists(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)).data.get('status', 'none') == 'approved' &&
+            get(/databases/$(database)/documents/studentAccessRequests/$(request.auth.uid)).data.get('verifiedAgainstOfficialRecords', false) == true) ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isApprovedStudent', false) == true &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('studentAccessStatus', 'none') == 'approved')
         );
     }
 
@@ -68,17 +93,17 @@ service cloud.firestore {
       return isAuthenticated() && isNotBanned();
     }
 
-    // Protected Private Hub membership: ONLY Admins, global moderators, or accounts with an
-    // ACTIVE, Jaystarbliss-approved Private Hub identity link (never local accountType,
-    // isApprovedStudent, communityMemberships, studentAccessRequests, or school affiliation alone).
+    // Protected Private Hub membership: Admins, global moderators, Jaystarbliss-approved Private Hub links,
+    // or Build Buds Admin-approved students (fail-closed on revocations, suspensions, or non-Hub Jaystarbliss links).
     function isApprovedStudent() {
       return isAuthenticated() &&
         (
           isAdmin() ||
           isGlobalModeratorUser() ||
           (
-            hasActiveJaystarblissPrivateHubLink() &&
+            (hasActiveJaystarblissPrivateHubLink() || hasAdminApprovedStudentAccess()) &&
             isNotSuspendedJaystarblissLink() &&
+            isNotExplicitlyDeniedByJaystarblissLink() &&
             isNotRevokedMembership() &&
             isActiveUser()
           )
